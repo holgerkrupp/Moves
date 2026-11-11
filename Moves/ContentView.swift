@@ -493,11 +493,16 @@ final class TimelineDayWindowStore: ObservableObject {
             if older {
                 pagerDays.insert(neighbor, at: 0)
                 if pagerDays.count > Self.pagerWindowSize { pagerDays.removeLast() }
-                hasOlderDays = probe.hasOlderDays
             } else {
                 pagerDays.append(neighbor)
                 if pagerDays.count > Self.pagerWindowSize { pagerDays.removeFirst() }
-                hasNewerDays = probe.hasNewerDays
+            }
+            // The probe is centered on the old edge, so its flags describe the
+            // probe's outer bounds. Reconcile those bounds with the pager after
+            // insertion and eviction to avoid leaving a stale opposite-edge flag.
+            if let first = pagerDays.first, let last = pagerDays.last {
+                hasOlderDays = probe.hasOlderDays || (probe.days.first.map { $0.dayStart < first.dayStart } ?? false)
+                hasNewerDays = probe.hasNewerDays || (probe.days.last.map { $0.dayStart > last.dayStart } ?? false)
             }
             _ = dayKey // Selection stays key-based while the bounded window slides.
             return neighbor
