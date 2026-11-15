@@ -323,8 +323,8 @@ final class LaunchReliabilityTests: XCTestCase {
         try context.save()
 
         let window = TimelineDayWindowStore()
-        window.loadInitial(using: context)
-        let loaded = await waitUntil { window.pagerDays.count == TimelineDayWindowStore.pagerWindowSize }
+        await window.loadInitial(using: context)
+        let loaded = window.pagerDays.count == TimelineDayWindowStore.pagerWindowSize
         XCTAssertTrue(loaded)
         let selected = window.selectLoadedDay(dayKey: DayTimeline.makeDayKey(for: today))
 

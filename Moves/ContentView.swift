@@ -374,22 +374,27 @@ final class TimelineDayWindowStore: ObservableObject {
     private var modelContext: ModelContext?
     private var navigationWorker: TimelineDayNavigationWorker?
     private let asyncRequestGate = TimelineDayNavigationRequestGate()
+    private var initialLoadTask: Task<Void, Never>?
 
-    func loadInitial(using modelContext: ModelContext) {
+    func loadInitial(using modelContext: ModelContext) async {
         MovesStartupInstrumentation.event("initialTimelineWindowLoadStart")
         let state = MovesStartupInstrumentation.signposter.beginInterval("initialTimelineWindowLoad")
         self.modelContext = modelContext
-        navigationWorker = TimelineDayNavigationWorker(modelContainer: modelContext.container)
-        guard pagerDays.isEmpty else {
-            MovesStartupInstrumentation.signposter.endInterval("initialTimelineWindowLoad", state)
-            return
+        if navigationWorker == nil {
+            navigationWorker = TimelineDayNavigationWorker(modelContainer: modelContext.container)
         }
-        launchQueryCounts.initialRecentWindowFetches += 1
-        Task { @MainActor in
-            await reloadLatestInBackground()
-            MovesStartupInstrumentation.event("initialTimelineWindowLoadEnd")
-            MovesStartupInstrumentation.signposter.endInterval("initialTimelineWindowLoad", state)
+        if pagerDays.isEmpty {
+            if initialLoadTask == nil {
+                launchQueryCounts.initialRecentWindowFetches += 1
+                initialLoadTask = Task { @MainActor in
+                    defer { initialLoadTask = nil }
+                    await reloadLatestInBackground()
+                    MovesStartupInstrumentation.event("initialTimelineWindowLoadEnd")
+                }
+            }
+            await initialLoadTask?.value
         }
+        MovesStartupInstrumentation.signposter.endInterval("initialTimelineWindowLoad", state)
     }
 
     /// Selects a day already included in the bounded pager without issuing another query.
@@ -407,17 +412,18 @@ final class TimelineDayWindowStore: ObservableObject {
         guard let worker = navigationWorker, let modelContext else { return }
         let request = nextAsyncRequest()
         do {
-            async let pagerResult = worker.recentWindow(limit: Self.pagerWindowSize, sidebarLimit: Self.recentSidebarWindowSize)
-            async let sidebarResult = worker.newestDays(limit: Self.recentSidebarWindowSize)
-            let (window, sidebar) = try await (pagerResult, sidebarResult)
+            let result = try await worker.recentWindowAndDays(
+                limit: Self.pagerWindowSize,
+                sidebarLimit: Self.recentSidebarWindowSize
+            )
             guard asyncRequestGate.isCurrent(request) else { return }
-            let days = try hydrate(window.days, in: modelContext)
-            let recent = try hydrate(sidebar, in: modelContext)
+            let days = try hydrate(result.window.days, in: modelContext)
+            let recent = try hydrate(result.recentDays, in: modelContext)
             guard asyncRequestGate.isCurrent(request) else { return }
             pagerDays = days
             recentDays = recent
-            hasOlderDays = window.hasOlderDays
-            hasNewerDays = window.hasNewerDays
+            hasOlderDays = result.window.hasOlderDays
+            hasNewerDays = result.window.hasNewerDays
         } catch {
             guard asyncRequestGate.isCurrent(request) else { return }
             pagerDays = []
@@ -859,16 +865,12 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            timelineWindow.loadInitial(using: modelContext)
             let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
             lastForegroundDayKey = todayKey
-            if timelineWindow.selectLoadedDay(dayKey: todayKey) {
-                selectDay(dayKey: todayKey)
-                MovesStartupInstrumentation.event("todaySelectedFromInitialWindow")
-            } else {
-                openCurrentDay()
-            }
             modelContext.undoManager = undoController.manager
+        }
+        .task {
+            await loadInitialTimeline()
         }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
@@ -903,7 +905,7 @@ struct ContentView: View {
             }
             ensureCurrentDayExists()
             if selectedDayKey == lastForegroundDayKey {
-                openCurrentDay()
+                openCurrentDay(checkTodayExists: false)
             } else if !timelineWindow.selectLoadedDay(dayKey: todayKey) {
                 timelineWindow.reloadLatest()
             }
@@ -914,22 +916,7 @@ struct ContentView: View {
             enqueueRouteImport(items.map(\.url))
         }
         .onChange(of: selectedDayKey) { oldKey, newKey in
-            timelineMapSelection = nil
-            let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
-            if scenePhase == .active, newKey == todayKey, oldKey != todayKey {
-                captureManager.requestLocationFixForTodayTimeline()
-            }
-            if let index = recordedDayTimelines.firstIndex(where: { $0.dayKey == newKey }) {
-                selectedPageIndex = index
-                _ = timelineWindow.prefetch(around: index)
-                return
-            }
-
-            Task { @MainActor in
-                guard await timelineWindow.loadDayKeyInBackground(newKey),
-                      let index = recordedDayTimelines.firstIndex(where: { $0.dayKey == newKey }) else { return }
-                selectedPageIndex = index
-            }
+            handleSelectedDayChange(from: oldKey, to: newKey)
         }
         .overlay {
             ShakeToUndoDetector(undoManager: undoController.manager) {
@@ -944,7 +931,7 @@ struct ContentView: View {
             MovesCommandActions(
                 showSettings: { isShowingSettings = true },
                 chooseDate: { isShowingDatePicker = true },
-                selectToday: openCurrentDay,
+                selectToday: { openCurrentDay() },
                 selectOlderDay: selectOlderDay,
                 selectNewerDay: selectNewerDay,
                 canSelectOlderDay: canGoOlder,
@@ -1384,7 +1371,42 @@ struct ContentView: View {
         }
     }
 
-    private func openCurrentDay() {
+    private func loadInitialTimeline() async {
+        guard !ProcessInfo.processInfo.isRunningForPreviews else { return }
+        let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
+        await timelineWindow.loadInitial(using: modelContext)
+        guard !Task.isCancelled else { return }
+        if timelineWindow.selectLoadedDay(dayKey: todayKey) {
+            selectDay(dayKey: todayKey)
+            MovesStartupInstrumentation.event("todaySelectedFromInitialWindow")
+        } else {
+            // Runtime preparation has already checked/created today's row. Only query
+            // again when the bounded initial window genuinely did not contain it.
+            openCurrentDay(checkTodayExists: false)
+        }
+    }
+
+    private func handleSelectedDayChange(from oldKey: String, to newKey: String) {
+        timelineMapSelection = nil
+        let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
+        if scenePhase == .active, newKey == todayKey, oldKey != todayKey {
+            captureManager.requestLocationFixForTodayTimeline()
+        }
+        if let index = recordedDayTimelines.firstIndex(where: { $0.dayKey == newKey }) {
+            selectedPageIndex = index
+            _ = timelineWindow.prefetch(around: index)
+            return
+        }
+
+        Task { @MainActor in
+            let loadedDay = await timelineWindow.loadDayKeyInBackground(newKey)
+            guard loadedDay,
+                  let index = recordedDayTimelines.firstIndex(where: { $0.dayKey == newKey }) else { return }
+            selectedPageIndex = index
+        }
+    }
+
+    private func openCurrentDay(checkTodayExists: Bool = true) {
         guard !ProcessInfo.processInfo.isRunningForPreviews else { return }
 
         let calendar = Calendar.current
@@ -1402,7 +1424,9 @@ struct ContentView: View {
         }
 
         let lookupState = MovesStartupInstrumentation.signposter.beginInterval("currentDayFallbackLookup")
-        ensureCurrentDayExists()
+        if checkTodayExists {
+            ensureCurrentDayExists()
+        }
         Task { @MainActor in
             _ = await timelineWindow.loadWindowInBackground(around: todayStart, refreshRecentDays: true)
             MovesStartupInstrumentation.signposter.endInterval("currentDayFallbackLookup", lookupState)

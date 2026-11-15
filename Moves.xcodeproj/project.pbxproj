@@ -7,15 +7,12 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		A90000014000000100000002 /* HistoryMapScalabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000014000000100000001 /* HistoryMapScalabilityTests.swift */; };
-		A90000014000000100000004 /* TimelineDayPresentationStagingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000014000000100000003 /* TimelineDayPresentationStagingTests.swift */; };
-		A90000014000000100000006 /* DayMapSnapshotCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000014000000100000005 /* DayMapSnapshotCacheTests.swift */; };
 		05CFC7D08DF8B4883E27CC68 /* TimelineDayPresentationWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 897102BA1F9377F5CC46A40E /* TimelineDayPresentationWorker.swift */; };
-		177000000000000000000001 /* TimelineDayNavigationWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 177000000000000000000002 /* TimelineDayNavigationWorker.swift */; };
-		177000000000000000000003 /* TimelineDayNavigationWorkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 177000000000000000000004 /* TimelineDayNavigationWorkerTests.swift */; };
 		06CFC7D08DF8B4883E27CC68 /* MovesStartupInstrumentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 067102BA1F9377F5CC46A40E /* MovesStartupInstrumentation.swift */; };
 		13F2901544F7737794EA0147 /* RouteFileKit in Frameworks */ = {isa = PBXBuildFile; productRef = 5F8808470F5A4588C0C4BF95 /* RouteFileKit */; };
 		14FAD9561C371D9BB84C83CB /* CoreText.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E3D9A02FF44C234613C38175 /* CoreText.framework */; };
+		177000000000000000000001 /* TimelineDayNavigationWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 177000000000000000000002 /* TimelineDayNavigationWorker.swift */; };
+		177000000000000000000003 /* TimelineDayNavigationWorkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 177000000000000000000004 /* TimelineDayNavigationWorkerTests.swift */; };
 		2EA88BDB5F3637C0F5F2D2FA /* PreviewProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 609CEA33FBE3C59E6FB3F232 /* PreviewProvider.swift */; };
 		305EFC96DEA5B6BB1FF2EEE8 /* RoutePreviewKit in Frameworks */ = {isa = PBXBuildFile; productRef = 73E960CE47ADC0DC1D5A774C /* RoutePreviewKit */; };
 		3A861385F9AA7A6F541A6DFF /* Moves Quick Look Thumbnails.appex in Embed Quick Look Extensions */ = {isa = PBXBuildFile; fileRef = F5A84185D84FA0424F9E7B53 /* Moves Quick Look Thumbnails.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -98,7 +95,6 @@
 		A10000012F00000100000004 /* MovesTimelineViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000012F00000100000003 /* MovesTimelineViews.swift */; platformFilter = ios; };
 		A10000012F00000100000006 /* MovesDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000012F00000100000005 /* MovesDetailViews.swift */; platformFilter = ios; };
 		A10000012F00000100000008 /* MovesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000012F00000100000007 /* MovesSettingsView.swift */; platformFilter = ios; };
-		B10000012F00000100000002 /* MovesHelp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000012F00000100000001 /* MovesHelp.swift */; };
 		A10000012F00000100000108 /* AppIconPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000012F00000100000107 /* AppIconPicker.swift */; platformFilter = ios; };
 		A10000012F00000100000208 /* GeneratedAppIcons.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000012F00000100000207 /* GeneratedAppIcons.swift */; platformFilter = ios; };
 		A20000012FA0000100000001 /* HealthWorkoutRouteImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000012FA0000100000000 /* HealthWorkoutRouteImporter.swift */; platformFilter = ios; };
@@ -127,6 +123,10 @@
 		A70000012FF0000100000001 /* MovesShareViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000012FF0000100000000 /* MovesShareViews.swift */; platformFilter = ios; };
 		A80000012FF0000100000001 /* MovesJumpToDateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A80000012FF0000100000000 /* MovesJumpToDateView.swift */; };
 		A90000012FF0000100000001 /* ShareMapAggregate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000012FF0000100000000 /* ShareMapAggregate.swift */; };
+		A90000014000000100000002 /* HistoryMapScalabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000014000000100000001 /* HistoryMapScalabilityTests.swift */; };
+		A90000014000000100000004 /* TimelineDayPresentationStagingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000014000000100000003 /* TimelineDayPresentationStagingTests.swift */; };
+		A90000014000000100000006 /* DayMapSnapshotCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000014000000100000005 /* DayMapSnapshotCacheTests.swift */; };
+		B10000012F00000100000002 /* MovesHelp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000012F00000100000001 /* MovesHelp.swift */; };
 		B10000013000000100000001 /* MovesAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000013000000100000000 /* MovesAppIntents.swift */; platformFilter = ios; };
 		B40000012FC0000100000001 /* RouteFileImportWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000012FC0000100000002 /* RouteFileImportWorker.swift */; };
 		B41000012FC0000100000001 /* ImportedTransportModeInference.swift in Sources */ = {isa = PBXBuildFile; fileRef = B41000012FC0000100000000 /* ImportedTransportModeInference.swift */; };
@@ -280,11 +280,11 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		A90000014000000100000001 /* HistoryMapScalabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryMapScalabilityTests.swift; sourceTree = "<group>"; };
-		A90000014000000100000003 /* TimelineDayPresentationStagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineDayPresentationStagingTests.swift; sourceTree = "<group>"; };
-		A90000014000000100000005 /* DayMapSnapshotCacheTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DayMapSnapshotCacheTests.swift; sourceTree = "<group>"; };
+		067102BA1F9377F5CC46A40E /* MovesStartupInstrumentation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MovesStartupInstrumentation.swift; sourceTree = "<group>"; };
 		11F1C2226A3138B0E8A6CDA0 /* ThumbnailProvider.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ThumbnailProvider.swift; sourceTree = "<group>"; };
 		12385AFA0A4838B03CF27C15 /* OtherVisitsAtPlaceView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = OtherVisitsAtPlaceView.swift; sourceTree = "<group>"; };
+		177000000000000000000002 /* TimelineDayNavigationWorker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineDayNavigationWorker.swift; sourceTree = "<group>"; };
+		177000000000000000000004 /* TimelineDayNavigationWorkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineDayNavigationWorkerTests.swift; sourceTree = "<group>"; };
 		2FD1F14D125105528B9C0872 /* RegularPlaceQueryWorker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RegularPlaceQueryWorker.swift; sourceTree = "<group>"; };
 		306C76D6C18F826A87D8E707 /* Moves Quick Look Preview.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Moves Quick Look Preview.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		30A1B6C2D9E14B7A8F0C1123 /* QuickLookPreview.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = QuickLookPreview.entitlements; sourceTree = "<group>"; };
@@ -350,9 +350,6 @@
 		609CEA33FBE3C59E6FB3F232 /* PreviewProvider.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PreviewProvider.swift; sourceTree = "<group>"; };
 		85023B46CB5AEA6FD3B42A4A /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.0.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
 		897102BA1F9377F5CC46A40E /* TimelineDayPresentationWorker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TimelineDayPresentationWorker.swift; sourceTree = "<group>"; };
-		177000000000000000000002 /* TimelineDayNavigationWorker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineDayNavigationWorker.swift; sourceTree = "<group>"; };
-		177000000000000000000004 /* TimelineDayNavigationWorkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineDayNavigationWorkerTests.swift; sourceTree = "<group>"; };
-		067102BA1F9377F5CC46A40E /* MovesStartupInstrumentation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MovesStartupInstrumentation.swift; sourceTree = "<group>"; };
 		9A1B00012F00000100000001 /* MovesTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MovesTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		9A1B00012F00000100000002 /* TimelineAssemblerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineAssemblerTests.swift; sourceTree = "<group>"; };
 		9A1B00012F00000100000011 /* PhotosIntegrationDebugTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotosIntegrationDebugTests.swift; sourceTree = "<group>"; };
@@ -361,7 +358,6 @@
 		A10000012F00000100000003 /* MovesTimelineViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesTimelineViews.swift; sourceTree = "<group>"; };
 		A10000012F00000100000005 /* MovesDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesDetailViews.swift; sourceTree = "<group>"; };
 		A10000012F00000100000007 /* MovesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesSettingsView.swift; sourceTree = "<group>"; };
-		B10000012F00000100000001 /* MovesHelp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesHelp.swift; sourceTree = "<group>"; };
 		A10000012F00000100000107 /* AppIconPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconPicker.swift; sourceTree = "<group>"; };
 		A10000012F00000100000207 /* GeneratedAppIcons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedAppIcons.swift; sourceTree = "<group>"; };
 		A20000012FA0000100000000 /* HealthWorkoutRouteImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthWorkoutRouteImporter.swift; sourceTree = "<group>"; };
@@ -391,6 +387,10 @@
 		A70000012FF0000100000000 /* MovesShareViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesShareViews.swift; sourceTree = "<group>"; };
 		A80000012FF0000100000000 /* MovesJumpToDateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesJumpToDateView.swift; sourceTree = "<group>"; };
 		A90000012FF0000100000000 /* ShareMapAggregate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareMapAggregate.swift; sourceTree = "<group>"; };
+		A90000014000000100000001 /* HistoryMapScalabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryMapScalabilityTests.swift; sourceTree = "<group>"; };
+		A90000014000000100000003 /* TimelineDayPresentationStagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineDayPresentationStagingTests.swift; sourceTree = "<group>"; };
+		A90000014000000100000005 /* DayMapSnapshotCacheTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DayMapSnapshotCacheTests.swift; sourceTree = "<group>"; };
+		B10000012F00000100000001 /* MovesHelp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesHelp.swift; sourceTree = "<group>"; };
 		B10000013000000100000000 /* MovesAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesAppIntents.swift; sourceTree = "<group>"; };
 		B41000012FC0000100000000 /* ImportedTransportModeInference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedTransportModeInference.swift; sourceTree = "<group>"; };
 		B41000012FC0000100000002 /* ImportedTransportModeInferenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedTransportModeInferenceTests.swift; sourceTree = "<group>"; };
@@ -1311,12 +1311,12 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = QuickLookPreview/QuickLookPreview.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = QuickLookPreview/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.quicklookpreview;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1461,7 +1461,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = Moves/Moves.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				DEVELOPMENT_ASSET_PATHS = "\"Moves/Preview Content\"";
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1507,7 +1507,7 @@
 					"@executable_path/Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -1529,7 +1529,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = Moves/Moves.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				DEVELOPMENT_ASSET_PATHS = "\"Moves/Preview Content\"";
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1575,7 +1575,7 @@
 					"@executable_path/Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -1595,12 +1595,12 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = QuickLookPreview/QuickLookPreview.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = QuickLookPreview/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.quicklookpreview;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1618,12 +1618,12 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = QuickLookThumbnails/QuickLookThumbnails.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = QuickLookThumbnails/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.quicklookthumbnails;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1696,14 +1696,14 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "Moves Watch App/MovesWatch.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Moves Watch App/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -1722,14 +1722,14 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "Moves Watch App/MovesWatch.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Moves Watch App/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -1748,7 +1748,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = "Moves Widgets/MovesWidgets.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Moves Widgets/MovesWidgets-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -1756,7 +1756,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1775,7 +1775,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = "Moves Widgets/MovesWidgets.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Moves Widgets/MovesWidgets-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -1783,7 +1783,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1802,7 +1802,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = "Moves Widgets/MovesWidgets.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Moves Widgets/MovesWidgets-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -1810,7 +1810,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.watchkitapp.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -1829,7 +1829,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = "Moves Widgets/MovesWidgets.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Moves Widgets/MovesWidgets-Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -1837,7 +1837,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.watchkitapp.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -1856,12 +1856,12 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = QuickLookThumbnails/QuickLookThumbnails.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 240;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = QuickLookThumbnails/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2026.23;
+				MARKETING_VERSION = 2026.24;
 				PRODUCT_BUNDLE_IDENTIFIER = de.holgerkrupp.Moves.quicklookthumbnails;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

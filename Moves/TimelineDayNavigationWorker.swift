@@ -17,6 +17,11 @@ struct TimelineDayNavigationWindow: Sendable, Equatable {
     let hasNewerDays: Bool
 }
 
+struct TimelineDayNavigationRecentResult: Sendable, Equatable {
+    let window: TimelineDayNavigationWindow
+    let recentDays: [TimelineDayNavigationMetadata]
+}
+
 /// Invalidates asynchronous date/ID lookup chains as soon as a newer selection starts.
 @MainActor
 final class TimelineDayNavigationRequestGate {
@@ -103,15 +108,25 @@ actor TimelineDayNavigationWorker {
     }
 
     func recentWindow(limit: Int, sidebarLimit: Int) throws -> TimelineDayNavigationWindow {
+        try recentWindowAndDays(limit: limit, sidebarLimit: sidebarLimit).window
+    }
+
+    func recentWindowAndDays(limit: Int, sidebarLimit: Int) throws -> TimelineDayNavigationRecentResult {
         let days = try newestDays(limit: sidebarLimit)
         let pager = Array(days.prefix(max(0, limit)).reversed())
         guard let first = pager.first, let last = pager.last else {
-            return TimelineDayNavigationWindow(days: pager, hasOlderDays: false, hasNewerDays: false)
+            return TimelineDayNavigationRecentResult(
+                window: TimelineDayNavigationWindow(days: pager, hasOlderDays: false, hasNewerDays: false),
+                recentDays: days
+            )
         }
-        return TimelineDayNavigationWindow(
-            days: pager,
-            hasOlderDays: try hasDay(olderThan: first.dayStart),
-            hasNewerDays: try hasDay(newerThan: last.dayStart)
+        return TimelineDayNavigationRecentResult(
+            window: TimelineDayNavigationWindow(
+                days: pager,
+                hasOlderDays: try hasDay(olderThan: first.dayStart),
+                hasNewerDays: try hasDay(newerThan: last.dayStart)
+            ),
+            recentDays: days
         )
     }
 

@@ -5,6 +5,27 @@ import XCTest
 
 final class TimelineDayNavigationWorkerTests: XCTestCase {
     @MainActor
+    func testInitialTimelineLoadIsSharedAndTodaySelectionDoesNotStartFallbackQuery() async throws {
+        let container = try MovesTimelineStore.makeApplicationContainer(
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none
+        )
+        let context = ModelContext(container)
+        let todayStart = Calendar.current.startOfDay(for: .now)
+        context.insert(DayTimeline(dayStart: todayStart))
+        try context.save()
+
+        let store = TimelineDayWindowStore()
+        await store.loadInitial(using: context)
+        XCTAssertTrue(store.selectLoadedDay(dayKey: DayTimeline.makeDayKey(for: todayStart)))
+        await store.loadInitial(using: context)
+
+        XCTAssertEqual(store.launchQueryCounts.initialRecentWindowFetches, 1)
+        XCTAssertEqual(store.launchQueryCounts.explicitWindowReloads, 0)
+        XCTAssertEqual(store.launchQueryCounts.loadedTodaySelections, 1)
+    }
+
+    @MainActor
     func testLaterSelectionInvalidatesAnOlderSuspendedDayLookup() async throws {
         let gate = TimelineDayNavigationRequestGate()
         let olderLookup = gate.begin()

@@ -2749,6 +2749,9 @@ struct DayMapStrip: View {
     @State private var localIsShowingFullScreenMap = false
     @State private var collapsedSnapshotImage: UIImage?
     @State private var collapsedSnapshotKey: String?
+    @State private var heroFallbackImage: UIImage?
+    @State private var heroFallbackKey: String?
+    @State private var heroMapReady = false
 
     private var placeMarkers: [PlaceMarker] {
         presentationCache.placeMarkers
@@ -2855,6 +2858,9 @@ struct DayMapStrip: View {
                 refreshCamera(for: newSelection)
             }
             .onChange(of: dayTimeline.dayKey) { _, _ in
+                heroMapReady = false
+                heroFallbackImage = nil
+                heroFallbackKey = nil
                 let cachedPresentation = DayMapPresentationCacheStore.value(
                     for: dayTimeline.dayKey,
                     rawMode: routeDisplayMode == .rawOSLocationFixes
@@ -2968,8 +2974,43 @@ struct DayMapStrip: View {
     private var mapView: some View {
         GeometryReader { proxy in
             if proxy.size.width > 1, proxy.size.height > 1 {
-                Map(position: $camera, interactionModes: [.pan, .zoom]) {
-                    mapContent
+                let size = CGSize(width: proxy.size.width, height: proxy.size.height)
+                let fallbackKey = collapsedSnapshotRefreshKey(for: size)
+                ZStack {
+                    Map(position: $camera, interactionModes: [.pan, .zoom]) {
+                        mapContent
+                    }
+                    if usesHeroStyle, !isShowingFullScreenMap, !heroMapReady {
+                        Group {
+                            if heroFallbackKey == fallbackKey, let heroFallbackImage {
+                                Image(uiImage: heroFallbackImage)
+                                    .resizable()
+                                    .scaledToFill()
+                            } else {
+                                Color(uiColor: .secondarySystemBackground)
+                            }
+                        }
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                        .task(id: fallbackKey) {
+                            heroMapReady = false
+                            heroFallbackImage = await DayMapSnapshotCache.image(
+                                for: fallbackKey,
+                                dayKey: dayTimeline.dayKey
+                            )
+                            heroFallbackKey = fallbackKey
+                            // Let MapKit attach and begin drawing underneath the safe
+                            // snapshot/placeholder before revealing the interactive map.
+                            try? await Task.sleep(for: .milliseconds(180))
+                            guard !Task.isCancelled else { return }
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                heroMapReady = true
+                            }
+                            MovesStartupInstrumentation.event("firstMapContentDisplayed")
+                        }
+                    }
                 }
             } else {
                 Color.clear

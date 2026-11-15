@@ -257,7 +257,6 @@ struct MovesApp: App {
                     )
                 }
             }
-            .animation(.default, value: runtime.preparationState)
             .task {
                 await runtime.prepare()
             }
