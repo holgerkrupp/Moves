@@ -122,6 +122,13 @@ struct ExplorationDerivedStatistics: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        guard schemaVersion == Self.schemaVersion else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schemaVersion,
+                in: container,
+                debugDescription: "Unsupported Exploration statistics schema \(schemaVersion)"
+            )
+        }
         rasterVersion = try container.decode(FogRasterVersion.self, forKey: .rasterVersion)
         generatedAt = try container.decode(Date.self, forKey: .generatedAt)
         includeFlight = try container.decode(Bool.self, forKey: .includeFlight)
@@ -194,8 +201,12 @@ enum ExplorationStatisticsBuilder {
         for shard in shards {
             try Task.checkCancellation()
             if shard.logicalStart != nil || shard.logicalEnd != nil { datedSourceCount += 1 }
-            if let date = shard.logicalStart { firstEvidenceDate = min(firstEvidenceDate ?? date, date) }
-            if let date = shard.logicalEnd { lastEvidenceDate = max(lastEvidenceDate ?? date, date) }
+            if let date = shard.logicalStart ?? shard.logicalEnd {
+                firstEvidenceDate = min(firstEvidenceDate ?? date, date)
+            }
+            if let date = shard.logicalEnd ?? shard.logicalStart {
+                lastEvidenceDate = max(lastEvidenceDate ?? date, date)
+            }
             for block in shard.blocks {
                 for layer in block.layers {
                     if let current = merged[block.id]?[layer.layer] {
@@ -297,10 +308,10 @@ enum ExplorationStatisticsBuilder {
                                 y: id.y * FogRasterV1.cellsPerBlock + UInt32(row)
                             ))
                             guard let country = try resolver.country(for: cell, sampleGrid: 3) else { continue }
-                            if let date = shard.logicalStart {
+                            if let date = shard.logicalStart ?? shard.logicalEnd {
                                 countryFirstEvidenceDates[country.id] = min(countryFirstEvidenceDates[country.id] ?? date, date)
                             }
-                            if let date = shard.logicalEnd {
+                            if let date = shard.logicalEnd ?? shard.logicalStart {
                                 countryLastEvidenceDates[country.id] = max(countryLastEvidenceDates[country.id] ?? date, date)
                             }
                         }

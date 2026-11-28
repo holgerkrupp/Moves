@@ -15,6 +15,46 @@ enum ExplorationReadiness: String, Codable, Sendable {
     case needsRebuild
 }
 
+enum ExplorationPreparationStage: String, Codable, Sendable {
+    case idle
+    case sourceFetch
+    case routeInput
+    case raster
+    case mergedCache
+    case countryDayIndex
+    case checkpointCommit
+}
+
+enum ExplorationPreparationDeferralReason: String, Codable, Sendable {
+    case backgroundRefreshUnavailable
+    case protectedDataUnavailable
+    case fileProtectionMigrationIncomplete
+    case lowPowerMode
+    case thermalState
+    case importActive
+}
+
+struct ExplorationPreparationDeferralError: Error, LocalizedError, Equatable, Sendable {
+    let reason: ExplorationPreparationDeferralReason
+
+    var errorDescription: String? {
+        switch reason {
+        case .backgroundRefreshUnavailable:
+            "Background preparation is unavailable on this device."
+        case .protectedDataUnavailable:
+            "Preparation is deferred until protected data is available."
+        case .fileProtectionMigrationIncomplete:
+            "Preparation is deferred until Exploration file protection migration completes."
+        case .lowPowerMode:
+            "Preparation is deferred while Low Power Mode is enabled."
+        case .thermalState:
+            "Preparation is deferred while the device is thermally constrained."
+        case .importActive:
+            "Preparation is deferred while route import is active."
+        }
+    }
+}
+
 struct ExplorationPreparationCheckpoint: Codable, Equatable, Sendable {
     var readiness: ExplorationReadiness = .notStarted
     var nextDayKey: String?
@@ -33,6 +73,19 @@ struct ExplorationPreparationCheckpoint: Codable, Equatable, Sendable {
     /// Lease used to recover a checkpoint left in the processing state after
     /// termination or a background-task expiration.
     var processingLeaseUntil: Date?
+    /// The last durable stage boundary. A non-idle stage means the current
+    /// day may have resumable derived work even when `isProcessing` is false.
+    var activeStage: ExplorationPreparationStage = .idle
+    var activeDayKey: String?
+    var activeLane: ExplorationWorkLane?
+    /// Stage progress is deliberately coarse: only completed durable stage
+    /// units are reported. In-progress cache cursors remain owned by the
+    /// cache's pending-work record rather than being guessed here.
+    var completedStageUnits = 0
+    var totalStageUnits: Int?
+    var pendingDerivedWork = false
+    var activeSourceRevision: UInt64?
+    var lastDeferralReason: ExplorationPreparationDeferralReason?
     var updatedAt = Date.distantPast
 
     private enum CodingKeys: String, CodingKey {
@@ -47,6 +100,14 @@ struct ExplorationPreparationCheckpoint: Codable, Equatable, Sendable {
         case successfulRuntime
         case isProcessing
         case processingLeaseUntil
+        case activeStage
+        case activeDayKey
+        case activeLane
+        case completedStageUnits
+        case totalStageUnits
+        case pendingDerivedWork
+        case activeSourceRevision
+        case lastDeferralReason
         case updatedAt
     }
 
@@ -65,6 +126,14 @@ struct ExplorationPreparationCheckpoint: Codable, Equatable, Sendable {
         successfulRuntime = try container.decodeIfPresent(TimeInterval.self, forKey: .successfulRuntime) ?? 0
         isProcessing = try container.decodeIfPresent(Bool.self, forKey: .isProcessing) ?? false
         processingLeaseUntil = try container.decodeIfPresent(Date.self, forKey: .processingLeaseUntil)
+        activeStage = try container.decodeIfPresent(ExplorationPreparationStage.self, forKey: .activeStage) ?? .idle
+        activeDayKey = try container.decodeIfPresent(String.self, forKey: .activeDayKey)
+        activeLane = try container.decodeIfPresent(ExplorationWorkLane.self, forKey: .activeLane)
+        completedStageUnits = try container.decodeIfPresent(Int.self, forKey: .completedStageUnits) ?? 0
+        totalStageUnits = try container.decodeIfPresent(Int.self, forKey: .totalStageUnits)
+        pendingDerivedWork = try container.decodeIfPresent(Bool.self, forKey: .pendingDerivedWork) ?? false
+        activeSourceRevision = try container.decodeIfPresent(UInt64.self, forKey: .activeSourceRevision)
+        lastDeferralReason = try container.decodeIfPresent(ExplorationPreparationDeferralReason.self, forKey: .lastDeferralReason)
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
     }
 }
@@ -108,6 +177,11 @@ struct ExplorationPreparationStatistics: Sendable, Equatable {
         return now.addingTimeInterval(secondsPerDay * Double(remainingDayCount))
     }
 
+    var activeStageProgressFraction: Double? {
+        guard let total = checkpoint.totalStageUnits, total > 0 else { return nil }
+        return min(max(Double(checkpoint.completedStageUnits) / Double(total), 0), 1)
+    }
+
     init(checkpoint: ExplorationPreparationCheckpoint, now: Date = .now) {
         self.checkpoint = checkpoint
         self.now = now
@@ -117,15 +191,25 @@ struct ExplorationPreparationStatistics: Sendable, Equatable {
 struct ExplorationPreparationBudget: Sendable {
     var maximumDays: Int
     var deadline: ContinuousClock.Instant?
+    /// Time reserved for unwinding and durable checkpoint publication.
+    var deadlineSafetyInterval: TimeInterval
 
-    init(maximumDays: Int = 1, deadline: ContinuousClock.Instant? = nil) {
+    init(
+        maximumDays: Int = 1,
+        deadline: ContinuousClock.Instant? = nil,
+        deadlineSafetyInterval: TimeInterval = 2
+    ) {
         self.maximumDays = maximumDays
         self.deadline = deadline
+        self.deadlineSafetyInterval = max(0, deadlineSafetyInterval)
     }
 
-    func check() throws {
+    func check(minimumRemaining: TimeInterval = 0) throws {
         try Task.checkCancellation()
-        if let deadline, ContinuousClock.now >= deadline { throw CancellationError() }
+        if let deadline,
+           ContinuousClock.now.advanced(by: .seconds(deadlineSafetyInterval + max(0, minimumRemaining))) >= deadline {
+            throw CancellationError()
+        }
     }
 }
 
@@ -155,6 +239,11 @@ private struct ExplorationDayInput: Sendable {
     let dayStart: Date
     let routes: [ExplorationRouteInput]
     let visits: [ExplorationCoordinate]
+}
+
+enum ExplorationPreparationExecutionContext: Sendable, Equatable {
+    case foreground
+    case background
 }
 
 enum ExplorationStorageLocations {
@@ -266,7 +355,7 @@ enum ExplorationPreparation {
     /// Migration shares the same single-writer gate as shard preparation so
     /// atomic replacements cannot race a worker reading or replacing a file.
     static func runProtectionMigrationBatch() async throws -> Bool {
-        await coordinator.acquire()
+        try await coordinator.acquire()
         do {
             let complete = try ExplorationFileProtectionMigration.run()
             await coordinator.release()
@@ -294,13 +383,19 @@ enum ExplorationPreparation {
     static func runSlice(
         in modelContainer: ModelContainer,
         rootURL: URL = ExplorationStorageLocations.rootURL,
-        budget: ExplorationPreparationBudget = ExplorationPreparationBudget()
+        budget: ExplorationPreparationBudget = ExplorationPreparationBudget(),
+        executionContext: ExplorationPreparationExecutionContext = .foreground
     ) async throws -> ExplorationPreparationResult {
-        await coordinator.acquire()
+        try await coordinator.acquire()
         UserDefaults.standard.set(UUID().uuidString, forKey: "Moves.exploration.bg.activeSliceID")
         await diagnostics.start(stage: "slice-start")
         do {
-            let result = try await runSliceExclusively(in: modelContainer, rootURL: rootURL, budget: budget)
+            let result = try await runSliceExclusively(
+                in: modelContainer,
+                rootURL: rootURL,
+                budget: budget,
+                executionContext: executionContext
+            )
             let lane = await diagnostics.failureContext().lane
             ExplorationPreparationBackgroundTask.recordCompletedSlice(days: result.daysProcessed, lane: lane)
             await coordinator.release()
@@ -309,7 +404,12 @@ enum ExplorationPreparation {
             let failureContext = await diagnostics.failureContext()
             await diagnostics.fail(error.localizedDescription)
             if let itemID = failureContext.itemID {
-                if error is CancellationError {
+                if let deferral = error as? ExplorationPreparationDeferralError {
+                    try? await ExplorationWorkQueue.shared.deferForResource(
+                        itemID,
+                        reason: deferral.reason.rawValue
+                    )
+                } else if error is CancellationError {
                     try? await ExplorationWorkQueue.shared.deferAfterCancellation(itemID)
                 } else if error is ProtectedDataUnavailableError {
                     try? await ExplorationWorkQueue.shared.deferForProtectedData(itemID, error: "Protected Exploration file unavailable")
@@ -317,7 +417,16 @@ enum ExplorationPreparation {
                     try? await ExplorationWorkQueue.shared.retry(itemID, error: error.localizedDescription)
                 }
             }
-            if failureContext.itemID == nil,
+            if let deferral = error as? ExplorationPreparationDeferralError {
+                var checkpoint = (try? await ExplorationPreparationCheckpointStore(rootURL: rootURL).load())
+                    ?? ExplorationPreparationCheckpoint()
+                checkpoint.readiness = checkpoint.processedDayCount > 0 ? .partiallyReady : .notStarted
+                checkpoint.lastDeferralReason = deferral.reason
+                checkpoint.isProcessing = false
+                checkpoint.processingLeaseUntil = nil
+                checkpoint.updatedAt = .now
+                try? await ExplorationPreparationCheckpointStore(rootURL: rootURL).save(checkpoint)
+            } else if failureContext.itemID == nil,
                let dayKey = failureContext.dayKey,
                failureContext.lane == ExplorationWorkLane.historical.title {
                 try? await ExplorationWorkQueue.shared.enqueue(dayKeys: [dayKey], lane: .historical)
@@ -327,6 +436,7 @@ enum ExplorationPreparation {
                     checkpoint.nextDayKey = dayKey
                 }
                 checkpoint.readiness = .partiallyReady
+                checkpoint.lastDeferralReason = nil
                 checkpoint.isProcessing = false
                 checkpoint.processingLeaseUntil = nil
                 checkpoint.updatedAt = .now
@@ -335,6 +445,7 @@ enum ExplorationPreparation {
                 var checkpoint = (try? await ExplorationPreparationCheckpointStore(rootURL: rootURL).load())
                 checkpoint?.isProcessing = false
                 checkpoint?.processingLeaseUntil = nil
+                checkpoint?.lastDeferralReason = nil
                 checkpoint?.updatedAt = .now
                 if let checkpoint {
                     try? await ExplorationPreparationCheckpointStore(rootURL: rootURL).save(checkpoint)
@@ -348,13 +459,15 @@ enum ExplorationPreparation {
     private static func runSliceExclusively(
         in modelContainer: ModelContainer,
         rootURL: URL,
-        budget: ExplorationPreparationBudget
+        budget: ExplorationPreparationBudget,
+        executionContext: ExplorationPreparationExecutionContext
     ) async throws -> ExplorationPreparationResult {
         let startedWorkAt = Date.now
         guard budget.maximumDays > 0 else {
             throw PreparationError.budgetExceeded
         }
-        try await ExplorationPreparationResourceGate.check()
+        try budget.check(minimumRemaining: 1)
+        try ExplorationPreparationResourceGate.check(context: executionContext)
         let checkpointStore = ExplorationPreparationCheckpointStore(rootURL: rootURL)
         var checkpoint = try await checkpointStore.load()
         let sourceWorker = ExplorationPreparationSourceWorker(modelContainer: modelContainer)
@@ -371,11 +484,21 @@ enum ExplorationPreparation {
             checkpoint.isProcessing = false
             checkpoint.processingLeaseUntil = nil
         }
+        checkpoint.lastDeferralReason = nil
+        checkpoint.activeStage = .sourceFetch
+        checkpoint.completedStageUnits = 0
+        checkpoint.totalStageUnits = 1
+        checkpoint.updatedAt = now
+        try await checkpointStore.save(checkpoint)
         // Count the bounded DayTimeline work units, not LocationSample rows. This is
         // persisted for the debug projection and is never performed by SwiftUI.
         await diagnostics.start(stage: "source-fetch")
+        try budget.check(minimumRemaining: 1)
         let currentDayCount = try await sourceWorker.dayCount()
+        try budget.check(minimumRemaining: 1)
         await diagnostics.finish(stage: "source-fetch")
+        checkpoint.completedStageUnits = 1
+        checkpoint.updatedAt = .now
         checkpoint.totalDayCount = max(checkpoint.totalDayCount ?? 0, currentDayCount)
         checkpoint.processedDayCount = max(checkpoint.processedDayCount, checkpoint.preparedShardCount)
         UserDefaults.standard.set(
@@ -384,12 +507,16 @@ enum ExplorationPreparation {
         )
         checkpoint.readiness = .preparing
         checkpoint.isProcessing = true
-        checkpoint.processingLeaseUntil = now.addingTimeInterval(15 * 60)
+        checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
+        checkpoint.activeStage = .routeInput
+        checkpoint.completedStageUnits = 0
+        checkpoint.totalStageUnits = 1
         checkpoint.updatedAt = now
         try await checkpointStore.save(checkpoint)
 
         let workQueue = ExplorationWorkQueue.shared
         await diagnostics.start(stage: "route-input")
+        try budget.check(minimumRemaining: 1)
         let shouldAdvanceHistorical = try await workQueue.shouldAdvanceHistoricalCursor()
         let claimedWork = shouldAdvanceHistorical ? [] : try await workQueue.claim(maximum: 1)
         var claimedWorkID = claimedWork.first?.id
@@ -399,16 +526,47 @@ enum ExplorationPreparation {
 
         let input: ExplorationDayInput
         let isQueuedWork: Bool
-        if let queued = claimedWork.first,
-           let queuedInput = try await sourceWorker.day(with: queued.dayKey) {
-            input = queuedInput
-            isQueuedWork = true
-        } else {
-            if let queued = claimedWork.first {
+        if let queued = claimedWork.first {
+            try budget.check(minimumRemaining: 1)
+            if let queuedInput = try await sourceWorker.day(with: queued.dayKey) {
+                try budget.check(minimumRemaining: 1)
+                input = queuedInput
+                isQueuedWork = true
+            } else {
                 try await workQueue.complete(queued.id)
                 claimedWorkID = nil
                 await diagnostics.clearWork()
+                try budget.check(minimumRemaining: 1)
+                guard let historicalInput = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) else {
+                    let outstanding = try await workQueue.snapshot()
+                    try await workQueue.recordHistoricalCursorProgress()
+                    let hasOutstandingWork = outstanding.queuedCount + outstanding.delayedCount + outstanding.processingCount > 0
+                    checkpoint.readiness = hasOutstandingWork
+                        ? .partiallyReady
+                        : (checkpoint.processedDayCount == 0 ? .notStarted : .ready)
+                    checkpoint.activeStage = .checkpointCommit
+                    checkpoint.completedStageUnits = 0
+                    checkpoint.totalStageUnits = 1
+                    checkpoint.isProcessing = false
+                    checkpoint.processingLeaseUntil = nil
+                    checkpoint.updatedAt = .now
+                    try await checkpointStore.save(checkpoint)
+                    checkpoint.activeStage = .idle
+                    checkpoint.activeDayKey = nil
+                    checkpoint.activeLane = nil
+                    checkpoint.completedStageUnits = 0
+                    checkpoint.totalStageUnits = nil
+                    checkpoint.pendingDerivedWork = false
+                    checkpoint.activeSourceRevision = nil
+                    checkpoint.updatedAt = .now
+                    try await checkpointStore.save(checkpoint)
+                    return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
+                }
+                input = historicalInput
+                isQueuedWork = false
             }
+        } else {
+            try budget.check(minimumRemaining: 1)
             guard let historicalInput = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) else {
                 let outstanding = try await workQueue.snapshot()
                 try await workQueue.recordHistoricalCursorProgress()
@@ -416,14 +574,35 @@ enum ExplorationPreparation {
                 checkpoint.readiness = hasOutstandingWork
                     ? .partiallyReady
                     : (checkpoint.processedDayCount == 0 ? .notStarted : .ready)
+                checkpoint.activeStage = .checkpointCommit
+                checkpoint.completedStageUnits = 0
+                checkpoint.totalStageUnits = 1
                 checkpoint.isProcessing = false
                 checkpoint.processingLeaseUntil = nil
+                checkpoint.updatedAt = .now
+                try await checkpointStore.save(checkpoint)
+                checkpoint.activeStage = .idle
+                checkpoint.activeDayKey = nil
+                checkpoint.activeLane = nil
+                checkpoint.completedStageUnits = 0
+                checkpoint.totalStageUnits = nil
+                checkpoint.pendingDerivedWork = false
+                checkpoint.activeSourceRevision = nil
+                checkpoint.updatedAt = .now
                 try await checkpointStore.save(checkpoint)
                 return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
             }
             input = historicalInput
             isQueuedWork = false
         }
+
+        try budget.check(minimumRemaining: 1)
+        checkpoint.activeDayKey = input.dayKey
+        checkpoint.activeLane = isQueuedWork ? claimedWork.first?.lane : .historical
+        checkpoint.completedStageUnits = 1
+        checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
+        checkpoint.updatedAt = .now
+        try await checkpointStore.save(checkpoint)
 
         await diagnostics.finish(
             stage: "route-input",
@@ -444,51 +623,114 @@ enum ExplorationPreparation {
             }
             try await workQueue.recordHistoricalCursorProgress()
             checkpoint.successfulRuntime += max(0, Date.now.timeIntervalSince(startedWorkAt))
+            checkpoint.activeStage = .checkpointCommit
+            checkpoint.completedStageUnits = 0
+            checkpoint.totalStageUnits = 1
+            checkpoint.updatedAt = .now
             checkpoint.readiness = .partiallyReady
             checkpoint.isProcessing = false
             checkpoint.processingLeaseUntil = nil
             checkpoint.updatedAt = .now
             try await checkpointStore.save(checkpoint)
+            checkpoint.activeStage = .idle
+            checkpoint.activeDayKey = nil
+            checkpoint.activeLane = nil
+            checkpoint.completedStageUnits = 1
+            checkpoint.pendingDerivedWork = false
+            checkpoint.lastDeferralReason = nil
+            checkpoint.updatedAt = .now
+            try await checkpointStore.save(checkpoint)
             return ExplorationPreparationResult(daysProcessed: 1, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
         }
-        try budget.check()
-        try await ExplorationPreparationResourceGate.check()
+        try budget.check(minimumRemaining: 1)
+        try ExplorationPreparationResourceGate.check(context: executionContext)
         let sources = ExplorationShardFileStore(rootURL: rootURL)
         let sourceID = "day:\(input.dayKey)"
         let cache = ExplorationMergedCache(rootURL: rootURL, shardStore: sources)
+        try budget.check(minimumRemaining: 1)
         let pendingShard = try await cache.pendingPreparationShard(sourceID: sourceID)
-        await diagnostics.start(stage: "raster", dayKey: input.dayKey, routeCount: input.routes.count)
+        checkpoint.activeStage = pendingShard == nil ? .raster : .mergedCache
+        checkpoint.completedStageUnits = 0
+        checkpoint.totalStageUnits = pendingShard == nil ? 1 : nil
+        checkpoint.pendingDerivedWork = true
+        checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
+        checkpoint.updatedAt = .now
+        try await checkpointStore.save(checkpoint)
+        await diagnostics.start(
+            stage: pendingShard == nil ? "raster" : "merged-cache",
+            dayKey: input.dayKey,
+            routeCount: input.routes.count
+        )
         let shard: ExplorationShard
         if let pendingShard {
             shard = pendingShard
         } else {
+            try budget.check(minimumRemaining: 1)
             let previousRevision = try await sources.read(sourceID: sourceID)?.revision ?? 0
-            shard = try await Task.detached(priority: .utility) {
+            try budget.check(minimumRemaining: 1)
+            let rasterTask = Task.detached(priority: .utility) {
                 try ExplorationPerformance.measure("shard generation") {
                     try makeShard(from: input, revision: previousRevision + 1, budget: budget)
                 }
-            }.value
+            }
+            shard = try await withTaskCancellationHandler {
+                try await rasterTask.value
+            } onCancel: {
+                rasterTask.cancel()
+            }
         }
-        await diagnostics.finish(stage: "raster", dayKey: input.dayKey, routeCount: input.routes.count)
-        await diagnostics.start(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
+        try budget.check(minimumRemaining: 1)
+        if pendingShard == nil {
+            await diagnostics.finish(stage: "raster", dayKey: input.dayKey, routeCount: input.routes.count)
+        }
+        checkpoint.activeSourceRevision = shard.revision
+        checkpoint.activeStage = .mergedCache
+        checkpoint.completedStageUnits = 0
+        checkpoint.totalStageUnits = nil
+        checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
+        checkpoint.updatedAt = .now
+        try await checkpointStore.save(checkpoint)
+        if pendingShard == nil {
+            await diagnostics.start(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
+        }
         try await cache.replaceShard(shard, updateCountryPresence: false, deadline: budget.deadline)
+        try budget.check(minimumRemaining: 1)
         await diagnostics.finish(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
+        checkpoint.completedStageUnits = 1
+        checkpoint.totalStageUnits = 1
+        checkpoint.activeStage = .countryDayIndex
+        checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
+        checkpoint.updatedAt = .now
+        try await checkpointStore.save(checkpoint)
         // Keep the compact country-day index moving with the same bounded
         // source unit. This is deliberately one-shard work and does not scan
         // the rest of the history from the preparation slice.
         await diagnostics.start(stage: "country-day-index", dayKey: input.dayKey, routeCount: input.routes.count)
         try await ExplorationCountryPresenceIndexStore(rootURL: rootURL).update(with: shard, deadline: budget.deadline)
+        try budget.check(minimumRemaining: 1)
         if budget.deadline != nil {
             try await cache.markCountryPresenceComplete(sourceID: sourceID, revision: shard.revision)
             try await cache.finalizePreparationMerge(sourceID: sourceID, revision: shard.revision)
         }
+        checkpoint.pendingDerivedWork = false
+        checkpoint.completedStageUnits = 1
+        checkpoint.totalStageUnits = 1
+        checkpoint.updatedAt = .now
         await diagnostics.finish(stage: "country-day-index", dayKey: input.dayKey, routeCount: input.routes.count)
+        checkpoint.activeStage = .checkpointCommit
+        checkpoint.completedStageUnits = 0
+        checkpoint.totalStageUnits = 1
+        checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
+        checkpoint.updatedAt = .now
+        try await checkpointStore.save(checkpoint)
+        var advancedHistoricalCursor = false
         if !isQueuedWork {
             checkpoint.nextDayKey = input.dayKey
             checkpoint.processedThroughDayKey = input.dayKey
             if checkpoint.processedHistoricalDayKeys.insert(input.dayKey).inserted {
                 checkpoint.preparedShardCount += 1
                 checkpoint.processedDayCount += 1
+                advancedHistoricalCursor = true
                 UserDefaults.standard.set(Date.now, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceAt")
                 UserDefaults.standard.set(input.dayKey, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceDay")
             }
@@ -496,6 +738,7 @@ enum ExplorationPreparation {
             if checkpoint.processedHistoricalDayKeys.insert(input.dayKey).inserted {
                 checkpoint.preparedShardCount += 1
                 checkpoint.processedDayCount += 1
+                advancedHistoricalCursor = true
                 UserDefaults.standard.set(Date.now, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceAt")
                 UserDefaults.standard.set(input.dayKey, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceDay")
             }
@@ -504,8 +747,11 @@ enum ExplorationPreparation {
         checkpoint.readiness = .partiallyReady
         checkpoint.isProcessing = false
         checkpoint.processingLeaseUntil = nil
+        checkpoint.activeStage = .checkpointCommit
+        checkpoint.completedStageUnits = 1
+        checkpoint.totalStageUnits = 1
         checkpoint.updatedAt = .now
-        if !isQueuedWork {
+        if advancedHistoricalCursor {
             checkpoint.successfulRuntime += max(0, Date.now.timeIntervalSince(startedWorkAt))
         }
         await diagnostics.start(stage: "checkpoint-commit", dayKey: input.dayKey, routeCount: input.routes.count)
@@ -516,6 +762,15 @@ enum ExplorationPreparation {
         } else if !isQueuedWork {
             try await workQueue.recordHistoricalCursorProgress()
         }
+        checkpoint.activeStage = .idle
+        checkpoint.activeDayKey = nil
+        checkpoint.activeLane = nil
+        checkpoint.completedStageUnits = 0
+        checkpoint.totalStageUnits = nil
+        checkpoint.activeSourceRevision = nil
+        checkpoint.lastDeferralReason = nil
+        checkpoint.updatedAt = .now
+        try await checkpointStore.save(checkpoint)
         return ExplorationPreparationResult(
             daysProcessed: 1,
             routesProcessed: input.routes.count,
@@ -545,20 +800,31 @@ enum ExplorationPreparation {
             adaptiveDayLimit = min(maximumDays, 16)
         }
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(maximumDuration))
+        let requestedDeadline = clock.now.advanced(by: .seconds(maximumDuration))
+        let deadline: ContinuousClock.Instant
+        if let existingDeadline = sliceBudget.deadline, existingDeadline < requestedDeadline {
+            deadline = existingDeadline
+        } else {
+            deadline = requestedDeadline
+        }
         var results: [ExplorationPreparationResult] = []
         results.reserveCapacity(adaptiveDayLimit)
 
-        while results.count < adaptiveDayLimit, clock.now < deadline {
+        while results.count < adaptiveDayLimit,
+              clock.now.advanced(by: .seconds(sliceBudget.deadlineSafetyInterval + 1)) < deadline {
             try Task.checkCancellation()
-            try await ExplorationPreparationResourceGate.check()
+            try ExplorationPreparationResourceGate.check(context: .background)
 
-            var boundedBudget = sliceBudget
-            boundedBudget = ExplorationPreparationBudget(maximumDays: 1, deadline: deadline)
+            let boundedBudget = ExplorationPreparationBudget(
+                maximumDays: 1,
+                deadline: deadline,
+                deadlineSafetyInterval: sliceBudget.deadlineSafetyInterval
+            )
             let result = try await runSlice(
                 in: modelContainer,
                 rootURL: rootURL,
-                budget: boundedBudget
+                budget: boundedBudget,
+                executionContext: .background
             )
             results.append(result)
 
@@ -788,6 +1054,7 @@ enum ExplorationDiagnosticReport {
             "Last successful historical advance: \(defaults.string(forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceDay") ?? "none") at \((defaults.object(forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceAt") as? Date)?.formatted(date: .numeric, time: .shortened) ?? "unknown")",
             "Queue: \(queue?.queuedCount ?? 0) queued, \(queue?.delayedCount ?? 0) delayed, \(queue?.processingCount ?? 0) processing",
             "Queue failures/backoff: \(recentQueueFailures)",
+            "Last preparation deferral: \(checkpoint?.lastDeferralReason?.rawValue ?? "none")",
             stageLine,
             "Migration v\(migration.version): \(migration.migratedFiles) files changed of \(migration.candidateEntries) entries, \(migration.remainingEntries.map(String.init) ?? "unknown") entries remaining, complete \(migration.isComplete)",
             protectionFailure,
@@ -813,52 +1080,80 @@ enum ExplorationSchedulingPolicy {
     }
 }
 
-private enum ExplorationPreparationResourceGate {
-    static func check() async throws {
+enum ExplorationPreparationResourceGate {
+    static func check(
+        context: ExplorationPreparationExecutionContext = .foreground,
+        userDefaults: UserDefaults = .standard
+    ) throws {
         try Task.checkCancellation()
+        if let reason = deferralReason(context: context, userDefaults: userDefaults) {
+            throw ExplorationPreparationDeferralError(reason: reason)
+        }
+    }
+
+    static func deferralReason(
+        context: ExplorationPreparationExecutionContext = .foreground,
+        userDefaults: UserDefaults = .standard
+    ) -> ExplorationPreparationDeferralReason? {
         #if canImport(UIKit)
-        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else {
-            throw ResourceGateError.deferred
+        if context == .background {
+            switch UIApplication.shared.backgroundRefreshStatus {
+            case .denied, .restricted:
+                return .backgroundRefreshUnavailable
+            case .available:
+                break
+            @unknown default:
+                return .backgroundRefreshUnavailable
+            }
+        }
+        guard UIApplication.shared.isProtectedDataAvailable else {
+            return .protectedDataUnavailable
+        }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            return .lowPowerMode
         }
         switch ProcessInfo.processInfo.thermalState {
         case .serious, .critical:
-            throw ResourceGateError.deferred
+            return .thermalState
         default:
             break
         }
         #endif
+
         // Import is authoritative and explicitly wins over derived work. The
         // importer can set this process-wide flag around a long foreground
         // import without coupling the two actors or starting another query.
-        guard !UserDefaults.standard.bool(forKey: "Moves.routeImport.isActive") else {
-            throw ResourceGateError.deferred
+        if userDefaults.bool(forKey: "Moves.routeImport.isActive") {
+            return .importActive
         }
-        await Task.yield()
-    }
 
-    private enum ResourceGateError: Error {
-        case deferred
+        #if os(iOS) || os(tvOS) || os(watchOS)
+        if !ExplorationFileProtectionMigration.status().isComplete {
+            return .fileProtectionMigrationIncomplete
+        }
+        #endif
+
+        return nil
     }
 }
 
 private actor ExplorationPreparationSingleFlight {
     private var isOccupied = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    func acquire() async {
-        if !isOccupied {
-            isOccupied = true
-            return
+    func acquire() async throws {
+        // Polling is intentionally sparse and cancellation-aware. A checked
+        // continuation would need a second actor protocol to remove a waiter
+        // safely when its task is cancelled.
+        while isOccupied {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(50))
         }
-        await withCheckedContinuation { waiters.append($0) }
+        try Task.checkCancellation()
+        isOccupied = true
     }
 
     func release() {
-        if waiters.isEmpty {
-            isOccupied = false
-        } else {
-            waiters.removeFirst().resume()
-        }
+        isOccupied = false
     }
 }
 
@@ -883,6 +1178,11 @@ enum ExplorationPreparationBackgroundTask {
 
     static func schedule(now: Date = .now, urgent: Bool = false) {
         guard ExplorationPreparation.isEnabled() else { return }
+        if let reason = ExplorationPreparationResourceGate.deferralReason(context: .background) {
+            defaults.set("Deferred: \(reason.rawValue)", forKey: scheduleDecisionKey)
+            defaults.set(now, forKey: "Moves.exploration.bg.lastScheduleAt")
+            return
+        }
         guard ExplorationFileProtectionMigration.status().isComplete else {
             defaults.set("Deferred: file-protection migration incomplete", forKey: scheduleDecisionKey)
             defaults.set(now, forKey: "Moves.exploration.bg.lastScheduleAt")
@@ -977,7 +1277,13 @@ enum ExplorationPreparationBackgroundTask {
             didComplete = true
             completionLock.unlock()
             defaults.set(false, forKey: "Moves.exploration.bg.isProcessing")
-            let outcome: ExplorationBGRunDiagnostic.Outcome = result == "Completed" ? .completed : (result == "Expired" ? .expired : (result == "Cancelled" ? .cancelled : .failed))
+            let outcome: ExplorationBGRunDiagnostic.Outcome = result == "Completed"
+                ? .completed
+                : (result == "Expired"
+                    ? .expired
+                    : (result == "Cancelled"
+                        ? .cancelled
+                        : (result.hasPrefix("Deferred") ? .deferred : .failed)))
             updateRun(id: runID, outcome: outcome, error: outcome == .failed ? result : nil)
             defaults.removeObject(forKey: "Moves.exploration.bg.activeRunID")
             defaults.removeObject(forKey: "Moves.exploration.bg.activeSliceID")
@@ -991,7 +1297,11 @@ enum ExplorationPreparationBackgroundTask {
                 _ = try await ExplorationPreparation.runBackgroundWindow(in: container)
                 finish(!Task.isCancelled, result: Task.isCancelled ? "Cancelled" : "Completed")
             } catch {
-                finish(false, result: Task.isCancelled ? "Cancelled" : "Failed: \(error.localizedDescription)")
+                if let deferral = error as? ExplorationPreparationDeferralError {
+                    finish(false, result: "Deferred: \(deferral.reason.rawValue)")
+                } else {
+                    finish(false, result: Task.isCancelled ? "Cancelled" : "Failed: \(error.localizedDescription)")
+                }
             }
         }
         task.expirationHandler = {

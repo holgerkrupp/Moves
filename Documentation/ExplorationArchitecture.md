@@ -28,6 +28,15 @@ uses a dedicated `@ModelActor`, reads route geometry through
 updates the local cache. Flight evidence remains a separate layer and is
 excluded from standard coverage by default.
 
+Rasterization and route-day preparation use Codable cursors rather than
+materializing a day's complete cell list. A cursor records the source identity,
+source revision, route/segment position, and any in-progress antimeridian line;
+the consumer advances it in bounded batches and leaves the current cell
+retryable when a batch is cancelled or throws. A replacement or tombstone with
+a newer source revision invalidates the checkpoint before publication, so a
+partial source cannot be reported as complete. Antimeridian segments are
+wrapped through the short path and split at the ±180° edge for rendering.
+
 ## Derived data
 
 The merged block cache is disposable and rebuilt from source shards. It also

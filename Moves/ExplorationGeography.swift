@@ -28,6 +28,64 @@ enum ExplorationGeographyError: Error, Equatable {
     case invalidDataset
 }
 
+private struct ExplorationBoundaryBounds: Sendable {
+    let minLongitude: Double
+    let maxLongitude: Double
+    let minLatitude: Double
+    let maxLatitude: Double
+
+    private var crossesAntimeridian: Bool {
+        maxLongitude - minLongitude > 180
+            && minLongitude > -180
+            && maxLongitude < 180
+    }
+
+    func contains(longitude: Double, latitude: Double) -> Bool {
+        latitude >= minLatitude && latitude <= maxLatitude
+            && longitudeContains(longitude, min: minLongitude, max: maxLongitude)
+    }
+
+    func intersects(_ bounds: FogCellGeographicBounds) -> Bool {
+        bounds.north >= minLatitude && bounds.south <= maxLatitude
+            && longitudeIntersects(bounds, min: minLongitude, max: maxLongitude)
+    }
+
+    func longitudeBuckets(offset: Double, width: Double, count: Int) -> [Int] {
+        let minimum = min(max(Int(floor((minLongitude + offset) / width)), 0), count - 1)
+        let maximum = min(max(Int(floor((maxLongitude + offset) / width)), 0), count - 1)
+        guard crossesAntimeridian else { return Array(minimum...maximum) }
+        return Array(0...minimum) + Array(maximum..<count)
+    }
+}
+
+private func longitudeContains(_ longitude: Double, min minimum: Double, max maximum: Double) -> Bool {
+    if maximum - minimum > 180 && minimum > -180 && maximum < 180 {
+        return longitude >= maximum || longitude <= minimum
+    }
+    return longitude >= minimum && longitude <= maximum
+}
+
+private func longitudeIntersects(
+    _ bounds: FogCellGeographicBounds,
+    min minimum: Double,
+    max maximum: Double
+) -> Bool {
+    if maximum - minimum > 180 && minimum > -180 && maximum < 180 {
+        return bounds.west <= minimum || bounds.east >= maximum
+    }
+    return bounds.east >= minimum && bounds.west <= maximum
+}
+
+private func validBoundaryPolygons(_ polygons: [[[[Double]]]]) -> Bool {
+    !polygons.isEmpty && polygons.allSatisfy { polygon in
+        !polygon.isEmpty && polygon.allSatisfy { ring in
+            ring.count >= 3 && ring.allSatisfy { point in
+                point.count >= 2 && point[0].isFinite && point[1].isFinite
+            }
+        }
+    }
+}
+
 /// Offline country resolver backed by the vendored Natural Earth admin-0
 /// dataset. Country assignment is separate from the Fog raster identity.
 struct ExplorationCountryResolver: Sendable {
@@ -61,18 +119,19 @@ struct ExplorationCountryResolver: Sendable {
 
     init(data: Data) throws {
         let decoded = try JSONDecoder().decode(BoundaryDataset.self, from: data)
-        guard decoded.version == 1, !decoded.countries.isEmpty else { throw ExplorationGeographyError.invalidDataset }
+        guard decoded.version == 1, !decoded.countries.isEmpty,
+              decoded.countries.allSatisfy({ validBoundaryPolygons($0.polygons) }) else {
+            throw ExplorationGeographyError.invalidDataset
+        }
         datasetVersion = decoded.version
         datasetSource = decoded.source
         countries = decoded.countries.map(BoundaryCountry.init)
         var index = [Int: [Int]]()
         for (countryIndex, country) in countries.enumerated() {
-            let minLongitudeBucket = Self.bucketCoordinate(country.minLongitude, offset: 180, width: 10, count: 36)
-            let maxLongitudeBucket = Self.bucketCoordinate(country.maxLongitude, offset: 180, width: 10, count: 36)
             let minLatitudeBucket = Self.bucketCoordinate(country.minLatitude, offset: 90, width: 10, count: 18)
             let maxLatitudeBucket = Self.bucketCoordinate(country.maxLatitude, offset: 90, width: 10, count: 18)
             for latitudeBucket in minLatitudeBucket...maxLatitudeBucket {
-                for longitudeBucket in minLongitudeBucket...maxLongitudeBucket {
+                for longitudeBucket in country.longitudeBuckets {
                     index[Self.bucketKey(longitude: longitudeBucket, latitude: latitudeBucket), default: []].append(countryIndex)
                 }
             }
@@ -105,6 +164,9 @@ struct ExplorationCountryResolver: Sendable {
     func country(for cell: FogCell, sampleGrid: Int = 5) throws -> ExplorationCountry? {
         let bounds = try FogRasterV1.geographicBounds(for: cell)
         let candidates = candidateCountries(for: bounds)
+        if let interior = candidates.first(where: { candidates.count == 1 && $0.containsEntirely(bounds) }) {
+            return ExplorationCountry(id: interior.id, name: interior.name)
+        }
         let covered = candidates.compactMap { country -> (ExplorationCountry, Double)? in
             let area = country.coveredArea(in: bounds)
             guard area > 0 else { return nil }
@@ -181,11 +243,21 @@ struct ExplorationCountryResolver: Sendable {
         let id: String
         let name: String
         let polygons: [[[[Double]]]]
-        private let polygonBounds: [BoundaryBounds]
+        private let polygonBounds: [ExplorationBoundaryBounds]
         let minLongitude: Double
         let maxLongitude: Double
         let minLatitude: Double
         let maxLatitude: Double
+
+        var longitudeBuckets: [Int] {
+            let bounds = ExplorationBoundaryBounds(
+                minLongitude: minLongitude,
+                maxLongitude: maxLongitude,
+                minLatitude: minLatitude,
+                maxLatitude: maxLatitude
+            )
+            return bounds.longitudeBuckets(offset: 180, width: 10, count: 36)
+        }
 
         init(_ record: BoundaryRecord) {
             // Natural Earth's `-99` sentinel is used for a small number of
@@ -197,7 +269,7 @@ struct ExplorationCountryResolver: Sendable {
             polygons = record.polygons
             polygonBounds = record.polygons.map { polygon in
                 let points = polygon.flatMap { $0 }
-                return BoundaryBounds(
+                return ExplorationBoundaryBounds(
                     minLongitude: points.map { $0[0] }.min() ?? -180,
                     maxLongitude: points.map { $0[0] }.max() ?? 180,
                     minLatitude: points.map { $0[1] }.min() ?? -90,
@@ -212,8 +284,8 @@ struct ExplorationCountryResolver: Sendable {
         }
 
         func contains(longitude: Double, latitude: Double) -> Bool {
-            guard latitude >= minLatitude, latitude <= maxLatitude,
-                  longitude >= minLongitude, longitude <= maxLongitude else { return false }
+            guard longitudeContains(longitude, min: minLongitude, max: maxLongitude),
+                  latitude >= minLatitude, latitude <= maxLatitude else { return false }
             return zip(polygons, polygonBounds).contains { pair in
                 let (polygon, bounds) = pair
                 guard bounds.contains(longitude: longitude, latitude: latitude) else { return false }
@@ -222,9 +294,18 @@ struct ExplorationCountryResolver: Sendable {
             }
         }
 
+        func containsEntirely(_ bounds: FogCellGeographicBounds) -> Bool {
+            let points = [
+                (longitude: bounds.west, latitude: bounds.south),
+                (longitude: bounds.west, latitude: bounds.north),
+                (longitude: bounds.east, latitude: bounds.south),
+                (longitude: bounds.east, latitude: bounds.north),
+                (longitude: (bounds.west + bounds.east) / 2, latitude: (bounds.south + bounds.north) / 2)
+            ]
+            return points.allSatisfy { contains(longitude: $0.longitude, latitude: $0.latitude) }
+        }
+
         func coveredArea(in bounds: FogCellGeographicBounds) -> Double {
-            guard bounds.north >= minLatitude, bounds.south <= maxLatitude,
-                  bounds.east >= minLongitude, bounds.west <= maxLongitude else { return 0 }
             return zip(polygons, polygonBounds).reduce(0) { total, pair in
                 let (polygon, polygonBounds) = pair
                 guard polygonBounds.intersects(bounds) else { return total }
@@ -232,23 +313,6 @@ struct ExplorationCountryResolver: Sendable {
                 let outerArea = projectedClippedRingArea(outer, in: bounds)
                 let holeArea = polygon.dropFirst().reduce(0) { $0 + projectedClippedRingArea($1, in: bounds) }
                 return total + max(0, outerArea - holeArea)
-            }
-        }
-
-        private struct BoundaryBounds: Sendable {
-            let minLongitude: Double
-            let maxLongitude: Double
-            let minLatitude: Double
-            let maxLatitude: Double
-
-            func contains(longitude: Double, latitude: Double) -> Bool {
-                latitude >= minLatitude && latitude <= maxLatitude
-                    && longitude >= minLongitude && longitude <= maxLongitude
-            }
-
-            func intersects(_ bounds: FogCellGeographicBounds) -> Bool {
-                bounds.north >= minLatitude && bounds.south <= maxLatitude
-                    && bounds.east >= minLongitude && bounds.west <= maxLongitude
             }
         }
 
@@ -266,16 +330,26 @@ struct ExplorationCountryResolver: Sendable {
 }
 
 private func pointInRing(longitude: Double, latitude: Double, ring: [[Double]]) -> Bool {
-    guard ring.count >= 3 else { return false }
+    guard ring.count >= 3,
+          ring.allSatisfy({ $0.count >= 2 && $0[0].isFinite && $0[1].isFinite }) else { return false }
     var inside = false
     var previous = ring[ring.count - 1]
     for current in ring {
+        let currentLongitude = longitudeNear(current[0], center: longitude)
+        let previousLongitude = longitudeNear(previous[0], center: longitude)
         let intersects = ((current[1] > latitude) != (previous[1] > latitude))
-            && longitude < (previous[0] - current[0]) * (latitude - current[1]) / (previous[1] - current[1]) + current[0]
+            && longitude < (previousLongitude - currentLongitude) * (latitude - current[1]) / (previous[1] - current[1]) + currentLongitude
         if intersects { inside.toggle() }
         previous = current
     }
     return inside
+}
+
+private func longitudeNear(_ value: Double, center: Double) -> Double {
+    var result = FogRasterV1.normalizedLongitude(value)
+    while result - center > 180 { result -= 360 }
+    while result - center < -180 { result += 360 }
+    return result
 }
 
 struct ExplorationAdministrativeRegion: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -293,16 +367,17 @@ struct ExplorationAdministrativeRegionResolver: Sendable {
 
     init(data: Data) throws {
         let decoded = try JSONDecoder().decode(BoundaryDataset.self, from: data)
-        guard decoded.version == 1, !decoded.regions.isEmpty else { throw ExplorationGeographyError.invalidDataset }
+        guard decoded.version == 1, !decoded.regions.isEmpty,
+              decoded.regions.allSatisfy({ validBoundaryPolygons($0.polygons) }) else {
+            throw ExplorationGeographyError.invalidDataset
+        }
         regions = decoded.regions.map(BoundaryRegion.init)
         var index = [Int: [Int]]()
         for (regionIndex, region) in regions.enumerated() {
-            let minLon = Self.bucketCoordinate(region.minLongitude, offset: 180, width: 10, count: 36)
-            let maxLon = Self.bucketCoordinate(region.maxLongitude, offset: 180, width: 10, count: 36)
             let minLat = Self.bucketCoordinate(region.minLatitude, offset: 90, width: 10, count: 18)
             let maxLat = Self.bucketCoordinate(region.maxLatitude, offset: 90, width: 10, count: 18)
             for latitude in minLat...maxLat {
-                for longitude in minLon...maxLon {
+                for longitude in region.longitudeBuckets {
                     index[Self.bucketKey(longitude: longitude, latitude: latitude), default: []].append(regionIndex)
                 }
             }
@@ -347,6 +422,11 @@ struct ExplorationAdministrativeRegionResolver: Sendable {
                 bucketIndex[Self.bucketKey(longitude: longitude, latitude: latitude)] ?? []
             }
         })
+        if let interior = indexes.compactMap({ regions[$0] }).first(where: {
+            indexes.count == 1 && $0.containsEntirely(bounds)
+        }) {
+            return ExplorationAdministrativeRegion(id: interior.id, countryID: interior.countryID, name: interior.name)
+        }
         let covered = indexes.compactMap { index -> (ExplorationAdministrativeRegion, Double)? in
             let region = regions[index]
             let area = region.coveredArea(in: bounds)
@@ -389,6 +469,7 @@ struct ExplorationAdministrativeRegionResolver: Sendable {
         let countryID: String
         let name: String
         let polygons: [[[[Double]]]]
+        private let polygonBounds: [ExplorationBoundaryBounds]
         let minLongitude: Double
         let maxLongitude: Double
         let minLatitude: Double
@@ -399,6 +480,15 @@ struct ExplorationAdministrativeRegionResolver: Sendable {
             countryID = record.countryID
             name = record.name
             polygons = record.polygons
+            polygonBounds = record.polygons.map { polygon in
+                let points = polygon.flatMap { $0 }
+                return ExplorationBoundaryBounds(
+                    minLongitude: points.map { $0[0] }.min() ?? -180,
+                    maxLongitude: points.map { $0[0] }.max() ?? 180,
+                    minLatitude: points.map { $0[1] }.min() ?? -90,
+                    maxLatitude: points.map { $0[1] }.max() ?? 90
+                )
+            }
             let points = record.polygons.flatMap { $0 }.flatMap { $0 }
             minLongitude = points.map { $0[0] }.min() ?? -180
             maxLongitude = points.map { $0[0] }.max() ?? 180
@@ -406,19 +496,41 @@ struct ExplorationAdministrativeRegionResolver: Sendable {
             maxLatitude = points.map { $0[1] }.max() ?? 90
         }
 
+        var longitudeBuckets: [Int] {
+            let bounds = ExplorationBoundaryBounds(
+                minLongitude: minLongitude,
+                maxLongitude: maxLongitude,
+                minLatitude: minLatitude,
+                maxLatitude: maxLatitude
+            )
+            return bounds.longitudeBuckets(offset: 180, width: 10, count: 36)
+        }
+
         func contains(longitude: Double, latitude: Double) -> Bool {
             guard latitude >= minLatitude, latitude <= maxLatitude,
-                  longitude >= minLongitude, longitude <= maxLongitude else { return false }
-            return polygons.contains { polygon in
+                  longitudeContains(longitude, min: minLongitude, max: maxLongitude) else { return false }
+            return zip(polygons, polygonBounds).contains { polygon, bounds in
+                guard bounds.contains(longitude: longitude, latitude: latitude) else { return false }
                 guard let outer = polygon.first, pointInRing(longitude: longitude, latitude: latitude, ring: outer) else { return false }
                 return !polygon.dropFirst().contains { pointInRing(longitude: longitude, latitude: latitude, ring: $0) }
             }
         }
 
+        func containsEntirely(_ bounds: FogCellGeographicBounds) -> Bool {
+            let points = [
+                (longitude: bounds.west, latitude: bounds.south),
+                (longitude: bounds.west, latitude: bounds.north),
+                (longitude: bounds.east, latitude: bounds.south),
+                (longitude: bounds.east, latitude: bounds.north),
+                (longitude: (bounds.west + bounds.east) / 2, latitude: (bounds.south + bounds.north) / 2)
+            ]
+            return points.allSatisfy { contains(longitude: $0.longitude, latitude: $0.latitude) }
+        }
+
         func coveredArea(in bounds: FogCellGeographicBounds) -> Double {
-            guard bounds.north >= minLatitude, bounds.south <= maxLatitude,
-                  bounds.east >= minLongitude, bounds.west <= maxLongitude else { return 0 }
-            return polygons.reduce(0) { total, polygon in
+            return zip(polygons, polygonBounds).reduce(0) { total, pair in
+                let (polygon, polygonBounds) = pair
+                guard polygonBounds.intersects(bounds) else { return total }
                 guard let outer = polygon.first else { return total }
                 let outerArea = projectedClippedRingArea(outer, in: bounds)
                 let holeArea = polygon.dropFirst().reduce(0) { $0 + projectedClippedRingArea($1, in: bounds) }

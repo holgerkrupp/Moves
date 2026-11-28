@@ -143,6 +143,45 @@ final class ExplorationTests: XCTestCase {
         XCTAssertTrue(cells.contains(FogCell(coordinate: FogRasterCoordinate(x: 64, y: 64))))
     }
 
+    func testRasterCursorResumesAtExactCellAfterBoundedBatch() throws {
+        let start = FogCell(coordinate: FogRasterCoordinate(x: 10, y: 10))
+        let end = FogCell(coordinate: FogRasterCoordinate(x: 21, y: 16))
+        let expected = FogRasterV1.cellsAlongLine(from: start, to: end)
+        var cursor = FogRasterV1.lineCursor(from: start, to: end)
+        var actual: [FogCell] = []
+
+        let firstBatch = try cursor.advance(maximumElements: 3) { actual.append($0) }
+        XCTAssertEqual(firstBatch.consumed, 3)
+        XCTAssertFalse(firstBatch.isComplete)
+
+        let checkpoint = try JSONEncoder().encode(cursor)
+        let restored = try JSONDecoder().decode(FogRasterLineCursor.self, from: checkpoint)
+        XCTAssertEqual(restored, cursor)
+        cursor = restored
+
+        while !cursor.isComplete {
+            _ = try cursor.advance(maximumElements: 2) { actual.append($0) }
+        }
+        XCTAssertEqual(actual, expected)
+        XCTAssertTrue(cursor.isComplete)
+        XCTAssertNil(cursor.next())
+    }
+
+    func testRasterCursorLeavesCurrentCellWhenConsumerThrows() throws {
+        struct TestError: Error {}
+
+        let start = FogCell(coordinate: FogRasterCoordinate(x: 20, y: 20))
+        let end = FogCell(coordinate: FogRasterCoordinate(x: 24, y: 20))
+        var cursor = FogRasterV1.lineCursor(from: start, to: end)
+        XCTAssertThrowsError(try cursor.advance(maximumElements: 10) { _ in
+            throw TestError()
+        })
+
+        var retried: [FogCell] = []
+        _ = try cursor.advance(maximumElements: 10) { retried.append($0) }
+        XCTAssertEqual(retried, FogRasterV1.cellsAlongLine(from: start, to: end))
+    }
+
     func testShardRoundTripDeterminismAndCorruption() throws {
         var bitmap = try FogBitmapBlock()
         bitmap.set(x: 0, y: 0)
@@ -189,6 +228,52 @@ final class ExplorationTests: XCTestCase {
         XCTAssertEqual(statistics.estimatedCompletionDate, Date(timeIntervalSince1970: 14_400))
     }
 
+    func testPreparationCheckpointPersistsResumableStageWithoutInventingCursorProgress() throws {
+        var checkpoint = ExplorationPreparationCheckpoint()
+        checkpoint.readiness = .preparing
+        checkpoint.activeStage = .mergedCache
+        checkpoint.activeDayKey = "2026-10-17"
+        checkpoint.activeLane = .live
+        checkpoint.completedStageUnits = 0
+        checkpoint.pendingDerivedWork = true
+        checkpoint.activeSourceRevision = 7
+
+        let data = try JSONEncoder().encode(checkpoint)
+        let decoded = try JSONDecoder().decode(ExplorationPreparationCheckpoint.self, from: data)
+        XCTAssertEqual(decoded, checkpoint)
+        XCTAssertNil(ExplorationPreparationStatistics(checkpoint: decoded).activeStageProgressFraction)
+        XCTAssertTrue(decoded.pendingDerivedWork)
+    }
+
+    func testPreparationBudgetHonorsSafetyMarginAndCancellation() throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        let budget = ExplorationPreparationBudget(
+            deadline: deadline,
+            deadlineSafetyInterval: 2
+        )
+        XCTAssertThrowsError(try budget.check()) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    func testPreparationResourceGateReportsImportDeferral() throws {
+        let suite = "ExplorationTests-ResourceGate-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "Moves.routeImport.isActive")
+
+        XCTAssertEqual(
+            ExplorationPreparationResourceGate.deferralReason(userDefaults: defaults),
+            .importActive
+        )
+        XCTAssertThrowsError(try ExplorationPreparationResourceGate.check(userDefaults: defaults)) { error in
+            XCTAssertEqual(
+                (error as? ExplorationPreparationDeferralError)?.reason,
+                .importActive
+            )
+        }
+    }
+
     func testAntimeridianRasterizationUsesShortWrappedPath() throws {
         let west = try FogRasterV1.address(for: CLLocationCoordinate2D(latitude: 10, longitude: 179.8)).cell
         let east = try FogRasterV1.address(for: CLLocationCoordinate2D(latitude: 10, longitude: -179.8)).cell
@@ -199,6 +284,55 @@ final class ExplorationTests: XCTestCase {
         XCTAssertEqual(cells.last, east)
         XCTAssertTrue(cells.contains { $0.coordinate.x > FogRasterV1.globalCellDimension - 10_000 })
         XCTAssertTrue(cells.contains { $0.coordinate.x < 10_000 })
+    }
+
+    func testReverseAntimeridianRasterizationAlsoUsesShortWrappedPath() throws {
+        let east = try FogRasterV1.address(for: CLLocationCoordinate2D(latitude: 10, longitude: -179.8)).cell
+        let west = try FogRasterV1.address(for: CLLocationCoordinate2D(latitude: 10, longitude: 179.8)).cell
+        let cells = FogRasterV1.cellsAlongLine(from: east, to: west)
+
+        XCTAssertLessThan(cells.count, 10_000)
+        XCTAssertEqual(cells.first, east)
+        XCTAssertEqual(cells.last, west)
+        XCTAssertTrue(cells.contains { $0.coordinate.x < 10_000 })
+        XCTAssertTrue(cells.contains { $0.coordinate.x > FogRasterV1.globalCellDimension - 10_000 })
+    }
+
+    func testExactAntimeridianCoordinatesShareCanonicalTraversalEndpoint() throws {
+        let positive = try FogRasterV1.address(for: CLLocationCoordinate2D(latitude: 0, longitude: 180)).cell
+        let negative = try FogRasterV1.address(for: CLLocationCoordinate2D(latitude: 0, longitude: -180)).cell
+
+        XCTAssertEqual(positive, negative)
+        XCTAssertEqual(FogRasterV1.cellsAlongLine(from: positive, to: negative), [positive])
+    }
+
+    func testRouteDayCursorCarriesSourceIdentityAndResumablePosition() throws {
+        let start = FogCell(coordinate: FogRasterCoordinate(x: 10, y: 10))
+        let end = FogCell(coordinate: FogRasterCoordinate(x: 12, y: 10))
+        var cursor = ExplorationRouteDayCursor(dayKey: "2026-10-13", sourceRevision: "move-revision-7")
+        cursor.beginSegment(routeIndex: 64, segmentIndex: 3, from: start, to: end)
+
+        var line = try XCTUnwrap(cursor.lineCursor)
+        _ = try line.advance(maximumElements: 1) { _ in }
+        cursor.lineCursor = line
+
+        let restored = try JSONDecoder().decode(
+            ExplorationRouteDayCursor.self,
+            from: JSONEncoder().encode(cursor)
+        )
+        XCTAssertEqual(restored, cursor)
+        XCTAssertEqual(restored.dayKey, "2026-10-13")
+        XCTAssertEqual(restored.sourceRevision, "move-revision-7")
+        XCTAssertEqual(restored.routeIndex, 64)
+        XCTAssertEqual(restored.segmentIndex, 3)
+        XCTAssertFalse(restored.isComplete)
+
+        cursor.finishSegment()
+        cursor.finishRoute()
+        cursor.beginVisits()
+        cursor.finishVisit()
+        cursor.finish()
+        XCTAssertTrue(cursor.isComplete)
     }
 
     func testSchedulingPolicyKeepsPendingOpportunityUnlessWorkIsEarlier() {
@@ -318,6 +452,23 @@ final class ExplorationTests: XCTestCase {
         XCTAssertEqual(snapshot.delayedCount, 1)
         let next = try await queue.claim(maximum: 1, now: now.addingTimeInterval(1))
         XCTAssertEqual(next.first?.dayKey, "2022-08-15")
+    }
+
+    func testRepeatedEnqueuePreservesRecoverableRetryBackoff() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = ExplorationWorkQueue(rootURL: root)
+        let now = Date(timeIntervalSince1970: 35_000)
+        try await queue.enqueue(dayKeys: ["2026-10-17"], lane: .live)
+        let claimedItems = try await queue.claim(maximum: 1, now: now)
+        let claimed = try XCTUnwrap(claimedItems.first)
+        try await queue.retry(claimed.id, error: "transient", now: now)
+
+        try await queue.enqueue(dayKeys: ["2026-10-17"], lane: .live)
+        let snapshot = try await queue.snapshot(now: now.addingTimeInterval(1))
+        XCTAssertEqual(snapshot.queuedCount, 0)
+        XCTAssertEqual(snapshot.delayedCount, 1)
+        XCTAssertEqual(snapshot.recentFailures.first?.attempts, 1)
     }
 
     func testRepeatedLiveWorkCannotStarveHistoricalCursor() async throws {

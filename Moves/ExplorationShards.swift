@@ -64,6 +64,8 @@ enum ExplorationShardError: Error, Equatable {
     case invalidChecksum
     case invalidBlockCount
     case invalidLayerMask
+    case invalidDate
+    case invalidDateRange
 }
 
 enum ExplorationShardCodec {
@@ -74,6 +76,7 @@ enum ExplorationShardCodec {
         guard !shard.sourceID.isEmpty, shard.sourceID.utf8.count <= UInt16.max else {
             throw ExplorationShardError.invalidSourceID
         }
+        try validateDates(start: shard.logicalStart, end: shard.logicalEnd)
         guard shard.blocks.count <= Int(maximumBlockCount) else {
             throw ExplorationShardError.invalidBlockCount
         }
@@ -131,6 +134,7 @@ enum ExplorationShardCodec {
         let revision = try reader.readUInt64()
         let logicalStart = try reader.readDate()
         let logicalEnd = try reader.readDate()
+        try validateDates(start: logicalStart, end: logicalEnd)
         let blockCount = try reader.readUInt32()
         guard blockCount <= maximumBlockCount else { throw ExplorationShardError.invalidBlockCount }
 
@@ -168,6 +172,15 @@ enum ExplorationShardCodec {
     private static func appendDate(_ value: Date?, to data: inout Data) {
         data.append(value == nil ? 0 : 1)
         appendUInt64(value.map { $0.timeIntervalSince1970.bitPattern } ?? 0, to: &data)
+    }
+
+    private static func validateDates(start: Date?, end: Date?) throws {
+        for date in [start, end].compactMap({ $0 }) where !date.timeIntervalSince1970.isFinite {
+            throw ExplorationShardError.invalidDate
+        }
+        if let start, let end, start > end {
+            throw ExplorationShardError.invalidDateRange
+        }
     }
 
     private static func appendUInt16(_ value: UInt16, to data: inout Data) {
@@ -237,7 +250,11 @@ private struct DataReader {
     mutating func readDate() throws -> Date? {
         let hasValue = try readByte()
         let bits = try readUInt64()
-        return hasValue == 0 ? nil : Date(timeIntervalSince1970: Double(bitPattern: bits))
+        guard hasValue == 0 || hasValue == 1 else { throw ExplorationShardError.invalidDate }
+        guard hasValue == 1 else { return nil }
+        let date = Date(timeIntervalSince1970: Double(bitPattern: bits))
+        guard date.timeIntervalSince1970.isFinite else { throw ExplorationShardError.invalidDate }
+        return date
     }
 }
 

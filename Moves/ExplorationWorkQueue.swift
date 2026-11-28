@@ -71,10 +71,12 @@ actor ExplorationWorkQueue {
         for dayKey in Set(dayKeys).sorted() where !dayKey.isEmpty {
             let id = "day:\(dayKey)"
             if var existing = items[id] {
-                // A newly imported/live day must be promoted ahead of old history,
-                // but a queued item already being processed keeps its lease.
-                if existing.state == .queued || lane < existing.lane {
-                    existing.lane = min(existing.lane, lane)
+                // A newly imported/live day may be promoted ahead of old history,
+                // but repeating the same enqueue must not erase retry backoff.
+                // This makes import/live notifications idempotent with respect
+                // to a recoverable publication failure.
+                if existing.state == .queued, lane < existing.lane {
+                    existing.lane = lane
                     existing.enqueuedAt = now
                     existing.lastError = nil
                     existing.nextEligibleAt = nil
@@ -92,7 +94,11 @@ actor ExplorationWorkQueue {
         var recovered = 0
         for id in items.keys {
             guard var item = items[id], item.state == .processing else { continue }
-            guard let leaseUntil = item.leaseUntil, leaseUntil <= now else { continue }
+            // Older queue records and a kill between claim and lease
+            // publication can leave a processing item without a lease. It is
+            // safe to recover it because the process-local single-flight gate
+            // prevents a live worker in this process from sharing the queue.
+            if let leaseUntil = item.leaseUntil, leaseUntil > now { continue }
             item.state = .queued
             item.leaseUntil = nil
             items[id] = item
@@ -117,9 +123,10 @@ actor ExplorationWorkQueue {
                 return $0.id < $1.id
             }
         var candidates = Array(sortedCandidates.prefix(max(0, maximum)))
-        if maximum == 1, consecutivePriorityCompletions >= 4,
+        if maximum > 0, consecutivePriorityCompletions >= 4,
            let historical = sortedCandidates.first(where: { $0.lane == .historical }) {
-            candidates = [historical]
+            let remaining = sortedCandidates.filter { $0.id != historical.id }
+            candidates = [historical] + Array(remaining.prefix(maximum - 1))
         }
 
         var claimed: [ExplorationWorkItem] = []
@@ -183,6 +190,17 @@ actor ExplorationWorkQueue {
         try save()
     }
 
+    func deferForResource(_ itemID: String, reason: String, now: Date = .now) throws {
+        try loadIfNeeded()
+        guard var item = items[itemID] else { return }
+        item.state = .queued
+        item.leaseUntil = nil
+        item.lastError = "Deferred: \(reason)"
+        item.nextEligibleAt = now.addingTimeInterval(30 * 60)
+        items[itemID] = item
+        try save()
+    }
+
     func deferAfterCancellation(_ itemID: String, now: Date = .now) throws {
         try loadIfNeeded()
         guard var item = items[itemID] else { return }
@@ -227,14 +245,15 @@ actor ExplorationWorkQueue {
 
     private func loadIfNeeded() throws {
         guard !loaded else { return }
-        loaded = true
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        let data = try ExplorationFileStorage.readData(from: url)
-        items = try JSONDecoder().decode([String: ExplorationWorkItem].self, from: data)
-        if let fairnessData = try? ExplorationFileStorage.readData(from: fairnessURL),
-           let value = try? JSONDecoder().decode(Int.self, from: fairnessData) {
-            consecutivePriorityCompletions = min(4, max(0, value))
+        if FileManager.default.fileExists(atPath: url.path) {
+            let data = try ExplorationFileStorage.readData(from: url)
+            items = try JSONDecoder().decode([String: ExplorationWorkItem].self, from: data)
+            if let fairnessData = try? ExplorationFileStorage.readData(from: fairnessURL),
+               let value = try? JSONDecoder().decode(Int.self, from: fairnessData) {
+                consecutivePriorityCompletions = min(4, max(0, value))
+            }
         }
+        loaded = true
     }
 
     private func save() throws {

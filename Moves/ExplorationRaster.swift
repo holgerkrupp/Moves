@@ -132,6 +132,220 @@ enum FogRasterError: Error, Equatable {
     case invalidBlockCoordinate
 }
 
+/// The result of consuming one bounded cursor batch.
+///
+/// Callers persist their cursor only after the corresponding staged output has
+/// been committed. A cursor that is not complete is therefore an explicit
+/// continuation, not a successfully processed day.
+struct ExplorationCursorBatch: Codable, Equatable, Sendable {
+    let consumed: Int
+    let isComplete: Bool
+}
+
+/// The common contract for bounded, resumable streams used by Exploration.
+///
+/// Implementations must leave their cursor on the current element when
+/// `visit` throws. This lets cancellation or a resource deadline retry that
+/// element without silently losing it.
+protocol ExplorationBoundedCursor {
+    associatedtype Element
+
+    var isComplete: Bool { get }
+
+    @discardableResult
+    mutating func advance(
+        maximumElements: Int,
+        visit: (Element) throws -> Void
+    ) rethrows -> ExplorationCursorBatch
+}
+
+/// A persisted position inside one complete day source unit.
+///
+/// The preparation adapter owns the route and visit inputs. It uses this
+/// value to resume at `routeIndex`/`segmentIndex`, or at `visitIndex` after all
+/// routes are staged. `lineCursor` carries the cell-level position inside the
+/// current segment. `dayKey` and `sourceRevision` prevent resuming a cursor
+/// against edited or deleted source geometry.
+struct ExplorationRouteDayCursor: Codable, Equatable, Sendable {
+    enum Stage: String, Codable, Sendable {
+        case routes
+        case visits
+        case complete
+    }
+
+    let dayKey: String
+    let sourceRevision: String
+    var stage: Stage
+    /// The next route to process, or the route containing `lineCursor`.
+    var routeIndex: Int
+    /// The next segment start coordinate within `routeIndex`.
+    var segmentIndex: Int
+    /// The next visit to process once `stage == .visits`.
+    var visitIndex: Int
+    var lineCursor: FogRasterLineCursor?
+
+    init(
+        dayKey: String,
+        sourceRevision: String,
+        stage: Stage = .routes,
+        routeIndex: Int = 0,
+        segmentIndex: Int = 0,
+        visitIndex: Int = 0,
+        lineCursor: FogRasterLineCursor? = nil
+    ) {
+        self.dayKey = dayKey
+        self.sourceRevision = sourceRevision
+        self.stage = stage
+        self.routeIndex = max(0, routeIndex)
+        self.segmentIndex = max(0, segmentIndex)
+        self.visitIndex = max(0, visitIndex)
+        self.lineCursor = lineCursor
+    }
+
+    var isComplete: Bool {
+        stage == .complete
+    }
+
+    /// Starts or restores a segment. The caller should stage the route's first
+    /// cell separately when `segmentIndex == 0`; subsequent segments include
+    /// both endpoints and the caller's set operation remains idempotent.
+    mutating func beginSegment(
+        routeIndex: Int,
+        segmentIndex: Int,
+        from: FogCell,
+        to: FogCell
+    ) {
+        stage = .routes
+        self.routeIndex = max(0, routeIndex)
+        self.segmentIndex = max(0, segmentIndex)
+        lineCursor = FogRasterLineCursor(from: from, to: to)
+    }
+
+    /// Marks the current segment as staged and advances to the next segment.
+    mutating func finishSegment() {
+        segmentIndex += 1
+        lineCursor = nil
+    }
+
+    /// Marks the current route as staged and starts at its next route.
+    mutating func finishRoute() {
+        routeIndex += 1
+        segmentIndex = 0
+        lineCursor = nil
+    }
+
+    mutating func beginVisits() {
+        stage = .visits
+        lineCursor = nil
+    }
+
+    mutating func finishVisit() {
+        visitIndex += 1
+    }
+
+    mutating func finish() {
+        stage = .complete
+        lineCursor = nil
+    }
+}
+
+/// A lazy Bresenham traversal in canonical Fog cell coordinates.
+///
+/// X is unwrapped only for the duration of the traversal. The shorter direct
+/// or wrapped delta is selected, while every yielded cell is normalized back
+/// into the canonical `0 ..< globalCellDimension` range. No cell array is
+/// allocated and the complete state is Codable for durable continuation.
+struct FogRasterLineCursor: Codable, Equatable, Sendable, IteratorProtocol, ExplorationBoundedCursor {
+    typealias Element = FogCell
+
+    private let endX: Int
+    private let endY: Int
+    private let stepX: Int
+    private let stepY: Int
+    private let deltaX: Int
+    private let deltaY: Int
+    private var x: Int
+    private var y: Int
+    private var error: Int
+    private var finished = false
+
+    init(from start: FogCell, to end: FogCell) {
+        let startX = Int(start.coordinate.x)
+        let startY = Int(start.coordinate.y)
+        let directDelta = Int(end.coordinate.x) - startX
+        let dimension = Int(FogRasterV1.globalCellDimension)
+        let wrappedDelta = directDelta >= 0 ? directDelta - dimension : directDelta + dimension
+        let chosenDelta = abs(wrappedDelta) < abs(directDelta) ? wrappedDelta : directDelta
+
+        self.x = startX
+        self.y = startY
+        self.endX = startX + chosenDelta
+        self.endY = Int(end.coordinate.y)
+        self.deltaX = abs(chosenDelta)
+        self.deltaY = -abs(self.endY - startY)
+        self.stepX = startX < self.endX ? 1 : -1
+        self.stepY = startY < self.endY ? 1 : -1
+        self.error = self.deltaX + self.deltaY
+    }
+
+    var isComplete: Bool {
+        finished
+    }
+
+    /// Returns the next canonical cell, or nil after the endpoint has been
+    /// consumed. `advance(maximumElements:visit:)` is preferable when output
+    /// must be committed atomically before the cursor moves past a cell.
+    mutating func next() -> FogCell? {
+        guard !finished else { return nil }
+        let cell = currentCell
+        consumeCurrent()
+        return cell
+    }
+
+    @discardableResult
+    mutating func advance(
+        maximumElements: Int,
+        visit: (FogCell) throws -> Void
+    ) rethrows -> ExplorationCursorBatch {
+        guard maximumElements > 0, !finished else {
+            return ExplorationCursorBatch(consumed: 0, isComplete: finished)
+        }
+
+        var consumed = 0
+        while consumed < maximumElements, !finished {
+            // Consume only after the callback succeeds. A thrown cancellation
+            // or deadline therefore resumes at this exact cell.
+            try visit(currentCell)
+            consumeCurrent()
+            consumed += 1
+        }
+        return ExplorationCursorBatch(consumed: consumed, isComplete: finished)
+    }
+
+    private var currentCell: FogCell {
+        let dimension = Int(FogRasterV1.globalCellDimension)
+        let wrappedX = ((x % dimension) + dimension) % dimension
+        return FogCell(coordinate: FogRasterCoordinate(x: UInt32(wrappedX), y: UInt32(y)))
+    }
+
+    private mutating func consumeCurrent() {
+        if x == endX && y == endY {
+            finished = true
+            return
+        }
+
+        let twiceError = 2 * error
+        if twiceError >= deltaY {
+            error += deltaY
+            x += stepX
+        }
+        if twiceError <= deltaX {
+            error += deltaX
+            y += stepY
+        }
+    }
+}
+
 enum FogRasterV1 {
     static let version = FogRasterVersion.fogRasterV1
     static let baseTileZoom = 9
@@ -233,11 +447,17 @@ enum FogRasterV1 {
         return result
     }
 
-    /// The same integer line traversal used by the canonical raster boundary. It
-    /// operates after coordinate projection, so no second geographic grid is introduced.
+    /// Creates a lazy, resumable traversal in the canonical Fog raster.
+    static func lineCursor(from start: FogCell, to end: FogCell) -> FogRasterLineCursor {
+        FogRasterLineCursor(from: start, to: end)
+    }
+
+    /// The small collector retained for tests and compatibility. Production
+    /// callers should use `lineCursor(from:to:)` and consume bounded batches.
     static func cellsAlongLine(from start: FogCell, to end: FogCell) -> [FogCell] {
         var result: [FogCell] = []
-        forEachCellAlongLine(from: start, to: end) { result.append($0) }
+        var cursor = lineCursor(from: start, to: end)
+        _ = cursor.advance(maximumElements: Int.max) { result.append($0) }
         return result
     }
 
@@ -246,36 +466,7 @@ enum FogRasterV1 {
         to end: FogCell,
         _ visit: (FogCell) throws -> Void
     ) rethrows {
-        var x0 = Int(start.coordinate.x)
-        var y0 = Int(start.coordinate.y)
-        var x1 = Int(end.coordinate.x)
-        let y1 = Int(end.coordinate.y)
-        // Longitude wraps at the antimeridian. Traverse the shortest projected
-        // path, then wrap generated cells back into the canonical raster.
-        let dimension = Int(FogRasterV1.globalCellDimension)
-        if x1 - x0 > dimension / 2 {
-            x1 -= dimension
-        } else if x0 - x1 > dimension / 2 {
-            x1 += dimension
-        }
-        let dx = abs(x1 - x0)
-        let sx = x0 < x1 ? 1 : -1
-        let dy = -abs(y1 - y0)
-        let sy = y0 < y1 ? 1 : -1
-        var error = dx + dy
-        while true {
-            let wrappedX = ((x0 % dimension) + dimension) % dimension
-            try visit(FogCell(coordinate: FogRasterCoordinate(x: UInt32(wrappedX), y: UInt32(y0))))
-            if x0 == x1 && y0 == y1 { break }
-            let twiceError = 2 * error
-            if twiceError >= dy {
-                error += dy
-                x0 += sx
-            }
-            if twiceError <= dx {
-                error += dx
-                y0 += sy
-            }
-        }
+        var cursor = lineCursor(from: start, to: end)
+        _ = try cursor.advance(maximumElements: Int.max, visit: visit)
     }
 }
