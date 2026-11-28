@@ -1546,6 +1546,7 @@ protocol TimelineRepository {
     func latestPlace(before date: Date, excluding placeID: UUID?) throws -> VisitPlace?
     func placesForGapFilling(onDayWithKey dayKey: String) throws -> [VisitPlace]
     func samples(from startDate: Date, to endDate: Date) throws -> [LocationSample]
+    func move(withID moveID: UUID) throws -> MoveSegment?
     func hasAutomaticMoveContaining(
         startPlace: VisitPlace,
         endPlace: VisitPlace,
@@ -1969,7 +1970,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         .map(\.id)
 
         for moveID in moveIDs {
-            guard let move = try findMove(byID: moveID) else { continue }
+            guard let move = try move(withID: moveID) else { continue }
             _ = try collapseDuplicateMoves(around: move)
         }
 
@@ -2357,7 +2358,12 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let timeline = try timeline(for: startDate)
 
         let existing = try findMove(byDedupeKey: dedupeKey)
-            ?? findMove(startPlaceID: startPlace.id, endPlaceID: endPlace.id)
+            ?? findMove(
+                startPlaceID: startPlace.id,
+                endPlaceID: endPlace.id,
+                nearStartDate: startDate,
+                nearEndDate: endDate
+            )
             ?? findSimilarMove(
                 startCoordinate: startPlace.coordinate,
                 endCoordinate: endPlace.coordinate,
@@ -2404,6 +2410,19 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let canonical = try collapseDuplicateMoves(around: move, addingSamples: samples)
         for sample in samples {
             sample.moveSegment = canonical
+        }
+
+        // A sparse sample-only excursion may initially use the known origin
+        // as both endpoints. If a later CLVisit creates a distinct place at
+        // that same coordinate and interval, preserve the canonical move but
+        // retarget its endpoint instead of letting duplicate collapse restore
+        // the provisional self-loop.
+        if transportModeProvenance == .automatic,
+           canonical.endPlace?.id != endPlace.id,
+           let canonicalEndPlace = canonical.endPlace,
+           Self.distanceMeters(from: canonicalEndPlace.coordinate, to: endPlace.coordinate) <= Self.placeDedupeDistanceThreshold,
+           abs(canonical.endDate.timeIntervalSince(endDate)) <= Self.moveDedupeTimeWindow {
+            canonical.endPlace = endPlace
         }
         if saveImmediately {
             try saveIfNeeded()
@@ -2581,10 +2600,20 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         }
     }
 
-    private func findMove(startPlaceID: UUID, endPlaceID: UUID) throws -> MoveSegment? {
+    private func findMove(
+        startPlaceID: UUID,
+        endPlaceID: UUID,
+        nearStartDate: Date,
+        nearEndDate: Date
+    ) throws -> MoveSegment? {
+        let windowStart = nearStartDate.addingTimeInterval(-Self.containedMoveSearchWindow)
+        let windowEnd = nearEndDate.addingTimeInterval(Self.containedMoveSearchWindow)
         var descriptor = FetchDescriptor<MoveSegment>(
             predicate: #Predicate { move in
-                move.startPlace?.id == startPlaceID && move.endPlace?.id == endPlaceID
+                move.startPlace?.id == startPlaceID
+                    && move.endPlace?.id == endPlaceID
+                    && move.startDate <= windowEnd
+                    && move.endDate >= windowStart
             },
             sortBy: [SortDescriptor(\MoveSegment.createdAt, order: .forward)]
         )
@@ -2604,7 +2633,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         return try modelContext.fetch(descriptor).first
     }
 
-    private func findMove(byID moveID: UUID) throws -> MoveSegment? {
+    func move(withID moveID: UUID) throws -> MoveSegment? {
         var descriptor = FetchDescriptor<MoveSegment>(
             predicate: #Predicate { move in
                 move.id == moveID

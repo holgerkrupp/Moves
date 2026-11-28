@@ -131,7 +131,13 @@ struct DayTimelinePageContent: View {
     }
 
     private var liveRouteSnapshot: LiveRouteTrackingSnapshot? {
-        liveRouteTrackingSnapshot(for: dayTimeline, captureManager: captureManager)
+        guard !isLoadingPresentation else { return nil }
+        return liveRouteTrackingSnapshot(for: dayTimeline, captureManager: captureManager)
+    }
+
+    private var defersAuxiliaryPresentationUntilRowsPublish: Bool {
+        let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
+        return dayTimeline.dayKey == todayKey && isLoadingPresentation
     }
 
     private var timelineRows: [TimelineEntryRow] {
@@ -379,6 +385,7 @@ struct DayTimelinePageContent: View {
             if let cached = DayTimelinePresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode) {
                 presentationCache = cached
                 importedDataStatus = cached.hasImportedRouteData
+                isLoadingPresentation = false
                 MovesStartupInstrumentation.event("selectedDayPresentationEnd")
                 markTimelineInteractiveIfNeeded()
                 return
@@ -392,6 +399,7 @@ struct DayTimelinePageContent: View {
                     dayStart: dayTimeline.dayStart,
                     dayKey: dayTimeline.dayKey,
                     generation: presentationGeneration,
+                    includeExactCounts: false,
                     includeRouteGeometry: false
                 )
                 guard !Task.isCancelled else { return }
@@ -409,6 +417,11 @@ struct DayTimelinePageContent: View {
             MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
             guard !Task.isCancelled else { return }
             presentationCache = cache
+            // Publish the complete model-free row result before exact counts and route
+            // geometry. Reuse the existing in-memory cache; SwiftData remains the only
+            // persistence authority for timeline content.
+            DayTimelinePresentationCacheStore.store(cache, for: dayTimeline.dayKey, rawMode: rawMode)
+            isLoadingPresentation = false
             MovesStartupInstrumentation.event("selectedDayPresentationEnd")
             markTimelineInteractiveIfNeeded()
 
@@ -436,8 +449,9 @@ struct DayTimelinePageContent: View {
                 // preparation fails or the worker is cancelled.
             }
         }
-        .task(id: "route-matching|\(presentationRefreshKey)|\(isActive ? 1 : 0)|\(routeDisplayMode.rawValue)") {
-            guard isActive,
+        .task(id: "route-matching|\(presentationRefreshKey)|\(isActive ? 1 : 0)|\(routeDisplayMode.rawValue)|row:\(isLoadingPresentation ? 1 : 0)") {
+            guard !isLoadingPresentation,
+                  isActive,
                   RawLocationFixPresentation.schedulesRouteMatching(in: routeDisplayMode),
                   !Task.isCancelled else { return }
             do {
@@ -572,12 +586,14 @@ struct DayTimelinePageContent: View {
 
     private var macContent: some View {
         VStack(spacing: 10) {
-            DayMapStrip(
-                dayTimeline: dayTimeline,
-                isActive: isActive,
-                selection: $mapSelection,
-                isTimelineScrollActive: timelineScrollState.isScrolling
-            )
+            if !defersAuxiliaryPresentationUntilRowsPublish {
+                DayMapStrip(
+                    dayTimeline: dayTimeline,
+                    isActive: isActive,
+                    selection: $mapSelection,
+                    isTimelineScrollActive: timelineScrollState.isScrolling
+                )
+            }
 
             importedDataReviewButton
 
@@ -603,7 +619,8 @@ struct DayTimelinePageContent: View {
     private var portraitContent: some View {
         ScrollView {
             VStack(spacing: 10) {
-                if horizontalSizeClass != .compact {
+                if horizontalSizeClass != .compact,
+                   !defersAuxiliaryPresentationUntilRowsPublish {
                     DayMapStrip(
                         dayTimeline: dayTimeline,
                         isActive: isActive,
@@ -636,15 +653,19 @@ struct DayTimelinePageContent: View {
             height: DayMapStrip.collapsedMapHeight,
             enabled: horizontalSizeClass == .compact
         ) {
-            DayMapStrip(
-                dayTimeline: dayTimeline,
-                isActive: isActive,
-                selection: $mapSelection,
-                fillsAvailableSpace: true,
-                usesHeroStyle: true,
-                fullScreenMapState: $isShowingFullScreenMap,
-                isTimelineScrollActive: timelineScrollState.isScrolling
-            )
+            if !defersAuxiliaryPresentationUntilRowsPublish {
+                DayMapStrip(
+                    dayTimeline: dayTimeline,
+                    isActive: isActive,
+                    selection: $mapSelection,
+                    fillsAvailableSpace: true,
+                    usesHeroStyle: true,
+                    fullScreenMapState: $isShowingFullScreenMap,
+                    isTimelineScrollActive: timelineScrollState.isScrolling
+                )
+            } else {
+                Color.clear.frame(height: 0)
+            }
         }
         .overlay(alignment: .top) {
             if horizontalSizeClass == .compact {
@@ -658,13 +679,17 @@ struct DayTimelinePageContent: View {
 
     private var landscapeContent: some View {
         LandscapeSplitView {
-            DayMapStrip(
-                dayTimeline: dayTimeline,
-                isActive: isActive,
-                selection: $mapSelection,
-                fillsAvailableSpace: true,
-                isTimelineScrollActive: timelineScrollState.isScrolling
-            )
+            if !defersAuxiliaryPresentationUntilRowsPublish {
+                DayMapStrip(
+                    dayTimeline: dayTimeline,
+                    isActive: isActive,
+                    selection: $mapSelection,
+                    fillsAvailableSpace: true,
+                    isTimelineScrollActive: timelineScrollState.isScrolling
+                )
+            } else {
+                Color.clear
+            }
         } controlPane: {
             ScrollView {
                 VStack(spacing: 10) {

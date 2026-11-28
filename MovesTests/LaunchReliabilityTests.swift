@@ -336,6 +336,31 @@ final class LaunchReliabilityTests: XCTestCase {
         XCTAssertEqual(window.launchQueryCounts.loadedTodaySelections, 1)
     }
 
+    func testTodayHydratesBeforeInitialPagerLoadReturns() async throws {
+        let container = try makeInMemoryContainer()
+        let context = ModelContext(container)
+        let today = Calendar.current.startOfDay(for: .now)
+        for offset in 0..<2_000 {
+            let date = Calendar.current.date(byAdding: .day, value: -offset, to: today)!
+            context.insert(DayTimeline(dayStart: date))
+        }
+        try context.save()
+
+        let window = TimelineDayWindowStore()
+        let loadTask = Task { @MainActor in
+            await window.loadInitial(using: context)
+        }
+
+        await Task.yield()
+
+        XCTAssertEqual(
+            window.todayDay?.dayKey,
+            DayTimeline.makeDayKey(for: today),
+            "Today should be hydrated before the bounded pager/sidebar query completes"
+        )
+        await loadTask.value
+    }
+
     func testNormalStartupDoesNotUseFallback() async throws {
         let container = try makeInMemoryContainer()
         let fallbackCalls = LockedCounter()

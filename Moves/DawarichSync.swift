@@ -680,9 +680,17 @@ final class LocationServiceSyncManager: ObservableObject {
         self.modelContainer = modelContainer
         self.defaults = defaults
         self.client = client
+#if targetEnvironment(simulator)
+        // The simulator has no usable private CloudKit container. Keep the
+        // sync service constructible for launch and XCTest, while retaining
+        // the real cross-device lease backend on devices.
+        let backend: CrossDeviceWorkCoordinator.Backend = .legacySwiftDataForTesting
+#else
+        let backend: CrossDeviceWorkCoordinator.Backend = .cloudKit
+#endif
         self.crossDeviceWorkCoordinator = CrossDeviceWorkCoordinator(
             modelContainer: modelContainer,
-            backend: .cloudKit
+            backend: backend
         )
     }
 

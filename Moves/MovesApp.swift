@@ -62,10 +62,13 @@ enum MovesStartupMilestone {
 }
 
 final class MovesAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    private(set) static var wasLaunchedForLocation = false
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        Self.wasLaunchedForLocation = launchOptions?[.location] != nil
         application.applicationSupportsShakeToEdit = true
         UNUserNotificationCenter.current().delegate = self
         DailyTimelineBackup.registerBackgroundTask()
@@ -276,6 +279,7 @@ struct MovesApp: App {
                     startDeferredServices()
                 }
             } else {
+                runtime.captureManager?.prepareForBackgroundPersistence()
                 runtime.didStartActiveServices = false
                 runtime.cancelDeferredMaintenance()
             }
@@ -763,6 +767,14 @@ final class MovesAppRuntime: ObservableObject {
                     }
                     self.importedRouteDataSummary = MovesStartupInstrumentation.measureConstruction("routeSummaryConstruction") {
                         ImportedRouteDataSummaryStore(modelContainer: container)
+                    }
+
+                    if MovesAppDelegate.wasLaunchedForLocation {
+                        // A Core Location relaunch can happen while the scene is
+                        // still in the background. Start native low-energy
+                        // monitoring as soon as the store and capture service are
+                        // ready; the active-scene path is not sufficient here.
+                        await captureManager.start()
                     }
 
                 }

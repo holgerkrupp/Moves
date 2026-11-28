@@ -164,9 +164,14 @@ actor ImportedTransportModeInferenceWorker {
 
 enum ImportedTransportModeRefinement {
     static func run(in modelContainer: ModelContainer) async {
+#if targetEnvironment(simulator)
+        let backend: CrossDeviceWorkCoordinator.Backend = .legacySwiftDataForTesting
+#else
+        let backend: CrossDeviceWorkCoordinator.Backend = .cloudKit
+#endif
         let coordinator = CrossDeviceWorkCoordinator(
             modelContainer: modelContainer,
-            backend: .cloudKit
+            backend: backend
         )
         let workKey = BackgroundWorkKey(
             kind: "transportInference",

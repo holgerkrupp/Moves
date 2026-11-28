@@ -739,9 +739,14 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private let automaticallyFillsVisitGaps: () -> Bool
     private let routeMatchingScheduler: InferredMoveRouteMatchingScheduler?
     private let terrestrialRouteProber: TerrestrialRouteFeasibilityProber
+    private let sampleReconciliation = LocationSampleReconciliation()
     private var pendingLiveSampleCount = 0
     private var pendingLiveDayKeys = Set<String>()
+    private var pendingLiveSamples: [LocationSample] = []
+    private var pendingLiveSampleWindow: DateInterval?
     private var pendingLiveSampleSaveTask: Task<Void, Never>?
+    private var pendingSampleReconciliationTask: Task<Void, Never>?
+    private var pendingSampleReconciliationSamples: [LocationSample] = []
 
     init(
         repository: TimelineRepository,
@@ -765,17 +770,40 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         guard !locations.isEmpty else { return }
 
         do {
-            _ = try repository.appendSamples(
+            let shouldPersistImmediately: Bool = {
+                switch source {
+                case .visit, .significantChange, .watchSignificantChange,
+                     .launchBackfill, .authorizationGrant:
+                    return true
+                case .manualPreciseCapture, .routeTracking, .watchRouteTracking,
+                     .timelineOpen, .fileRouteImport, .healthWorkoutRoute:
+                    return false
+                }
+            }()
+            let insertedSamples = try repository.appendSamples(
                 from: locations,
                 source: source,
-                saveImmediately: false
+                saveImmediately: shouldPersistImmediately
             )
+            pendingLiveSamples.append(contentsOf: insertedSamples)
             pendingLiveSampleCount += locations.count
             pendingLiveDayKeys.formUnion(
                 locations.map { DayTimeline.makeDayKey(for: $0.timestamp) }
             )
+            let timestamps = locations.map(\.timestamp)
+            if let first = timestamps.min(), let last = timestamps.max() {
+                let interval = DateInterval(start: first, end: last)
+                if let existing = pendingLiveSampleWindow {
+                    pendingLiveSampleWindow = DateInterval(
+                        start: min(existing.start, interval.start),
+                        end: max(existing.end, interval.end)
+                    )
+                } else {
+                    pendingLiveSampleWindow = interval
+                }
+            }
 
-            if pendingLiveSampleCount >= Self.liveSampleSaveBatchSize {
+            if shouldPersistImmediately || pendingLiveSampleCount >= Self.liveSampleSaveBatchSize {
                 try flushPendingLiveSamples()
             } else {
                 schedulePendingLiveSampleSave()
@@ -986,16 +1014,71 @@ final class DefaultTimelineAssembler: TimelineAssembler {
 
         try repository.saveIfNeeded()
         let changedDayKeys = pendingLiveDayKeys.sorted()
+        let reconciliationSamples = pendingLiveSamples
         for dayKey in changedDayKeys {
             ExplorationIncrementalHooks.enqueueLiveDay(dayKey)
         }
         pendingLiveSampleCount = 0
         pendingLiveDayKeys.removeAll(keepingCapacity: true)
+        pendingLiveSampleWindow = nil
+        pendingLiveSamples.removeAll(keepingCapacity: true)
         NotificationCenter.default.post(
             name: .movesLocationSamplesDidChange,
             object: nil,
             userInfo: ["dayKeys": changedDayKeys]
         )
+        if !reconciliationSamples.isEmpty {
+            scheduleSampleReconciliation(for: reconciliationSamples)
+        }
+    }
+
+    private func scheduleSampleReconciliation(for samples: [LocationSample]) {
+        pendingSampleReconciliationSamples.append(contentsOf: samples)
+        guard pendingSampleReconciliationTask == nil else { return }
+        pendingSampleReconciliationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            let samples = self.pendingSampleReconciliationSamples
+            self.pendingSampleReconciliationSamples.removeAll(keepingCapacity: true)
+            self.pendingSampleReconciliationTask = nil
+            await self.reconcileRecentSamples(samples)
+        }
+    }
+
+    /// Reconciles sparse persisted observations without requiring a CLVisit boundary.
+    /// It remains conservative: no observed place anchor or no meaningful return
+    /// means samples stay samples instead of becoming fabricated movement.
+    private func reconcileRecentSamples(_ triggerSamples: [LocationSample]) async {
+        do {
+            guard let firstSample = triggerSamples.min(by: { $0.timestamp < $1.timestamp }),
+                  let origin = try repository.latestPlace(before: firstSample.timestamp, excluding: nil)
+            else { return }
+            let result = try sampleReconciliation.reconcile(
+                afterPersisting: triggerSamples,
+                from: origin,
+                using: repository
+            )
+            guard let moveID = result.moveID else { return }
+            switch result.status {
+            case .created, .updated:
+                break
+            case .noChange:
+                return
+            }
+            let move = try repository.move(withID: moveID)
+            if let move {
+                routeMatchingScheduler?.scheduleRouteMatching(for: move)
+                NotificationCenter.default.post(
+                    name: .movesMoveDataDidChange,
+                    object: move,
+                    userInfo: ["dayKeys": [DayTimeline.makeDayKey(for: move.startDate)]]
+                )
+            }
+        } catch {
+            #if DEBUG
+            print("Recent sample reconciliation deferred: \(error.localizedDescription)")
+            #endif
+        }
     }
 
     private func movementLocations(
@@ -1146,6 +1229,10 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     @Published private(set) var isRecordingPreciseLocationSample = false
 
     private let manager = CLLocationManager()
+    /// Keeps requestLocation callbacks separate from passive significant-change
+    /// callbacks. Core Location does not identify the reason for a callback, so
+    /// sharing one manager can mislabel an unsolicited passive fix as a one-shot.
+    private let oneShotManager = CLLocationManager()
     private let userDefaults: UserDefaults
     #if targetEnvironment(simulator)
     let isDemoMode = true
@@ -1168,6 +1255,11 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     private var temporaryRouteTrackingEnergyStateObserverTokens: [NSObjectProtocol] = []
     private var routeTrackingCallbackDates: [Date] = []
     private var locationCallbackCounts: [String: Int] = [:]
+    private var didRequestWhenInUseAuthorization = false
+    private var didRequestAlwaysAuthorization = false
+    private var isSignificantChangeMonitoringActive = false
+    private var isLowPowerLocationUpdating = false
+    private var lastAuthorizationGrantStatus: CLAuthorizationStatus?
 
     private var batteryDiagnosticText: String {
         #if canImport(UIKit)
@@ -1264,6 +1356,10 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         static let stopNotificationEnabled = "Moves.temporaryRouteTracking.stopNotificationEnabled"
     }
 
+    private enum AuthorizationStorageKey {
+        static let alwaysPromptRequested = "Moves.location.alwaysPromptRequested"
+    }
+
     enum BackgroundLocationListeningSettings {
         static let isEnabledKey = "Moves.backgroundLocationListening.isEnabled"
         static let roleWasChosenKey = "Moves.backgroundLocationListening.roleWasChosen"
@@ -1310,13 +1406,23 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         }
 
         manager.delegate = self
-        manager.activityType = .otherNavigation
+        manager.activityType = .fitness
         manager.desiredAccuracy = Self.lowPowerDesiredAccuracy
         manager.distanceFilter = Self.lowPowerDistanceFilter
         manager.pausesLocationUpdatesAutomatically = true
         manager.showsBackgroundLocationIndicator = false
 
+        oneShotManager.delegate = self
+        oneShotManager.activityType = .fitness
+        oneShotManager.desiredAccuracy = Self.lowPowerDesiredAccuracy
+        oneShotManager.distanceFilter = kCLDistanceFilterNone
+        oneShotManager.pausesLocationUpdatesAutomatically = true
+        oneShotManager.showsBackgroundLocationIndicator = false
+
         authorizationStatus = manager.authorizationStatus
+        didRequestAlwaysAuthorization = userDefaults.bool(
+            forKey: AuthorizationStorageKey.alwaysPromptRequested
+        )
         if !shouldSkipLiveTracking {
             UIDevice.current.isBatteryMonitoringEnabled = true
             installTemporaryRouteTrackingEnergyObservers()
@@ -1432,12 +1538,14 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
 
         switch status {
         case .notDetermined:
+            guard !didRequestWhenInUseAuthorization else { return }
+            didRequestWhenInUseAuthorization = true
             shouldChainToAlwaysAfterWhenInUse = true
             manager.requestWhenInUseAuthorization()
         case .authorizedWhenInUse:
             shouldChainToAlwaysAfterWhenInUse = false
             guard !shouldSkipLiveTracking else { return }
-            manager.requestAlwaysAuthorization()
+            requestAlwaysAuthorizationIfNeeded()
             applyTrackingConfiguration()
             requestOneShotLocation(source: .authorizationGrant)
         case .authorizedAlways:
@@ -1460,10 +1568,14 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         manager.stopMonitoringVisits()
         manager.stopMonitoringSignificantLocationChanges()
         manager.stopUpdatingLocation()
+        oneShotManager.stopUpdatingLocation()
         manager.allowsBackgroundLocationUpdates = false
+        oneShotManager.allowsBackgroundLocationUpdates = false
         manager.showsBackgroundLocationIndicator = false
         pendingOneShotLocationSource = nil
         isMonitoring = false
+        isSignificantChangeMonitoringActive = false
+        isLowPowerLocationUpdating = false
         isHighAccuracyMonitoring = false
     }
 
@@ -1499,6 +1611,23 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         // iOS does not expose requestHistoricalLocations for third-party apps.
         // We ask for one current fix on launch/foreground to bridge short gaps.
         requestOneShotLocation(source: .launchBackfill)
+    }
+
+    /// Commits any debounced samples before iOS suspends the app. The background
+    /// task is intentionally short-lived and only covers this synchronous flush.
+    func prepareForBackgroundPersistence() {
+        #if canImport(UIKit)
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "Moves location capture persistence"
+        )
+        defer {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+            }
+        }
+        #endif
+
+        assembler.flushPendingChanges()
     }
 
     /// Requests a current fix when the user opens today's Timeline. This is a
@@ -1546,21 +1675,27 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     }
 
     private func requestPreciseLocationSample() {
-        guard isAuthorizedForTracking, !isRecordingPreciseLocationSample else { return }
+        guard isAuthorizedForTracking,
+              !isRecordingPreciseLocationSample,
+              pendingOneShotLocationSource == nil else { return }
         isRecordingPreciseLocationSample = true
         lastErrorMessage = nil
-        if !isTemporaryRouteTrackingActive {
-            preciseCapturePreviousAccuracy = manager.desiredAccuracy
-            manager.desiredAccuracy = kCLLocationAccuracyBest
+        if isTemporaryRouteTrackingActive {
+            oneShotManager.desiredAccuracy = Self.highAccuracyDesiredAccuracy
+            oneShotManager.distanceFilter = Self.highAccuracyDistanceFilter
+        } else {
+            preciseCapturePreviousAccuracy = oneShotManager.desiredAccuracy
+            oneShotManager.desiredAccuracy = kCLLocationAccuracyBest
+            oneShotManager.distanceFilter = kCLDistanceFilterNone
         }
         pendingOneShotLocationSource = .manualPreciseCapture
-        manager.requestLocation()
+        oneShotManager.requestLocation()
     }
 
     private func finishPreciseLocationSampleRequest() {
         isRecordingPreciseLocationSample = false
         if let previousAccuracy = preciseCapturePreviousAccuracy {
-            manager.desiredAccuracy = previousAccuracy
+            oneShotManager.desiredAccuracy = previousAccuracy
             preciseCapturePreviousAccuracy = nil
         }
     }
@@ -1703,8 +1838,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
 
         if shouldSkipLiveTracking {
             if status == .authorizedWhenInUse && shouldChainToAlwaysAfterWhenInUse {
-                shouldChainToAlwaysAfterWhenInUse = false
-                manager.requestAlwaysAuthorization()
+                requestAlwaysAuthorizationIfNeeded()
             } else if status != .notDetermined {
                 shouldChainToAlwaysAfterWhenInUse = false
             }
@@ -1720,26 +1854,28 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             if pendingPreciseCaptureAuthorization {
                 pendingPreciseCaptureAuthorization = false
                 requestPreciseLocationSample()
-            } else {
+            } else if lastAuthorizationGrantStatus != status {
                 requestOneShotLocation(source: .authorizationGrant)
+                lastAuthorizationGrantStatus = status
             }
             startPendingTemporaryRouteTrackingIfNeeded()
         case .authorizedWhenInUse:
-            if shouldChainToAlwaysAfterWhenInUse {
-                shouldChainToAlwaysAfterWhenInUse = false
-                manager.requestAlwaysAuthorization()
+            if shouldChainToAlwaysAfterWhenInUse || !didRequestAlwaysAuthorization {
+                requestAlwaysAuthorizationIfNeeded()
             }
 
             applyTrackingConfiguration()
             if pendingPreciseCaptureAuthorization {
                 pendingPreciseCaptureAuthorization = false
                 requestPreciseLocationSample()
-            } else {
+            } else if lastAuthorizationGrantStatus != status {
                 requestOneShotLocation(source: .authorizationGrant)
+                lastAuthorizationGrantStatus = status
             }
             startPendingTemporaryRouteTrackingIfNeeded()
         case .restricted, .denied:
             shouldChainToAlwaysAfterWhenInUse = false
+            lastAuthorizationGrantStatus = nil
             pendingTemporaryRouteTrackingDuration = nil
             if pendingPreciseCaptureAuthorization {
                 pendingPreciseCaptureAuthorization = false
@@ -1748,6 +1884,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             stop()
         @unknown default:
             shouldChainToAlwaysAfterWhenInUse = false
+            lastAuthorizationGrantStatus = nil
             stop()
         }
     }
@@ -1761,13 +1898,20 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     private func startLowPowerMonitoringIfNeeded() {
         guard isBackgroundLocationListeningEnabled else {
             manager.stopMonitoringVisits()
+            manager.stopMonitoringSignificantLocationChanges()
             isMonitoring = false
+            isSignificantChangeMonitoringActive = false
             return
         }
-        guard !isMonitoring else { return }
 
-        manager.startMonitoringVisits()
-        isMonitoring = true
+        if !isMonitoring {
+            manager.startMonitoringVisits()
+            isMonitoring = true
+        }
+        if !isSignificantChangeMonitoringActive {
+            manager.startMonitoringSignificantLocationChanges()
+            isSignificantChangeMonitoringActive = true
+        }
     }
 
     private func applyTrackingConfiguration() {
@@ -1782,6 +1926,8 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         let shouldUseHighAccuracy = isTemporaryRouteTrackingActive
         if shouldUseHighAccuracy {
             manager.stopMonitoringSignificantLocationChanges()
+            isSignificantChangeMonitoringActive = false
+            isLowPowerLocationUpdating = false
             manager.desiredAccuracy = Self.highAccuracyDesiredAccuracy
             manager.distanceFilter = Self.highAccuracyDistanceFilter
             manager.pausesLocationUpdatesAutomatically = false
@@ -1793,36 +1939,101 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             }
         } else {
             if isBackgroundLocationListeningEnabled {
-                manager.startMonitoringSignificantLocationChanges()
+                startLowPowerMonitoringIfNeeded()
             } else {
                 manager.stopMonitoringSignificantLocationChanges()
                 manager.stopMonitoringVisits()
                 isMonitoring = false
+                isSignificantChangeMonitoringActive = false
             }
-            manager.stopUpdatingLocation()
+            if isBackgroundLocationListeningEnabled {
+                // Passive standard updates use hundred-meter accuracy, a large
+                // distance filter and automatic pausing. This fills ordinary
+                // pedestrian gaps while remaining distinct from navigation GPS.
+                if !isLowPowerLocationUpdating {
+                    manager.startUpdatingLocation()
+                    isLowPowerLocationUpdating = true
+                }
+            } else {
+                manager.stopUpdatingLocation()
+                isLowPowerLocationUpdating = false
+            }
             isHighAccuracyMonitoring = false
             manager.desiredAccuracy = Self.lowPowerDesiredAccuracy
             manager.distanceFilter = Self.lowPowerDistanceFilter
             manager.pausesLocationUpdatesAutomatically = true
             manager.showsBackgroundLocationIndicator = false
+            oneShotManager.desiredAccuracy = Self.lowPowerDesiredAccuracy
+            oneShotManager.distanceFilter = kCLDistanceFilterNone
         }
     }
 
     private func requestOneShotLocation(source: LocationSampleSource) {
-        guard isAuthorizedForTracking else { return }
+        guard isAuthorizedForTracking, pendingOneShotLocationSource == nil else { return }
 
+        oneShotManager.desiredAccuracy = isTemporaryRouteTrackingActive
+            ? Self.highAccuracyDesiredAccuracy
+            : Self.lowPowerDesiredAccuracy
+        oneShotManager.distanceFilter = isTemporaryRouteTrackingActive
+            ? Self.highAccuracyDistanceFilter
+            : kCLDistanceFilterNone
         pendingOneShotLocationSource = source
-        manager.requestLocation()
+        oneShotManager.requestLocation()
+    }
+
+    private func requestAlwaysAuthorizationIfNeeded() {
+        guard !didRequestAlwaysAuthorization else { return }
+        didRequestAlwaysAuthorization = true
+        userDefaults.set(true, forKey: AuthorizationStorageKey.alwaysPromptRequested)
+        shouldChainToAlwaysAfterWhenInUse = false
+        manager.requestAlwaysAuthorization()
     }
 
     private func updateBackgroundLocationAllowance() {
         guard !shouldSkipLiveTracking else {
             manager.allowsBackgroundLocationUpdates = false
+            oneShotManager.allowsBackgroundLocationUpdates = false
             return
         }
 
         manager.allowsBackgroundLocationUpdates = authorizationStatus == .authorizedAlways
             && (isBackgroundLocationListeningEnabled || isTemporaryRouteTrackingActive)
+        oneShotManager.allowsBackgroundLocationUpdates = manager.allowsBackgroundLocationUpdates
+    }
+
+    private var shouldFlushCapturePromptly: Bool {
+        #if canImport(UIKit)
+        return UIApplication.shared.applicationState != .active
+        #else
+        return false
+        #endif
+    }
+
+    private func enqueueCapturePersistence(
+        flushWhenFinished: Bool,
+        operation: @escaping @MainActor () async -> Void
+    ) {
+        #if canImport(UIKit)
+        let backgroundTask = flushWhenFinished
+            ? UIApplication.shared.beginBackgroundTask(withName: "Moves location capture")
+            : UIBackgroundTaskIdentifier.invalid
+        #endif
+
+        Task { @MainActor [weak self] in
+            defer {
+                #if canImport(UIKit)
+                if backgroundTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(backgroundTask)
+                }
+                #endif
+            }
+
+            guard let self else { return }
+            await operation()
+            if flushWhenFinished {
+                self.assembler.flushPendingChanges()
+            }
+        }
     }
 
     private func restoreBackgroundLocationListeningState() {
@@ -2151,10 +2362,12 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
 
 extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard manager !== oneShotManager else { return }
         handleAuthorization(manager.authorizationStatus)
     }
 
     func locationManager(_ manager: CLLocationManager, didVisit visit: CLVisit) {
+        guard manager !== oneShotManager else { return }
         guard isBackgroundLocationListeningEnabled else { return }
 
         refreshTemporaryRouteTrackingStateIfNeeded()
@@ -2172,25 +2385,33 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
 
         lastCaptureAt = .now
 
-        Task {
-            await assembler.ingestLocations([visitLocation], source: .visit)
-            await assembler.ingestVisit(visit)
+        enqueueCapturePersistence(flushWhenFinished: shouldFlushCapturePromptly) { [weak self] in
+            guard let self else { return }
+            await self.assembler.ingestLocations([visitLocation], source: .visit)
+            await self.assembler.ingestVisit(visit)
         }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard !locations.isEmpty else { return }
+        let isOneShotCallback = manager === oneShotManager
 
         refreshTemporaryRouteTrackingStateIfNeeded()
 
-        guard pendingOneShotLocationSource != nil
-            || isTemporaryRouteTrackingActive
-            || isBackgroundLocationListeningEnabled
-        else { return }
-
         lastCaptureAt = .now
-        let source: LocationSampleSource = pendingOneShotLocationSource ?? (isTemporaryRouteTrackingActive ? .routeTracking : .significantChange)
-        pendingOneShotLocationSource = nil
+        let source: LocationSampleSource
+        if isOneShotCallback {
+            // Only the dedicated requestLocation manager may consume this
+            // source. A passive callback on the monitoring manager must remain
+            // a significant-change/route callback even while a one-shot is in
+            // flight.
+            guard let pendingSource = pendingOneShotLocationSource else { return }
+            source = pendingSource
+            pendingOneShotLocationSource = nil
+        } else {
+            guard isTemporaryRouteTrackingActive || isBackgroundLocationListeningEnabled else { return }
+            source = isTemporaryRouteTrackingActive ? .routeTracking : .significantChange
+        }
         if source == .timelineOpen {
             timelineRefreshTimeoutTask?.cancel()
             timelineRefreshTimeoutTask = nil
@@ -2235,21 +2456,22 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
             }
         }
 
-        Task {
+        enqueueCapturePersistence(flushWhenFinished: shouldFlushCapturePromptly) { [weak self] in
+            guard let self else { return }
             if source == .routeTracking {
-                await routeTrackingLiveActivity.record(
+                await self.routeTrackingLiveActivity.record(
                     locations,
-                    endsAt: temporaryRouteTrackingEndsAt
+                    endsAt: self.temporaryRouteTrackingEndsAt
                 )
             }
-            await assembler.ingestLocations(capturedLocations, source: source)
+            await self.assembler.ingestLocations(capturedLocations, source: source)
         }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         let nsError = error as NSError
 
-        if pendingOneShotLocationSource == .timelineOpen {
+        if manager === oneShotManager, pendingOneShotLocationSource == .timelineOpen {
             pendingOneShotLocationSource = nil
             timelineRefreshRequestedAt = nil
             timelineRefreshTimeoutTask?.cancel()
@@ -2258,7 +2480,8 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
 
         if nsError.domain == kCLErrorDomain,
            nsError.code == CLError.locationUnknown.rawValue {
-            if pendingOneShotLocationSource == .manualPreciseCapture {
+            if manager === oneShotManager,
+               pendingOneShotLocationSource == .manualPreciseCapture {
                 pendingOneShotLocationSource = nil
                 finishPreciseLocationSampleRequest()
                 lastErrorMessage = "No usable location fix was returned. Try again in a moment."
@@ -2268,7 +2491,8 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
 
         lastCoreLocationErrorCode = "\(nsError.domain):\(nsError.code)"
         lastErrorMessage = MovesStoreRecovery.privacySafeMessage(error.localizedDescription)
-        if pendingOneShotLocationSource == .manualPreciseCapture {
+        if manager === oneShotManager,
+           pendingOneShotLocationSource == .manualPreciseCapture {
             pendingOneShotLocationSource = nil
             finishPreciseLocationSampleRequest()
         }

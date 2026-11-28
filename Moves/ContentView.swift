@@ -367,6 +367,9 @@ final class TimelineDayWindowStore: ObservableObject {
 
     @Published private(set) var pagerDays: [DayTimeline] = []
     @Published private(set) var recentDays: [DayTimeline] = []
+    /// Hydrated independently of the bounded pager so Today can publish its first
+    /// row while navigation and sidebar metadata are still loading.
+    @Published private(set) var todayDay: DayTimeline?
     @Published private(set) var hasOlderDays = false
     @Published private(set) var hasNewerDays = false
     private(set) var launchQueryCounts = LaunchQueryCounts()
@@ -383,6 +386,7 @@ final class TimelineDayWindowStore: ObservableObject {
         if navigationWorker == nil {
             navigationWorker = TimelineDayNavigationWorker(modelContainer: modelContext.container)
         }
+        hydrateToday(using: modelContext)
         if pagerDays.isEmpty {
             if initialLoadTask == nil {
                 launchQueryCounts.initialRecentWindowFetches += 1
@@ -395,6 +399,19 @@ final class TimelineDayWindowStore: ObservableObject {
             await initialLoadTask?.value
         }
         MovesStartupInstrumentation.signposter.endInterval("initialTimelineWindowLoad", state)
+    }
+
+    private func hydrateToday(using modelContext: ModelContext) {
+        let todayStart = Calendar.current.startOfDay(for: .now)
+        let todayKey = DayTimeline.makeDayKey(for: todayStart)
+        var descriptor = FetchDescriptor<DayTimeline>(
+            predicate: #Predicate { $0.dayKey == todayKey }
+        )
+        descriptor.fetchLimit = 1
+        todayDay = try? modelContext.fetch(descriptor).first
+        if todayDay != nil {
+            MovesStartupInstrumentation.event("todayTimelineHydrated")
+        }
     }
 
     /// Selects a day already included in the bounded pager without issuing another query.
@@ -594,6 +611,7 @@ struct ContentView: View {
     @StateObject private var timelineScreenshotService = TimelineScreenshotServiceCoordinator()
     @State private var spotlightTask: Task<Void, Never>?
     @State private var lastForegroundDayKey = ""
+    @State private var navigationIntentGeneration = 0
 
     /// Keep this projection relationship-free. Checking `hasRecordedActivity` here would
     /// materialize every imported place/move/sample collection before the first map frame.
@@ -606,8 +624,16 @@ struct ContentView: View {
     }
 
     private var selectedDay: DayTimeline? {
-        guard recordedDayTimelines.indices.contains(displayedPageIndex) else { return nil }
-        return recordedDayTimelines[displayedPageIndex]
+        if recordedDayTimelines.indices.contains(displayedPageIndex) {
+            return recordedDayTimelines[displayedPageIndex]
+        }
+        guard recordedDayTimelines.isEmpty,
+              selectedDayKey.isEmpty || selectedDayKey == todayKey else { return nil }
+        return timelineWindow.todayDay
+    }
+
+    private var todayKey: String {
+        DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
     }
 
     /// Before `onAppear` runs, select the newest record so launch never renders an old page.
@@ -1016,8 +1042,22 @@ struct ContentView: View {
                 }
 
                 if recordedDayTimelines.isEmpty {
-                    emptyState
-                        .safeAreaPadding(.horizontal, 14)
+                    if let todayDay = timelineWindow.todayDay,
+                       selectedDayKey.isEmpty || selectedDayKey == todayKey {
+                        dayHeader
+                            .safeAreaPadding(.horizontal, 14)
+                            .padding(.top, 10)
+
+                        DayTimelinePage(
+                            dayTimeline: todayDay,
+                            isActive: true,
+                            mapSelection: $timelineMapSelection
+                        )
+                        .ignoresSafeArea(.container, edges: .bottom)
+                    } else {
+                        emptyState
+                            .safeAreaPadding(.horizontal, 14)
+                    }
                 } else {
                     dayHeader
                         .safeAreaPadding(.horizontal, 14)
@@ -1374,15 +1414,19 @@ struct ContentView: View {
     private func loadInitialTimeline() async {
         guard !ProcessInfo.processInfo.isRunningForPreviews else { return }
         let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
+        let initialNavigationIntent = navigationIntentGeneration
         await timelineWindow.loadInitial(using: modelContext)
         guard !Task.isCancelled else { return }
+        // An early deep link or explicit navigation may have started while the
+        // pager/sidebar window was loading. Preserve that newer intent.
+        guard initialNavigationIntent == navigationIntentGeneration else { return }
         if timelineWindow.selectLoadedDay(dayKey: todayKey) {
             selectDay(dayKey: todayKey)
             MovesStartupInstrumentation.event("todaySelectedFromInitialWindow")
         } else {
             // Runtime preparation has already checked/created today's row. Only query
             // again when the bounded initial window genuinely did not contain it.
-            openCurrentDay(checkTodayExists: false)
+            openCurrentDay(checkTodayExists: false, recordsNavigationIntent: false)
         }
     }
 
@@ -1406,8 +1450,15 @@ struct ContentView: View {
         }
     }
 
-    private func openCurrentDay(checkTodayExists: Bool = true) {
+    private func openCurrentDay(
+        checkTodayExists: Bool = true,
+        recordsNavigationIntent: Bool = true
+    ) {
         guard !ProcessInfo.processInfo.isRunningForPreviews else { return }
+
+        if recordsNavigationIntent {
+            navigationIntentGeneration &+= 1
+        }
 
         let calendar = Calendar.current
         let todayStart = calendar.startOfDay(for: .now)
@@ -1609,6 +1660,7 @@ struct ContentView: View {
             guard let identifier = url.pathComponents.dropFirst().first,
                   let placeID = UUID(uuidString: identifier) else { return }
 
+            navigationIntentGeneration &+= 1
             Task { @MainActor in
                 guard let dayKey = await timelineWindow.loadPlaceDayInBackground(placeID),
                       let dayIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == dayKey }) else { return }
@@ -1703,6 +1755,7 @@ struct ContentView: View {
     }
 
     private func jumpToDate(_ date: Date) {
+        navigationIntentGeneration &+= 1
         let calendar = Calendar.autoupdatingCurrent
         let targetStart = calendar.startOfDay(for: date)
         Task { @MainActor in
