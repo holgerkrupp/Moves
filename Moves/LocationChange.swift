@@ -88,9 +88,12 @@ protocol MotionClassifier {
         timingConfidence: TransportTimingConfidence
     ) async -> MotionClassificationEvidence?
     func stepCount(start: Date, end: Date) async -> Int?
+    func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval]
 }
 
 extension MotionClassifier {
+    func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval] { [] }
+
     func classifyEvidence(
         start: Date,
         end: Date,
@@ -363,6 +366,8 @@ protocol TimelineAssembler {
     func ingestVisit(_ visit: CLVisit) async
     func ingestLocations(_ locations: [CLLocation], source: LocationSampleSource) async
     func fillVisitGaps(onDayWithKey dayKey: String) async -> Int
+    func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int
+    var reconstructionDiagnostics: String { get }
     func flushPendingChanges()
 }
 
@@ -428,7 +433,7 @@ final class CoreMotionTransportClassifier: MotionClassifier {
 
             if let best = intervals.max(by: { $0.value < $1.value })?.key {
                 let corrected = correctedModeIfNeeded(best, fallback: fallback, locations: locations)
-                candidate = refinedLongDistanceCandidate(for: corrected, fallback: fallback, locations: locations)
+                candidate = Self.refinedLongDistanceCandidate(for: corrected, fallback: fallback, locations: locations)
                 return makeEvidence(
                     candidate: candidate,
                     start: start,
@@ -440,7 +445,7 @@ final class CoreMotionTransportClassifier: MotionClassifier {
         }
 
         let corrected = correctedModeIfNeeded(fallback, fallback: fallback, locations: locations)
-        candidate = refinedLongDistanceCandidate(for: corrected, fallback: fallback, locations: locations)
+        candidate = Self.refinedLongDistanceCandidate(for: corrected, fallback: fallback, locations: locations)
         return makeEvidence(
             candidate: candidate,
             start: start,
@@ -448,6 +453,20 @@ final class CoreMotionTransportClassifier: MotionClassifier {
             locations: locations,
             timingConfidence: timingConfidence
         )
+    }
+
+    func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval] {
+        guard CMMotionActivityManager.isActivityAvailable(), end > start,
+              let queried = await queryActivities(from: start, to: end) else { return [] }
+        let activities = queried.sorted { $0.startDate < $1.startDate }
+        return activities.indices.compactMap { index in
+            let activity = activities[index]
+            let intervalStart = max(start, activity.startDate)
+            let intervalEnd = min(end, index + 1 < activities.count ? activities[index + 1].startDate : end)
+            guard intervalEnd > intervalStart else { return nil }
+            return MotionActivityInterval(startDate: intervalStart, endDate: intervalEnd,
+                                          mode: Self.mode(for: activity), confidence: confidenceWeight(for: activity.confidence))
+        }
     }
 
     func stepCount(start: Date, end: Date) async -> Int? {
@@ -641,7 +660,10 @@ final class CoreMotionTransportClassifier: MotionClassifier {
         return (0.7...2.2).contains(medianSpeed)
     }
 
-    private func refinedLongDistanceCandidate(
+    /// September 2026's working live heuristic, now applied independently to
+    /// segmented legs. Motorized results are candidates rather than proof of a
+    /// particular network; optional route evidence may corroborate them later.
+    static func refinedLongDistanceCandidate(
         for candidate: TransportMode,
         fallback: TransportMode,
         locations: [CLLocation]
@@ -652,26 +674,18 @@ final class CoreMotionTransportClassifier: MotionClassifier {
         case .stationary, .automotive, .motorcycle, .unknown:
             break
         }
-
         let directDistance = Self.straightLineDistance(for: locations)
         let averageSpeed = Self.averageSpeed(for: locations)
         let maxObservedSpeed = Self.maxObservedSpeed(for: locations)
         let baseline = candidate == .stationary ? fallback : candidate
-
-        if maxObservedSpeed >= 80 ||
-            averageSpeed >= 55 ||
+        if maxObservedSpeed >= 80 || averageSpeed >= 55 ||
             (directDistance >= 120_000 && averageSpeed >= 40) {
-            return .plane
+            return .plane // candidate only; AutomaticPlaneResolver decides
         }
-
-        if averageSpeed >= 16 &&
-            directDistance >= 18_000 &&
-            baseline != .cycling &&
-            baseline != .walking &&
-            baseline != .running {
+        if averageSpeed >= 16, directDistance >= 18_000,
+           baseline != .cycling, baseline != .walking, baseline != .running {
             return .train
         }
-
         return candidate
     }
 
@@ -740,6 +754,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private let routeMatchingScheduler: InferredMoveRouteMatchingScheduler?
     private let terrestrialRouteProber: TerrestrialRouteFeasibilityProber
     private let sampleReconciliation = LocationSampleReconciliation()
+    private(set) var reconstructionDiagnostics = "Journey reconstruction v2: not run this session"
     private var pendingLiveSampleCount = 0
     private var pendingLiveDayKeys = Set<String>()
     private var pendingLiveSamples: [LocationSample] = []
@@ -747,6 +762,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private var pendingLiveSampleSaveTask: Task<Void, Never>?
     private var pendingSampleReconciliationTask: Task<Void, Never>?
     private var pendingSampleReconciliationSamples: [LocationSample] = []
+    private var lastSampleReconciliationAt: Date?
 
     init(
         repository: TimelineRepository,
@@ -827,6 +843,14 @@ final class DefaultTimelineAssembler: TimelineAssembler {
                 return
             }
 
+            let dayKey = DayTimeline.makeDayKey(for: visitPlace.arrivalDate)
+            let dayEvidence = try repository.journeyEvidence(onDayWithKey: dayKey)
+            if dayEvidence.samples.count >= 2 {
+                _ = try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
+                // Zero changes also means idempotent or protected history;
+                // never create a broad legacy gap over segmented evidence.
+                return
+            }
             let normalizedArrival = visitPlace.arrivalDate
             guard
                 let previousPlace = try repository.latestPlace(
@@ -850,23 +874,59 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     func fillVisitGaps(onDayWithKey dayKey: String) async -> Int {
         do {
             try flushPendingLiveSamples()
-            let places = try repository.placesForGapFilling(onDayWithKey: dayKey)
-            guard places.count > 1 else { return 0 }
-
-            var filledGapCount = 0
-            for (startPlace, endPlace) in zip(places, places.dropFirst()) {
-                if try await fillGap(from: startPlace, to: endPlace) {
-                    filledGapCount += 1
-                }
+            let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
+            if evidence.samples.count >= 2 {
+                return try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
             }
-
+            let places = try repository.placesForGapFilling(onDayWithKey: dayKey)
+            var filled = 0
+            for (startPlace, endPlace) in zip(places, places.dropFirst()) {
+                if try await fillGap(from: startPlace, to: endPlace) { filled += 1 }
+            }
             try repository.saveIfNeeded()
-            ExplorationIncrementalHooks.enqueueLiveDay(dayKey)
-            return filledGapCount
+            if filled > 0 { publishReconstructionChanges(dayKeys: [dayKey]) }
+            return filled
         } catch {
             print("Failed to fill visit gaps: \(error.localizedDescription)")
             return 0
         }
+    }
+
+    func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int {
+        try flushPendingLiveSamples()
+        let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
+        let windows = await sampleReconciliation.reconstruct(
+            samples: evidence.samples, visits: evidence.visits, motionClassifier: motionClassifier,
+            allowsMotorizedRetry: replacingExisting
+        )
+        try Task.checkCancellation()
+        let sources = Dictionary(grouping: evidence.samples, by: \.sourceRawValue)
+            .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
+        let coarse = evidence.samples.filter { $0.horizontalAccuracy > 250 }.count
+        let unavailable = evidence.samples.filter { $0.horizontalAccuracy < 0 }.count
+        let kinds = Dictionary(grouping: windows, by: { String(describing: $0.kind) })
+            .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
+        let modes = Dictionary(grouping: windows, by: { $0.transportMode.rawValue })
+            .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
+        let weak = windows.filter { $0.confidence == .weak }.count
+        reconstructionDiagnostics = "Journey reconstruction v2: fixes=\(evidence.samples.count), sources=[\(sources)], coarse=\(coarse), unavailable=\(unavailable), windows=[\(kinds)], modes=[\(modes)], weak=\(weak)"
+        let changed = try repository.reconcileJourney(
+            windows: windows, onDayWithKey: dayKey, replacingExisting: replacingExisting
+        )
+        guard !changed.isEmpty else { return 0 }
+        for move in changed { routeMatchingScheduler?.scheduleRouteMatching(for: move) }
+        // The repository publishes one scoped invalidation after the atomic
+        // save, including stationary-only refinements.
+        #if DEBUG
+        print("\(reconstructionDiagnostics), changed=\(changed.count)")
+        #endif
+        return changed.count
+    }
+
+    private func publishReconstructionChanges(dayKeys: Set<String>) {
+        for dayKey in dayKeys { ExplorationIncrementalHooks.enqueueLiveDay(dayKey) }
+        NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil,
+                                        userInfo: ["dayKeys": dayKeys.sorted()])
     }
 
     func flushPendingChanges() {
@@ -1033,51 +1093,40 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     }
 
     private func scheduleSampleReconciliation(for samples: [LocationSample]) {
-        pendingSampleReconciliationSamples.append(contentsOf: samples)
-        guard pendingSampleReconciliationTask == nil else { return }
+        // Precise recording and imports already own their route; do not replay
+        // an entire day for every high-frequency location callback.
+        pendingSampleReconciliationSamples.append(contentsOf: samples.filter {
+            switch $0.source {
+            case .routeTracking, .watchRouteTracking, .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture:
+                return false
+            default: return true
+            }
+        })
+        guard !pendingSampleReconciliationSamples.isEmpty, pendingSampleReconciliationTask == nil else { return }
+        let elapsed = lastSampleReconciliationAt.map { Date.now.timeIntervalSince($0) } ?? 30
+        let delay = max(2, 30 - elapsed)
         pendingSampleReconciliationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled else { return }
             let samples = self.pendingSampleReconciliationSamples
             self.pendingSampleReconciliationSamples.removeAll(keepingCapacity: true)
-            self.pendingSampleReconciliationTask = nil
+            self.lastSampleReconciliationAt = .now
             await self.reconcileRecentSamples(samples)
+            self.pendingSampleReconciliationTask = nil
+            if !self.pendingSampleReconciliationSamples.isEmpty {
+                self.scheduleSampleReconciliation(for: [])
+            }
         }
     }
 
-    /// Reconciles sparse persisted observations without requiring a CLVisit boundary.
-    /// It remains conservative: no observed place anchor or no meaningful return
-    /// means samples stay samples instead of becoming fabricated movement.
+    /// One coalesced replay per affected day, using the same contract as explicit
+    /// recovery and visit updates. Raw fixes are already saved before inference.
     private func reconcileRecentSamples(_ triggerSamples: [LocationSample]) async {
-        do {
-            guard let firstSample = triggerSamples.min(by: { $0.timestamp < $1.timestamp }),
-                  let origin = try repository.latestPlace(before: firstSample.timestamp, excluding: nil)
-            else { return }
-            let result = try sampleReconciliation.reconcile(
-                afterPersisting: triggerSamples,
-                from: origin,
-                using: repository
-            )
-            guard let moveID = result.moveID else { return }
-            switch result.status {
-            case .created, .updated:
-                break
-            case .noChange:
-                return
-            }
-            let move = try repository.move(withID: moveID)
-            if let move {
-                routeMatchingScheduler?.scheduleRouteMatching(for: move)
-                NotificationCenter.default.post(
-                    name: .movesMoveDataDidChange,
-                    object: move,
-                    userInfo: ["dayKeys": [DayTimeline.makeDayKey(for: move.startDate)]]
-                )
-            }
-        } catch {
-            #if DEBUG
-            print("Recent sample reconciliation deferred: \(error.localizedDescription)")
-            #endif
+        guard automaticallyFillsVisitGaps() else { return }
+        for dayKey in Set(triggerSamples.map { DayTimeline.makeDayKey(for: $0.timestamp) }).sorted() {
+            guard !Task.isCancelled else { return }
+            do { _ = try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false) }
+            catch { print("Recent journey reconstruction deferred: \(error.localizedDescription)") }
         }
     }
 
@@ -1308,6 +1357,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             : "Background Tracking: low-power significant-change and visit monitoring"
         return [
             "Moves tracking diagnostics",
+            assembler.reconstructionDiagnostics,
             "Authorization: \(authorizationText); accuracy: \(accuracyText)",
             "Background Tracking enabled: \(isBackgroundLocationListeningEnabled)",
             "Real Route Tracking active: \(isTemporaryRouteTrackingActive)",
@@ -1437,6 +1487,11 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     func fillVisitGaps(onDayWithKey dayKey: String) async -> Int {
         await assembler.fillVisitGaps(onDayWithKey: dayKey)
     }
+
+    func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int {
+        try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: replacingExisting)
+    }
+
 
     /// Retries only moves whose current route signature has no persisted result.
     /// The scheduler applies its own small batch limit and request limiter.

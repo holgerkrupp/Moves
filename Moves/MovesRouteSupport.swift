@@ -723,6 +723,16 @@ enum MoveRouteGeometry {
             )
         }
 
+        // A boundary observation can belong to only one model move. Keep its
+        // original coordinate available to both adjacent inferred legs without
+        // creating a second GPS sample or a fabricated endpoint visit.
+        if !samples.contains(where: { $0.source.isRouteTrack }),
+           let anchors = move.reconstructionAnchorCoordinates {
+            return RouteCoordinateOps.dedupeSequentialCoordinates(
+                anchors, minimumDistanceMeters: rawCoordinateDedupeDistance(usesHealthWorkoutRoute: false)
+            )
+        }
+
         let sampleCoordinates = samples.preferredRouteDisplaySamples
             .sorted(by: { $0.timestamp < $1.timestamp })
             .map(\.coordinate)
@@ -1325,6 +1335,14 @@ enum RouteMatchPlausibility {
         return meanDeviation + (lengthDifference * 0.05)
     }
 
+    static func accuracyAdjustedDeviation(
+        _ observations: [CLLocation], from matched: [CLLocationCoordinate2D]
+    ) -> CLLocationDistance {
+        observations.reduce(0) { maximum, observation in
+            max(maximum, max(0, minimumDistance(from: observation.coordinate, to: matched) - max(observation.horizontalAccuracy, 0)))
+        }
+    }
+
     private static func maximumRecordedPointDeviation(
         _ recorded: [CLLocationCoordinate2D],
         from matched: [CLLocationCoordinate2D]
@@ -1804,6 +1822,73 @@ enum ManualRouteGeometry {
 
 @MainActor
 enum RoadRouteMatcher {
+    /// Network geometry is corroborating evidence only. Both networks must
+    /// return genuine candidates; unavailable transit is never proof of a car.
+    /// Historical timing/service identity is deliberately not inferred here.
+    static func supportedMotorizedMode(for locations: [CLLocation]) async -> TransportMode? {
+        let observed = locations.filter {
+            CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100
+        }.sorted { $0.timestamp < $1.timestamp }
+        guard observed.count >= 3, let first = observed.first, let last = observed.last,
+              last.timestamp.timeIntervalSince(first.timestamp) >= 60,
+              first.distance(from: last) >= 1_000 else { return nil }
+        let indices = RouteCoordinateOps.sampleAnchorIndices(from: observed.map(\.coordinate), maximumCount: 8)
+        let anchors = indices.map { observed[$0] }
+        var road: [[CLLocationCoordinate2D]] = []
+        var transit: [[CLLocationCoordinate2D]] = []
+        for transport in [MKDirectionsTransportType.automobile, .transit] {
+            guard !Task.isCancelled, await DirectionsRequestLimiter.shared.reserveSlot() else { return nil }
+            let request = MKDirections.Request()
+            request.source = mapItem(for: first.coordinate)
+            request.destination = mapItem(for: last.coordinate)
+            request.transportType = transport
+            request.requestsAlternateRoutes = true
+            let directions = MKDirections(request: request)
+            do {
+                let response = try await withTaskCancellationHandler {
+                    try await directions.calculate()
+                } onCancel: {
+                    directions.cancel()
+                }
+                let candidates = response.routes.filter { $0.transportType == transport }.map { $0.polyline.allCoordinates }
+                guard !candidates.isEmpty else { return nil }
+                if transport == .transit { transit = candidates } else { road = candidates }
+            } catch {
+                _ = await DirectionsRequestLimiter.shared.registerFailure(error)
+                return nil
+            }
+        }
+        return supportedMotorizedMode(observed: anchors, roadCandidates: road, transitCandidates: transit)
+    }
+
+    /// Pure geometry counterpart used by regression tests. Parallel road/rail
+    /// corridors and sparse ambiguous anchors deliberately remain Unknown.
+    static func supportedMotorizedMode(
+        observed: [CLLocation],
+        roadCandidates: [[CLLocationCoordinate2D]],
+        transitCandidates: [[CLLocationCoordinate2D]]
+    ) -> TransportMode? {
+        guard observed.count >= 3, !roadCandidates.isEmpty, !transitCandidates.isEmpty else { return nil }
+        let coordinates = observed.map(\.coordinate)
+        func best(_ candidates: [[CLLocationCoordinate2D]], mode: TransportMode) -> (score: Double, deviation: Double)? {
+            candidates.filter {
+                $0.count > 1 && RouteMatchPlausibility.isAcceptable($0, comparedTo: coordinates, transportMode: mode)
+            }.map { route in
+                (score: RouteMatchPlausibility.selectionScore(for: route, comparedTo: coordinates),
+                 deviation: RouteMatchPlausibility.accuracyAdjustedDeviation(observed, from: route))
+            }.min { $0.score < $1.score }
+        }
+        guard let road = best(roadCandidates, mode: .automotive),
+              let transit = best(transitCandidates, mode: .train) else { return nil }
+        if transit.deviation <= 80, road.deviation >= 200, transit.score < road.score * 0.5 {
+            return .train
+        }
+        if road.deviation <= 80, transit.deviation >= 200, road.score < transit.score * 0.5 {
+            return .automotive
+        }
+        return nil
+    }
+
     private static let memo = RouteMatchMemo()
     private static let transientFallbackMemoTTL: TimeInterval = 3 * 60
 

@@ -1991,7 +1991,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(moves.count, 1)
     }
 
-    func testClassifierFallsBackToSpeedWhenMotionDataIsUnavailable() async {
+    func testClassifierRetainsSeptemberAutomotiveEstimateWhenMotionUnavailable() async {
         let classifier = CoreMotionTransportClassifier()
 
         let start = Date(timeIntervalSince1970: 1_710_000_000)
@@ -2188,7 +2188,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(second.stepCount, 2_400)
     }
 
-    func testClassifierInfersTrainFromHigherSustainedSpeed() async {
+    func testClassifierRestoresSeptemberLongDistanceTrainEstimate() async {
         let classifier = CoreMotionTransportClassifier()
 
         let start = Date(timeIntervalSince1970: 1_710_000_000)
@@ -3463,6 +3463,182 @@ final class TimelineAssemblerTests: XCTestCase {
                 deviceIdentifier: device
             )
         }
+    }
+
+    func testJourneyReconstructionSplitsCoarseLoopAndPreservesOriginalFixes() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+        let expectedLegs = windows.filter { $0.kind != .stationary }
+        XCTAssertGreaterThan(expectedLegs.count, 2)
+        let originalLoopID = fixture.loop.id
+        let originalLoopDuration = fixture.loop.endDate.timeIntervalSince(fixture.loop.startDate)
+        let originalIDs = Set(fixture.samples.map(\.persistentModelID))
+        let originalValues = fixture.samples.map { "\($0.timestamp)|\($0.latitude)|\($0.longitude)|\($0.deviceIdentifier)|\($0.dayTimeline?.dayKey ?? "")" }
+        let changed = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        let persisted = try fixture.context.fetch(FetchDescriptor<MoveSegment>())
+        XCTAssertEqual(changed.count, expectedLegs.count)
+        XCTAssertEqual(persisted.count, expectedLegs.count, "The obsolete coarse loop must be removed after its fixes are reassigned")
+        XCTAssertFalse(persisted.contains { $0.id == originalLoopID })
+        XCTAssertTrue(persisted.contains { $0.transportMode == .train })
+        XCTAssertTrue(persisted.contains { $0.transportMode == .walking })
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        XCTAssertEqual(fixture.samples.map { "\($0.timestamp)|\($0.latitude)|\($0.longitude)|\($0.deviceIdentifier)|\($0.dayTimeline?.dayKey ?? "")" }, originalValues)
+        XCTAssertTrue(persisted.allSatisfy { MoveRouteGeometry.rawCoordinates(for: $0).count >= 2 })
+        let stableIDs = Set(persisted.map(\.id))
+        let replay = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: false)
+        XCTAssertTrue(replay.isEmpty)
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<MoveSegment>()).map(\.id)), stableIDs)
+        let movesDuration = persisted.reduce(0.0) { $0 + $1.timelineDuration }
+        XCTAssertLessThan(movesDuration, originalLoopDuration)
+        persisted[0].routeCacheSignature = "obsolete-matching"
+        try fixture.context.save()
+        let rematched = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertEqual(rematched.count, expectedLegs.count, "Explicit repair retries derived matching even for unchanged boundaries")
+        XCTAssertTrue(rematched.allSatisfy { $0.routeCacheSignature == nil })
+        XCTAssertEqual(Set(rematched.map(\.id)), stableIDs)
+    }
+
+    func testJourneyReplayProtectsManualCommentedImportedAndHealthHistory() throws {
+        for protection in ["manual", "comment", "imported", "health", "precise"] {
+            let fixture = try makeMultimodalPersistenceFixture()
+            switch protection {
+            case "manual": fixture.loop.setTransportMode(.automotive, provenance: .manual)
+            case "comment": fixture.loop.comment = "Keep this journey"
+            case "imported": fixture.loop.importedRouteData = Data([1])
+            case "health": fixture.samples[0].source = .healthWorkoutRoute
+            default: fixture.samples[0].source = .routeTracking
+            }
+            try fixture.context.save()
+            let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+            XCTAssertTrue(try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true).isEmpty, protection)
+            XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1, protection)
+            XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == fixture.loop.id }, protection)
+        }
+    }
+
+    func testPartialProtectedIntervalDoesNotLeaveOverlappingCoarseHistory() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+        let manual = MoveSegment(dedupeKey: "protected-interior", startDate: fixture.loop.startDate.addingTimeInterval(20 * 60),
+                                 endDate: fixture.loop.startDate.addingTimeInterval(30 * 60), transportMode: .walking,
+                                 distanceMeters: 100, stepCount: nil)
+        manual.deviceIdentifier = "fixture-phone"
+        manual.dayTimeline = fixture.day
+        manual.setTransportMode(.walking, provenance: .manual)
+        fixture.context.insert(manual)
+        try fixture.context.save()
+        let changed = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertTrue(changed.isEmpty)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 2)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == fixture.loop.id })
+    }
+
+    func testJourneyReplayRefusesStaleEvidenceBeforeMutatingHistory() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+        fixture.samples[0].longitude += 0.001
+        try fixture.context.save()
+        XCTAssertThrowsError(try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true))
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == fixture.loop.id })
+    }
+
+    func testLateCLVisitUpgradesInferredStationaryStopWithoutDuplication() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+        _ = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        let inferred = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<VisitPlace>()).first { $0.provenance == .inferredLocationSamples })
+        let count = try fixture.context.fetchCount(FetchDescriptor<VisitPlace>())
+        let oldID = inferred.id
+        let confirmed = try fixture.repository.addOrUpdateVisit(from: MockVisit(
+            coordinate: inferred.coordinate, horizontalAccuracy: 10,
+            arrivalDate: inferred.arrivalDate.addingTimeInterval(30),
+            departureDate: inferred.departureDate ?? inferred.arrivalDate.addingTimeInterval(300)
+        ))
+        XCTAssertEqual(confirmed.id, oldID)
+        XCTAssertEqual(confirmed.provenance, .moves)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), count)
+        _ = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: false)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), count)
+    }
+
+    func testJourneyReplayExtendsSupportedDwellAndRemovesOnlyUneditedObsoleteDwell() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+        _ = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        let inferred = try fixture.context.fetch(FetchDescriptor<VisitPlace>()).filter { $0.provenance == .inferredLocationSamples }
+        let place = try XCTUnwrap(inferred.first)
+        let originalArrival = place.arrivalDate
+        let originalDeparture = place.departureDate
+        let originalID = place.id
+        place.arrivalDate = place.arrivalDate.addingTimeInterval(30)
+        place.departureDate = place.departureDate?.addingTimeInterval(-30)
+        try fixture.context.save()
+        _ = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: false)
+        XCTAssertEqual(place.id, originalID)
+        XCTAssertEqual(place.arrivalDate, originalArrival)
+        XCTAssertEqual(place.departureDate, originalDeparture)
+        let protected = try XCTUnwrap(inferred.first { $0.id != originalID })
+        protected.userLabel = "Keep this annotation"
+        try fixture.context.save()
+        let withoutStays = windows.filter { $0.kind != .stationary }
+        _ = try fixture.repository.reconcileJourney(windows: withoutStays, onDayWithKey: fixture.day.dayKey, replacingExisting: false)
+        let remaining = try fixture.context.fetch(FetchDescriptor<VisitPlace>())
+        XCTAssertFalse(remaining.contains { $0.id == originalID })
+        XCTAssertTrue(remaining.contains { $0.id == protected.id && $0.userLabel == "Keep this annotation" })
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<LocationSample>()), fixture.samples.count)
+    }
+
+    func testMotorizedNetworkEvidenceRequiresClearAnchorFitAndBothNetworks() {
+        let start = Date(timeIntervalSince1970: 1_790_000_000)
+        let observed = [
+            makeLocation(latitude: 52.50, longitude: 13.40, speed: 20, timestamp: start),
+            makeLocation(latitude: 52.506, longitude: 13.42, speed: 20, timestamp: start.addingTimeInterval(300)),
+            makeLocation(latitude: 52.50, longitude: 13.44, speed: 20, timestamp: start.addingTimeInterval(600))
+        ]
+        let rail = observed.map(\.coordinate)
+        let road = [rail[0], CLLocationCoordinate2D(latitude: 52.50, longitude: 13.42), rail[2]]
+        XCTAssertEqual(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road], transitCandidates: [rail]), .train)
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [rail], transitCandidates: [rail]))
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road], transitCandidates: []))
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [], transitCandidates: [rail]))
+        let detour = [rail[0], CLLocationCoordinate2D(latitude: 53.0, longitude: 14.0), rail[1], rail[2]]
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road], transitCandidates: [detour]))
+    }
+
+    private func makeMultimodalPersistenceFixture() throws -> (
+        context: ModelContext, repository: SwiftDataTimelineRepository, day: DayTimeline,
+        samples: [LocationSample], loop: MoveSegment
+    ) {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
+        let locations = MultimodalJourneyFixture.locations()
+        let first = try XCTUnwrap(locations.first)
+        let last = try XCTUnwrap(locations.last)
+        let day = DayTimeline(dayStart: first.timestamp)
+        context.insert(day)
+        let origin = VisitPlace(arrivalDate: first.timestamp.addingTimeInterval(-60), departureDate: nil,
+                                latitude: first.coordinate.latitude, longitude: first.coordinate.longitude, horizontalAccuracy: 20)
+        origin.deviceIdentifier = "fixture-phone"
+        origin.dayTimeline = day
+        context.insert(origin)
+        let loop = MoveSegment(dedupeKey: "legacy-coarse-loop", startDate: first.timestamp, endDate: last.timestamp,
+                               transportMode: .automotive, distanceMeters: 52_000, stepCount: nil)
+        loop.deviceIdentifier = "fixture-phone"
+        loop.dayTimeline = day
+        loop.startPlace = origin
+        loop.endPlace = origin
+        context.insert(loop)
+        let samples = locations.enumerated().map { index, location in
+            let sample = LocationSample(location: location, source: .significantChange,
+                                        dedupeKey: "multimodal-\(index)", deviceIdentifier: "fixture-phone")
+            sample.dayTimeline = day
+            sample.moveSegment = loop
+            context.insert(sample)
+            return sample
+        }
+        try context.save()
+        return (context, repository, day, samples, loop)
     }
 
     private func makeInMemoryContainer() throws -> ModelContainer {

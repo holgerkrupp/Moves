@@ -120,12 +120,12 @@ final class LocationSampleReconciliationTests: XCTestCase {
             location(latitude: 52.5205, longitude: 13.4052, timestamp: fixture.start.addingTimeInterval(70 * 60)),
         ], source: .significantChange)
         let service = LocationSampleReconciliation()
-        let provisional = try service.reconcile(
-            afterPersisting: samples,
-            from: fixture.origin,
-            using: fixture.repository
+        let windows = await service.reconstruct(samples: samples, visits: [fixture.origin], motionClassifier: SampleWalkingClassifier())
+        let provisional = try fixture.repository.reconcileJourney(
+            windows: windows, onDayWithKey: DayTimeline.makeDayKey(for: fixture.start), replacingExisting: false
         )
-        XCTAssertEqual(provisional.status, .created)
+        XCTAssertEqual(provisional.count, 1)
+        let moveID = try XCTUnwrap(provisional.first?.id)
 
         let assembler = DefaultTimelineAssembler(
             repository: fixture.repository,
@@ -142,8 +142,129 @@ final class LocationSampleReconciliationTests: XCTestCase {
 
         let moves = try fixture.context.fetch(FetchDescriptor<MoveSegment>())
         XCTAssertEqual(moves.count, 1)
+        XCTAssertEqual(moves.first?.id, moveID)
         XCTAssertNotEqual(moves.first?.endPlace?.id, fixture.origin.id)
         XCTAssertEqual(moves.first?.samples.count, 3)
+    }
+
+    func testMultimodalJourneySegmentsStaysAndEachTransportLeg() async {
+        let samples = MultimodalJourneyFixture.locations().enumerated().map {
+            LocationSample(location: $0.element, source: .significantChange,
+                           dedupeKey: "multimodal-\($0.offset)", deviceIdentifier: "journey-test")
+        }
+        let windows = await LocationSampleReconciliation().reconstruct(
+            samples: samples, visits: [], motionClassifier: FixtureJourneyClassifier(), allowsRouteCorroboration: false
+        )
+        let movements = windows.filter { $0.kind == .movement }
+        XCTAssertEqual(movements.map(\.transportMode), [.automotive, .train, .walking, .walking, .train, .automotive])
+        XCTAssertEqual(windows.filter { $0.kind == .stationary }.count, 4)
+        XCTAssertTrue(movements.allSatisfy { $0.endDate > $0.startDate })
+        XCTAssertFalse(movements.contains { $0.startDate == samples.first?.timestamp && $0.endDate == samples.last?.timestamp })
+        let movingTime = movements.reduce(0) { $0 + $1.endDate.timeIntervalSince($1.startDate) }
+        XCTAssertEqual(movingTime, 86 * 60, accuracy: 1)
+        XCTAssertEqual(samples.count, MultimodalJourneyFixture.locations().count)
+        XCTAssertTrue(samples.allSatisfy { $0.moveSegment == nil })
+    }
+
+    func testSeptemberMotorizedHeuristicsRemainAvailablePerLegOffline() async {
+        let samples = MultimodalJourneyFixture.locations().enumerated().map {
+            LocationSample(location: $0.element, source: .significantChange,
+                           dedupeKey: "historic-\($0.offset)", deviceIdentifier: "journey-test")
+        }
+        let windows = await LocationSampleReconciliation().reconstruct(
+            samples: samples, visits: [], motionClassifier: FixtureJourneyClassifier(), allowsRouteCorroboration: false
+        )
+        let motorized = windows.filter { $0.transportMode == .automotive || $0.transportMode == .train }
+        XCTAssertEqual(motorized.map(\.transportMode), [.automotive, .train, .train, .automotive])
+        XCTAssertTrue(motorized.allSatisfy { $0.confidence == .weak }, "Offline road/rail heuristics remain provisional")
+        let trainLocations = MultimodalJourneyFixture.locations()[3...5].map {
+            CLLocation(coordinate: $0.coordinate, altitude: $0.altitude, horizontalAccuracy: $0.horizontalAccuracy,
+                       verticalAccuracy: $0.verticalAccuracy, course: -1, speed: 20, timestamp: $0.timestamp)
+        }
+        XCTAssertEqual(CoreMotionTransportClassifier.refinedLongDistanceCandidate(
+            for: .automotive, fallback: .automotive, locations: trainLocations), .train)
+        XCTAssertEqual(CoreMotionTransportClassifier.refinedLongDistanceCandidate(
+            for: .automotive, fallback: .automotive, locations: Array(MultimodalJourneyFixture.locations()[0...2])), .automotive)
+    }
+
+    func testMultimodalSegmentationIsIndependentOfSixHourAndMidnightBoundaries() {
+        let start = Calendar.current.startOfDay(for: MultimodalJourneyFixture.start).addingTimeInterval(23 * 3600)
+        let locations = MultimodalJourneyFixture.locations(start: start)
+        let samples = locations.enumerated().map {
+            LocationSample(location: $0.element, source: .significantChange,
+                           dedupeKey: "midnight-\($0.offset)", deviceIdentifier: "journey-test")
+        }
+        let windows = JourneyEvidenceSegmentation.windows(
+            samples: samples.map(TimelineSampleSnapshot.init), motion: MultimodalJourneyFixture.motion(start: start)
+        )
+        XCTAssertEqual(windows.filter { $0.kind == .movement }.count, 6)
+        XCTAssertNotEqual(DayTimeline.makeDayKey(for: locations[0].timestamp), DayTimeline.makeDayKey(for: locations.last!.timestamp))
+        let late = LocationSample(location: location(latitude: 53.5, longitude: 9.8,
+            timestamp: start.addingTimeInterval(9 * 3600)), source: .significantChange,
+            dedupeKey: "late", deviceIdentifier: "journey-test")
+        let extended = JourneyEvidenceSegmentation.windows(samples: (samples + [late]).map(TimelineSampleSnapshot.init))
+        XCTAssertEqual(extended.first?.startDate, start)
+        XCTAssertEqual(extended.last?.endDate, late.timestamp)
+        XCTAssertEqual(extended.last?.kind, .unknown, "Do not call an unobserved long span travel or a stay")
+    }
+
+    func testCoarseObservationsRemainWeakAndDoNotInventStaysOrModes() async {
+        let start = MultimodalJourneyFixture.start
+        let coarse = [
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: 53.5, longitude: 9.8), altitude: 0,
+                       horizontalAccuracy: 900, verticalAccuracy: -1, timestamp: start),
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: 53.6, longitude: 10.0), altitude: 0,
+                       horizontalAccuracy: 1_200, verticalAccuracy: -1, timestamp: start.addingTimeInterval(2 * 3600))
+        ].enumerated().map {
+            LocationSample(location: $0.element, source: .significantChange,
+                           dedupeKey: "coarse-\($0.offset)", deviceIdentifier: "journey-test")
+        }
+        let windows = await LocationSampleReconciliation().reconstruct(samples: coarse, visits: [], motionClassifier: SampleWalkingClassifier())
+        XCTAssertEqual(windows.count, 1)
+        XCTAssertEqual(windows.first?.samples.count, 2)
+        XCTAssertEqual(windows.first?.kind, .unknown)
+        XCTAssertEqual(windows.first?.transportMode, .unknown)
+        XCTAssertEqual(windows.first?.confidence, .weak)
+    }
+
+    func testPriorInferredStayIsNotReusedAsItsOwnEvidence() async {
+        let start = MultimodalJourneyFixture.start
+        let samples = [
+            location(latitude: 52.52, longitude: 13.405, timestamp: start),
+            location(latitude: 52.54, longitude: 13.405, timestamp: start.addingTimeInterval(15 * 60)),
+            location(latitude: 52.55, longitude: 13.405, timestamp: start.addingTimeInterval(35 * 60)),
+        ].enumerated().map {
+            LocationSample(location: $0.element, source: .significantChange,
+                           dedupeKey: "refine-\($0.offset)", deviceIdentifier: "journey-test")
+        }
+        let inferred = VisitPlace(arrivalDate: start, departureDate: start.addingTimeInterval(35 * 60),
+                                  latitude: 52.52, longitude: 13.405, horizontalAccuracy: 20)
+        inferred.deviceIdentifier = "journey-test"
+        inferred.provenance = .inferredLocationSamples
+        let windows = await LocationSampleReconciliation().reconstruct(samples: samples, visits: [inferred], motionClassifier: SampleWalkingClassifier())
+        XCTAssertEqual(windows.filter { $0.kind == .movement }.count, 1)
+        XCTAssertFalse(windows.contains { $0.kind == .stationary })
+        XCTAssertEqual(inferred.departureDate, start.addingTimeInterval(35 * 60))
+    }
+
+    func testOneWayAndPedestrianLoopDoNotRequireVisitAnchors() async {
+        let start = MultimodalJourneyFixture.start
+        let samples = [
+            location(latitude: 52.52, longitude: 13.405, timestamp: start),
+            location(latitude: 52.54, longitude: 13.405, timestamp: start.addingTimeInterval(15 * 60)),
+            location(latitude: 52.55, longitude: 13.405, timestamp: start.addingTimeInterval(35 * 60)),
+            location(latitude: 52.5205, longitude: 13.4052, timestamp: start.addingTimeInterval(70 * 60)),
+        ].enumerated().map {
+            LocationSample(location: $0.element, source: .significantChange,
+                           dedupeKey: "pedestrian-\($0.offset)", deviceIdentifier: "journey-test")
+        }
+        let oneWay = await LocationSampleReconciliation().reconstruct(samples: Array(samples.prefix(2)), visits: [], motionClassifier: SampleWalkingClassifier())
+        XCTAssertEqual(oneWay.count, 1)
+        XCTAssertEqual(oneWay.first?.transportMode, .walking)
+        let loop = await LocationSampleReconciliation().reconstruct(samples: samples, visits: [], motionClassifier: SampleWalkingClassifier())
+        XCTAssertEqual(loop.filter { $0.kind == .movement }.count, 1)
+        XCTAssertEqual(loop.first?.samples.count, 4)
+        XCTAssertEqual(loop.first?.transportMode, .walking)
     }
 
     private struct Fixture {
@@ -239,4 +360,56 @@ private final class ReconciliationVisit: CLVisit {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+}
+
+/// One sanitized journey reused by segmentation and repository refinement tests.
+enum MultimodalJourneyFixture {
+    static let start = Date(timeIntervalSince1970: 1_790_000_000)
+
+    static func locations(start: Date = MultimodalJourneyFixture.start) -> [CLLocation] {
+        let fixes: [(Double, Double, Double, Double)] = [
+            (0, 53.50, 9.80, 8), (4, 53.505, 9.81, 8), (8, 53.51, 9.82, 0),
+            (13, 53.51, 9.82, 20), (25, 53.57, 9.95, 20), (37, 53.63, 10.08, 0),
+            (47, 53.63, 10.08, 0), (57, 53.63, 10.08, 1.2),
+            (67, 53.635, 10.08, 0), (77, 53.635, 10.08, 1.2), (87, 53.63, 10.08, 20),
+            (100, 53.57, 9.95, 20), (113, 53.51, 9.82, 0), (119, 53.51, 9.82, 8),
+            (123, 53.505, 9.81, 8), (127, 53.50, 9.80, 0)
+        ]
+        return fixes.map { minute, latitude, longitude, speed in
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                       altitude: 10, horizontalAccuracy: 20, verticalAccuracy: 5, course: -1,
+                       speed: speed, timestamp: start.addingTimeInterval(minute * 60))
+        }
+    }
+
+    static func motion(start: Date = MultimodalJourneyFixture.start) -> [MotionActivityInterval] {
+        let intervals: [(Double, Double, TransportMode)] = [
+            (0, 8, .automotive), (8, 13, .stationary), (13, 37, .train), (37, 57, .stationary),
+            (57, 67, .walking), (67, 77, .stationary), (77, 87, .walking),
+            (87, 113, .train), (113, 119, .stationary), (119, 127, .automotive)
+        ]
+        return intervals.map { first, last, mode in
+            MotionActivityInterval(startDate: start.addingTimeInterval(first * 60),
+                                   endDate: start.addingTimeInterval(last * 60), mode: mode, confidence: 3)
+        }
+    }
+
+    static func windows(samples: [LocationSample]) -> [ReconstructedJourneyWindow] {
+        let start = samples.map(\.timestamp).min() ?? Self.start
+        return JourneyEvidenceSegmentation.windows(samples: samples.map(TimelineSampleSnapshot.init), motion: motion(start: start))
+    }
+}
+
+/// Simulates independent, known mode evidence for the synthetic journey. Real
+/// Core Motion automotive activity alone does not establish either road or rail.
+struct FixtureJourneyClassifier: MotionClassifier {
+    var start = MultimodalJourneyFixture.start
+    func activityIntervals(from first: Date, to last: Date) async -> [MotionActivityInterval] {
+        MultimodalJourneyFixture.motion(start: start)
+    }
+    func classifyTransport(start first: Date, end last: Date, locations: [CLLocation]) async -> TransportMode {
+        JourneyEvidenceSegmentation.dominantActivity(from: first, to: last,
+            motion: MultimodalJourneyFixture.motion(start: start))?.mode ?? .unknown
+    }
+    func stepCount(start: Date, end: Date) async -> Int? { nil }
 }

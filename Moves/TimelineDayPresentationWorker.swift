@@ -202,6 +202,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
 struct TimelineMoveRouteGeometryInput: Sendable, Hashable {
     let moveID: UUID
     let importedRouteData: Data?
+    var reconstructionAnchorsData: Data? = nil
     let startPlace: TimelinePlaceSnapshot?
     let endPlace: TimelinePlaceSnapshot?
     let samples: [TimelineSampleSnapshot]
@@ -228,6 +229,11 @@ enum TimelineRouteGeometryPreparer {
                 coordinates = imported.map {
                     CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
                 }
+            } else if !input.samples.contains(where: { $0.source.isRouteTrack }),
+                      let data = input.reconstructionAnchorsData,
+                      let anchors = try? JSONDecoder().decode([RouteCoordinateStoragePoint].self, from: data),
+                      anchors.count > 1 {
+                coordinates = anchors.map(\.coordinate)
             } else {
                 let routeSamples = input.samples.filter { $0.source.isRouteTrack }
                 let selectedSamples = routeSamples.isEmpty ? input.samples : routeSamples
@@ -396,6 +402,7 @@ actor TimelineDayPresentationWorker {
             return TimelineMoveRouteGeometryInput(
                 moveID: move.id,
                 importedRouteData: move.importedRouteData,
+                reconstructionAnchorsData: move.reconstructionAnchorsData,
                 startPlace: move.startPlace.flatMap { placeSnapshots[$0.id] },
                 endPlace: move.endPlace.flatMap { placeSnapshots[$0.id] },
                 samples: routeSamples.map(TimelineSampleSnapshot.init),

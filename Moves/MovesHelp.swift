@@ -109,11 +109,12 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 ]),
                 .init("Visits and moves", paragraphs: [
                     "A visit represents time associated with a place. A move represents travel between places. Sparse system observations are not exact departure or arrival times, so inferred move timing can be approximate.",
-                    "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations and are not joined into a recorded route."
+                    "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations. Reconstructed routes can connect distinct captured fixes when no move exists; the path between sparse fixes is an estimate, not recorded GPS."
                 ]),
                 .init("Correcting a timeline", bullets: [
                     "Edit the affected record when you know its correct label or transport mode.",
-                    "Fill missing moves from the timeline when the available visit data supports an estimate.",
+                    "Use Repair Timeline → Fill Missing Moves to add supported movements from saved fixes and visits. Automatic filling uses available evidence as fixes arrive.",
+                    "If an automatic journey was interpreted incorrectly, open that day and choose Repair Timeline → Reconstruct from Recorded Fixes, then confirm. This re-evaluates only that day's inferred history, clears eligible derived route matches so matching runs again, preserves original fixes and protected records, and does not start GPS recording. Manual edits, comments, imported routes, and Health routes are preserved. Transport estimates reuse the September 2026 classifier separately for each movement. Stops and transport types remain approximate where observations or historical motion evidence are insufficient.",
                     "Deleted records can generally be restored immediately with Undo where that action is offered. Data Maintenance includes deduplication with an undo snapshot."
                 ])
             ]

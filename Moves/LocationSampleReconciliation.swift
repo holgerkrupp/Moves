@@ -1,13 +1,158 @@
 import Foundation
 import CoreLocation
 
-/// Reconstructs a bounded movement excursion from persisted location samples.
-///
-/// This service deliberately does not manufacture a CLVisit or a precise place
-/// departure. A sample-only out-and-back is represented by one automatic move
-/// whose canonical endpoints are the known origin; the samples remain the
-/// evidence for the route. A later visit can replace the provisional endpoint
-/// through the normal repository upsert/deduplication path.
+enum JourneyWindowKind: Sendable, Equatable { case movement, stationary, unknown }
+enum JourneyWindowConfidence: Sendable, Equatable { case weak, supported }
+
+/// Immutable source evidence. Adjacent windows can share an observed boundary
+/// coordinate, while persistence assigns the original sample row only once.
+struct ReconstructedJourneyWindow: Sendable {
+    let kind: JourneyWindowKind
+    let samples: [TimelineSampleSnapshot]
+    let startDate: Date
+    let endDate: Date
+    let transportMode: TransportMode
+    let confidence: JourneyWindowConfidence
+    var stepCount: Int? = nil
+}
+
+struct MotionActivityInterval: Sendable {
+    let startDate: Date
+    let endDate: Date
+    let mode: TransportMode
+    let confidence: Int
+}
+
+/// Bounded, device-separated movement/stay segmentation, independent of routing.
+/// A pair of equal endpoints hours apart does not prove continuous stationarity.
+enum JourneyEvidenceSegmentation {
+    static let maximumSamples = 4_001
+    static let maximumUnobservedInterval: TimeInterval = 45 * 60
+    static let minimumStayDuration: TimeInterval = 5 * 60
+    static let maximumStaySampleGap: TimeInterval = 20 * 60
+
+    static func windows(
+        samples: [TimelineSampleSnapshot],
+        visits: [TimelinePlaceSnapshot] = [],
+        motion: [MotionActivityInterval] = []
+    ) -> [ReconstructedJourneyWindow] {
+        guard samples.count <= maximumSamples else { return [] }
+        var result: [ReconstructedJourneyWindow] = []
+        for (device, deviceSamples) in Dictionary(grouping: samples, by: \.deviceIdentifier) {
+            let points = deviceSamples.filter {
+                CLLocationCoordinate2DIsValid($0.coordinate)
+                    && $0.timestamp.timeIntervalSinceReferenceDate.isFinite
+                    && $0.horizontalAccuracy >= 0 && $0.source.isOSLocationFix
+            }.sorted { $0.timestamp < $1.timestamp }
+            guard points.count >= 2 else { continue }
+            let stays = stayIntervals(points: points, visits: visits.filter { $0.deviceIdentifier == device })
+            var runStart = 0
+            var runKind: JourneyWindowKind?
+            var runMode: TransportMode = .unknown
+            func appendRun(through end: Int) {
+                guard let kind = runKind, end > runStart else { return }
+                let run = Array(points[runStart...end])
+                let precise = run.allSatisfy { $0.horizontalAccuracy <= 250 }
+                result.append(ReconstructedJourneyWindow(
+                    kind: kind, samples: run,
+                    startDate: run[0].timestamp, endDate: run[run.count - 1].timestamp,
+                    transportMode: kind == .stationary ? .stationary : runMode,
+                    confidence: kind == .stationary && precise ? .supported : .weak
+                ))
+            }
+            for index in 0..<(points.count - 1) {
+                let first = points[index]
+                let last = points[index + 1]
+                let duration = last.timestamp.timeIntervalSince(first.timestamp)
+                guard duration > 0 else { continue }
+                let isStay = stays.contains { $0.start <= first.timestamp && $0.end >= last.timestamp }
+                let activity = dominantActivity(from: first.timestamp, to: last.timestamp, motion: motion)
+                let distance = location(first).distance(from: location(last))
+                let uncertain = first.horizontalAccuracy > 250 || last.horizontalAccuracy > 250
+                let displacement = max(0, distance - first.horizontalAccuracy - last.horizontalAccuracy)
+                let kind: JourneyWindowKind
+                let mode: TransportMode
+                if isStay {
+                    kind = .stationary; mode = .stationary
+                } else if duration > maximumUnobservedInterval && activity == nil {
+                    kind = .unknown; mode = .unknown
+                } else if (uncertain && displacement < 100) || (displacement < 50 && activity == nil) {
+                    kind = .unknown; mode = .unknown
+                } else {
+                    kind = .movement
+                    mode = activity?.mode == .stationary ? .unknown : (activity?.mode ?? .unknown)
+                }
+                let sustainedModeChange = mode != runMode && duration >= 120
+                    && mode != .unknown && runMode != .unknown
+                if let current = runKind, current != kind || sustainedModeChange {
+                    appendRun(through: index)
+                    runStart = index; runKind = kind; runMode = mode
+                } else if runKind == nil {
+                    runKind = kind; runMode = mode
+                } else if runMode == .unknown && mode != .unknown {
+                    runMode = mode
+                }
+            }
+            appendRun(through: points.count - 1)
+        }
+        return result.sorted {
+            if $0.startDate != $1.startDate { return $0.startDate < $1.startDate }
+            return ($0.samples.first?.deviceIdentifier ?? "") < ($1.samples.first?.deviceIdentifier ?? "")
+        }
+    }
+
+    private static func stayIntervals(points: [TimelineSampleSnapshot], visits: [TimelinePlaceSnapshot]) -> [DateInterval] {
+        var intervals = visits.compactMap { visit -> DateInterval? in
+            guard let departure = visit.departureDate, departure != .distantFuture,
+                  departure > visit.arrivalDate else { return nil }
+            return DateInterval(start: visit.arrivalDate, end: departure)
+        }
+        var start = 0
+        while start + 1 < points.count {
+            guard points[start].horizontalAccuracy <= 250 else { start += 1; continue }
+            var end = start
+            while end + 1 < points.count {
+                let next = points[end + 1]
+                let gap = next.timestamp.timeIntervalSince(points[end].timestamp)
+                let radius = max(60, min(180, points[start].horizontalAccuracy + next.horizontalAccuracy))
+                guard next.horizontalAccuracy <= 250, gap > 0, gap <= maximumStaySampleGap,
+                      location(points[start]).distance(from: location(next)) <= radius else { break }
+                end += 1
+            }
+            if end > start, points[end].timestamp.timeIntervalSince(points[start].timestamp) >= minimumStayDuration {
+                intervals.append(DateInterval(start: points[start].timestamp, end: points[end].timestamp))
+                start = end + 1
+            } else { start += 1 }
+        }
+        return intervals
+    }
+
+    static func dominantActivity(from start: Date, to end: Date, motion: [MotionActivityInterval]) -> MotionActivityInterval? {
+        let duration = end.timeIntervalSince(start)
+        guard duration > 0 else { return nil }
+        var scores: [TransportMode: Double] = [:]
+        var covered: [TransportMode: TimeInterval] = [:]
+        for interval in motion where interval.confidence >= 2 {
+            let overlap = max(0, min(end, interval.endDate).timeIntervalSince(max(start, interval.startDate)))
+            scores[interval.mode, default: 0] += overlap * Double(interval.confidence)
+            covered[interval.mode, default: 0] += overlap
+        }
+        guard let best = scores.max(by: { $0.value < $1.value })?.key,
+              covered[best, default: 0] >= duration * 0.6 else { return nil }
+        return MotionActivityInterval(startDate: start, endDate: end, mode: best, confidence: 2)
+    }
+
+    static func location(_ sample: TimelineSampleSnapshot) -> CLLocation {
+        CLLocation(coordinate: sample.coordinate, altitude: sample.altitude,
+                   horizontalAccuracy: sample.horizontalAccuracy, verticalAccuracy: -1,
+                   course: -1, speed: sample.speed, timestamp: sample.timestamp)
+    }
+}
+
+/// Shared evidence segmentation and per-leg inference. It never manufactures
+/// recorded GPS points or writes an inferred departure to a real CLVisit.
+/// The synchronous excursion adapter below remains only for legacy regression
+/// compatibility; all production reconstruction uses `reconstruct`.
 @MainActor
 final class LocationSampleReconciliation {
     struct Configuration: Sendable, Equatable {
@@ -71,10 +216,102 @@ final class LocationSampleReconciliation {
     }
 
     private let configuration: Configuration
+    private var motorizedAttemptsByDay: [String: Int] = [:]
+    private var supportedModeByWindow: [String: TransportMode] = [:]
 
     init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
     }
+
+    #if os(iOS)
+    /// Segment before classification. Each leg gets its own motion and step
+    /// evidence, and supported stationary time is excluded from travel duration.
+    func reconstruct(
+        samples: [LocationSample], visits: [VisitPlace], motionClassifier: MotionClassifier,
+        allowsMotorizedRetry: Bool = false,
+        allowsRouteCorroboration: Bool = true
+    ) async -> [ReconstructedJourneyWindow] {
+        let snapshots = samples.map(TimelineSampleSnapshot.init)
+        guard let first = snapshots.min(by: { $0.timestamp < $1.timestamp }),
+              let last = snapshots.max(by: { $0.timestamp < $1.timestamp }),
+              snapshots.count <= JourneyEvidenceSegmentation.maximumSamples else { return [] }
+        let history = await motionClassifier.activityIntervals(from: first.timestamp, to: last.timestamp)
+        let visitSnapshots = visits.filter { $0.provenance == .moves }.map(TimelinePlaceSnapshot.init)
+        let windows = await Task.detached(priority: .utility) {
+            JourneyEvidenceSegmentation.windows(samples: snapshots, visits: visitSnapshots, motion: history)
+        }.value
+        var result: [ReconstructedJourneyWindow] = []
+        var motorizedProbes = 0
+        if allowsMotorizedRetry {
+            for day in Set(windows.map { DayTimeline.makeDayKey(for: $0.startDate) }) { motorizedAttemptsByDay[day] = 0 }
+        }
+        for window in windows {
+            guard !Task.isCancelled else { return [] }
+            guard window.kind == .movement else { result.append(window); continue }
+            let locations = window.samples.map(JourneyEvidenceSegmentation.location)
+            let evidence = await motionClassifier.classifyEvidence(
+                start: window.startDate, end: window.endDate, locations: locations, timingConfidence: .low
+            )
+            var mode: TransportMode
+            if let evidence {
+                mode = AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: evidence))
+            } else {
+                let candidate = await motionClassifier.classifyTransport(
+                    start: window.startDate, end: window.endDate, locations: locations
+                )
+                let direct = locations.first.flatMap { first in locations.last.map { first.distance(from: $0) } } ?? 0
+                mode = AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: MotionClassificationEvidence(
+                    motionCandidate: candidate, observedSpeeds: locations.map(\.speed), directDistance: direct,
+                    elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low
+                )))
+            }
+            // Keep September's working automotive/rail heuristic available
+            // offline, but mark it provisional unless independent route
+            // geometry clearly corroborates road or rail.
+            let interval = window.endDate.timeIntervalSince(window.startDate)
+            let observedDistance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
+            let motorized = (mode == .unknown || mode == .automotive || mode == .train)
+                && (window.transportMode == .automotive || window.transportMode == .train
+                    || mode == .automotive || mode == .train
+                    || (interval > 0 && observedDistance / interval >= 5))
+            let matchingDay = DayTimeline.makeDayKey(for: window.startDate)
+            let matchingKey = "\(window.samples.first?.deviceIdentifier ?? "")|\(window.samples.first?.dedupeKey ?? "")|\(window.samples.last?.dedupeKey ?? "")|\(window.samples.count)"
+            var motorizedCorroborated = false
+            if motorized, let cached = supportedModeByWindow[matchingKey] {
+                mode = cached
+                motorizedCorroborated = true
+            }
+            if allowsRouteCorroboration, motorized, !motorizedCorroborated, motorizedProbes < 4,
+               motorizedAttemptsByDay[matchingDay, default: 0] < 4, locations.count >= 3,
+               locations.allSatisfy({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }) {
+                motorizedProbes += 1
+                motorizedAttemptsByDay[matchingDay, default: 0] += 1
+                if let supported = await RoadRouteMatcher.supportedMotorizedMode(for: locations) {
+                    mode = supported
+                    motorizedCorroborated = true
+                    if supportedModeByWindow.count >= 128 { supportedModeByWindow.removeAll() }
+                    supportedModeByWindow[matchingKey] = supported
+                }
+            }
+            let steps = await motionClassifier.stepCount(start: window.startDate, end: window.endDate)
+            let duration = window.endDate.timeIntervalSince(window.startDate)
+            let distance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
+            let resolved: TransportMode
+            if mode == .unknown, let steps, steps >= 50, duration > 0,
+               distance / duration < 2.8, distance / duration > 0.3 {
+                resolved = .walking
+            } else { resolved = mode == .stationary ? .unknown : mode }
+            result.append(ReconstructedJourneyWindow(
+                kind: window.kind, samples: window.samples, startDate: window.startDate, endDate: window.endDate,
+                transportMode: resolved,
+                confidence: resolved == .unknown || window.samples.contains(where: { $0.horizontalAccuracy > 250 })
+                    || ((resolved == .automotive || resolved == .train) && !motorizedCorroborated) ? .weak : .supported,
+                stepCount: steps
+            ))
+        }
+        return result
+    }
+    #endif
 
     /// Reconcile after `triggerSamples` have been persisted.
     ///
@@ -82,6 +319,7 @@ final class LocationSampleReconciliation {
     /// repository query is intentionally limited to `configuration.lookback`
     /// from the newest trigger sample and the materialized candidate set is
     /// capped before any inference or relationship mutation is attempted.
+    @available(*, deprecated, message: "Use reconstruct(samples:visits:motionClassifier:) for per-leg inference")
     func reconcile(
         afterPersisting triggerSamples: [LocationSample],
         from origin: VisitPlace,

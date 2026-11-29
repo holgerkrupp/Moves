@@ -604,6 +604,8 @@ struct ContentView: View {
     @State private var isFillingSelectedDayGaps = false
     @State private var gapFillResultMessage = ""
     @State private var isShowingGapFillResult = false
+    @State private var isConfirmingJourneyReconstruction = false
+    @State private var reconstructionDayKey: String?
     @State private var routeImportOpenError: String?
     @State private var isConfirmingDayDeletion = false
     @State private var dayDeletionErrorMessage = ""
@@ -769,6 +771,12 @@ struct ContentView: View {
             }
         } message: {
             Text(multiDevicePresenceManager.promptMessage)
+        }
+        .confirmationDialog("Reconstruct Day?", isPresented: $isConfirmingJourneyReconstruction, titleVisibility: .visible) {
+            Button("Reconstruct Day") { reconstructSelectedDay() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown.")
         }
         .alert("Fill Missing Moves", isPresented: $isShowingGapFillResult) {
             Button("OK", role: .cancel) {}
@@ -940,6 +948,12 @@ struct ContentView: View {
         .onOpenURL(perform: handleDeepLink)
         .dropDestination(for: RouteFileDropItem.self) { items, _ in
             enqueueRouteImport(items.map(\.url))
+        }
+        .task(id: selectedDayKey) {
+            guard !selectedDayKey.isEmpty, VisitGapFillingSettings.isEnabled() else { return }
+            await MovesStartupMilestone.waitForFirstTimelineInteractive()
+            guard !Task.isCancelled else { return }
+            _ = await captureManager.fillVisitGaps(onDayWithKey: selectedDayKey)
         }
         .onChange(of: selectedDayKey) { oldKey, newKey in
             handleSelectedDayChange(from: oldKey, to: newKey)
@@ -1169,18 +1183,25 @@ struct ContentView: View {
     }
 
     private var fillGapsToolbarButton: some View {
-        Button {
-            fillGapsOnSelectedDay()
+        Menu {
+            Button { fillGapsOnSelectedDay() } label: {
+                Label("Fill Missing Moves", systemImage: "wand.and.stars")
+            }
+            Button {
+                reconstructionDayKey = selectedDay?.dayKey
+                isConfirmingJourneyReconstruction = true
+            } label: {
+                Label("Reconstruct from Recorded Fixes…", systemImage: "arrow.triangle.2.circlepath")
+            }
         } label: {
             if isFillingSelectedDayGaps {
-                ProgressView()
-                    .controlSize(.small)
+                ProgressView().controlSize(.small)
             } else {
-                Label("Fill Missing Moves", systemImage: "wand.and.stars")
+                Label("Repair Timeline", systemImage: "wand.and.stars")
             }
         }
         .disabled(isFillingSelectedDayGaps || selectedDay == nil)
-        .help("Fill missing moves on the selected day")
+        .help("Fill missing moves or reconstruct the selected day from saved fixes")
     }
 
     private var deleteDayToolbarButton: some View {
@@ -1571,6 +1592,25 @@ struct ContentView: View {
             isShowingGapFillResult = true
             publishWidgetSnapshot()
             cloudDataPresencePublisher.publishSoon()
+        }
+    }
+
+    private func reconstructSelectedDay() {
+        guard let dayKey = reconstructionDayKey, !isFillingSelectedDayGaps else { return }
+        isFillingSelectedDayGaps = true
+        Task { @MainActor in
+            defer { isFillingSelectedDayGaps = false }
+            do {
+                let changed = try await captureManager.reconstructDay(onDayWithKey: dayKey, replacingExisting: true)
+                gapFillResultMessage = changed == 0
+                    ? "Saved evidence was re-evaluated. No movement segments changed; protected records were preserved."
+                    : "Reconstructed \(changed) movement segment\(changed == 1 ? "" : "s") from recorded evidence."
+                publishWidgetSnapshot()
+                cloudDataPresencePublisher.publishSoon()
+            } catch {
+                gapFillResultMessage = "Could not reconstruct the day: \(error.localizedDescription)"
+            }
+            isShowingGapFillResult = true
         }
     }
 

@@ -200,6 +200,8 @@ enum LocationSampleSource: String, Codable, CaseIterable {
 enum VisitPlaceProvenance: String, Codable, CaseIterable, Sendable {
     case moves
     case applePhotos
+    /// Approximate dwell supported by recorded observations, not a CLVisit.
+    case inferredLocationSamples
 }
 
 extension LocationSampleSource {
@@ -1310,6 +1312,9 @@ final class MoveSegment {
     /// without faulting the sample relationship.
     @Attribute(.externalStorage)
     var importedRouteData: Data? = nil
+    /// Derived chronological anchors copied from original sample observations.
+    /// Retains shared leg boundaries without duplicating LocationSample rows.
+    var reconstructionAnchorsData: Data? = nil
     /// Normalized flight enrichment is kept as a small version-tolerant blob so
     /// provider fields can evolve without making them SwiftData columns.
     var flightMetadataData: Data? = nil
@@ -1383,6 +1388,14 @@ final class MoveSegment {
 
     var usesImportedRoute: Bool {
         importedRouteData != nil || samples.contains { $0.source == .fileRouteImport }
+    }
+
+    var reconstructionAnchorCoordinates: [CLLocationCoordinate2D]? {
+        guard dedupeKey.hasPrefix("journey-v2|"),
+              let data = reconstructionAnchorsData,
+              let anchors = try? JSONDecoder().decode([RouteCoordinateStoragePoint].self, from: data),
+              anchors.count > 1 else { return nil }
+        return anchors.map(\.coordinate)
     }
 
     func cachedRouteCoordinates(for signature: String) -> [CLLocationCoordinate2D]? {
@@ -1547,6 +1560,23 @@ final class LocationSample {
     }
 }
 
+struct JourneyReconstructionEvidence {
+    let samples: [LocationSample]
+    let visits: [VisitPlace]
+}
+
+enum JourneyReconstructionError: LocalizedError {
+    case excessiveEvidence
+    case staleEvidence
+
+    var errorDescription: String? {
+        switch self {
+        case .excessiveEvidence: "This day has too many records for a safe bounded reconstruction. Existing history was preserved."
+        case .staleEvidence: "The recorded evidence changed during reconstruction. Please try again."
+        }
+    }
+}
+
 protocol TimelineRepository {
     func addOrUpdateVisit(from visit: CLVisit) throws -> VisitPlace
     func appendSamples(from locations: [CLLocation], source: LocationSampleSource) throws -> [LocationSample]
@@ -1557,6 +1587,8 @@ protocol TimelineRepository {
     ) throws -> [LocationSample]
     func latestPlace(before date: Date, excluding placeID: UUID?) throws -> VisitPlace?
     func placesForGapFilling(onDayWithKey dayKey: String) throws -> [VisitPlace]
+    func journeyEvidence(onDayWithKey dayKey: String) throws -> JourneyReconstructionEvidence
+    func reconcileJourney(windows: [ReconstructedJourneyWindow], onDayWithKey dayKey: String, replacingExisting: Bool) throws -> [MoveSegment]
     func samples(from startDate: Date, to endDate: Date) throws -> [LocationSample]
     func move(withID moveID: UUID) throws -> MoveSegment?
     func hasAutomaticMoveContaining(
@@ -1642,6 +1674,7 @@ struct MoveSegmentSnapshot: Codable {
     let routeCacheCoordinatesData: Data?
     let manualRouteCoordinatesData: Data?
     let flightMetadataData: Data?
+    var reconstructionAnchorsData: Data? = nil
 }
 
 struct LocationSampleSnapshot: Codable {
@@ -1820,7 +1853,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     routeCacheSignature: move.routeCacheSignature,
                     routeCacheCoordinatesData: move.routeCacheCoordinatesData,
                     manualRouteCoordinatesData: move.manualRouteCoordinatesData,
-                    flightMetadataData: move.flightMetadataData
+                    flightMetadataData: move.flightMetadataData,
+                    reconstructionAnchorsData: move.reconstructionAnchorsData
                 )
             },
             samples: samples.map { sample in
@@ -1909,6 +1943,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             move.routeCacheCoordinatesData = moveSnapshot.routeCacheCoordinatesData
             move.manualRouteCoordinatesData = moveSnapshot.manualRouteCoordinatesData
             move.flightMetadataData = moveSnapshot.flightMetadataData
+            move.reconstructionAnchorsData = moveSnapshot.reconstructionAnchorsData
             if let dayKey = moveSnapshot.dayKey {
                 move.dayTimeline = timelinesByDayKey[dayKey]
             }
@@ -2048,7 +2083,17 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let departure = normalizedDepartureDate(for: visit)
 
         let existing = try existingVisit(near: arrival, coordinate: visit.coordinate)
+            ?? inferredVisit(containing: arrival, coordinate: visit.coordinate)
         if let existing {
+            if existing.provenance == .inferredLocationSamples {
+                existing.arrivalDate = arrival
+                existing.latitude = visit.coordinate.latitude
+                existing.longitude = visit.coordinate.longitude
+                existing.horizontalAccuracy = visit.horizontalAccuracy
+                existing.departureDate = departure
+                existing.provenance = .moves
+                if existing.autoLabel == "Inferred stop" { existing.autoLabel = nil }
+            }
             if let departure {
                 existing.departureDate = departure
             }
@@ -2084,6 +2129,20 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         try saveIfNeeded()
         NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
         return canonical
+    }
+
+    private func inferredVisit(containing arrival: Date, coordinate: CLLocationCoordinate2D) throws -> VisitPlace? {
+        let source = VisitPlaceProvenance.inferredLocationSamples.rawValue
+        var query = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.provenanceRawValue == source && $0.arrivalDate <= arrival },
+            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+        )
+        query.fetchLimit = 24
+        return try modelContext.fetch(query).first {
+            belongsToCurrentDevice($0.deviceIdentifier)
+                && ($0.departureDate ?? $0.arrivalDate) >= arrival
+                && Self.distanceMeters(from: $0.coordinate, to: coordinate) <= max(100, $0.horizontalAccuracy)
+        }
     }
 
     func appendSamples(from locations: [CLLocation], source: LocationSampleSource) throws -> [LocationSample] {
@@ -2282,6 +2341,357 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
         return try modelContext.fetch(descriptor).filter {
             belongsToCurrentDevice($0.deviceIdentifier)
+        }
+    }
+
+    /// Fetch a bounded replay window, retaining the preceding observation and
+    /// visit so day boundaries do not silently discard an outgoing anchor.
+    func journeyEvidence(onDayWithKey dayKey: String) throws -> JourneyReconstructionEvidence {
+        var dayQuery = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
+        dayQuery.fetchLimit = 1
+        guard let day = try modelContext.fetch(dayQuery).first,
+              let end = Calendar.current.date(byAdding: .day, value: 1, to: day.dayStart) else {
+            return JourneyReconstructionEvidence(samples: [], visits: [])
+        }
+        let start = day.dayStart
+        var samplesQuery = FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end },
+            sortBy: [SortDescriptor(\.timestamp)]
+        )
+        samplesQuery.fetchLimit = 4_001
+        var samples = try modelContext.fetch(samplesQuery)
+        guard samples.count <= 4_000 else { throw JourneyReconstructionError.excessiveEvidence }
+        let boundaryStart = start.addingTimeInterval(-45 * 60)
+        var boundaryQuery = FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.timestamp >= boundaryStart && $0.timestamp < start },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        // Include one boundary observation per represented installation; never
+        // join fixes from two phones to manufacture a movement.
+        boundaryQuery.fetchLimit = 64
+        let representedDevices = Set(samples.map(\.deviceIdentifier))
+        var boundaryDevices = Set<String>()
+        for sample in try modelContext.fetch(boundaryQuery) {
+            if representedDevices.contains(sample.deviceIdentifier),
+               boundaryDevices.insert(sample.deviceIdentifier).inserted {
+                samples.insert(sample, at: 0)
+            }
+        }
+        let lower = samples.map(\.timestamp).min() ?? start
+        var visitsQuery = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.arrivalDate >= lower && $0.arrivalDate < end },
+            sortBy: [SortDescriptor(\.arrivalDate)]
+        )
+        visitsQuery.fetchLimit = 241
+        var visits = try modelContext.fetch(visitsQuery)
+        guard visits.count <= 240 else { throw JourneyReconstructionError.excessiveEvidence }
+        var previousVisitQuery = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.arrivalDate < lower },
+            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+        )
+        previousVisitQuery.fetchLimit = 24
+        var visitDevices = Set<String>()
+        for place in try modelContext.fetch(previousVisitQuery) {
+            if representedDevices.contains(place.deviceIdentifier),
+               visitDevices.insert(place.deviceIdentifier).inserted {
+                visits.insert(place, at: 0)
+            }
+        }
+        return JourneyReconstructionEvidence(samples: samples, visits: visits)
+    }
+
+    /// Atomically refines only inferred history. Original sample entities and
+    /// their day ownership survive every replay, including shared leg anchors.
+    func reconcileJourney(
+        windows: [ReconstructedJourneyWindow],
+        onDayWithKey dayKey: String,
+        replacingExisting: Bool
+    ) throws -> [MoveSegment] {
+        let ordered = windows.filter { !$0.samples.isEmpty && $0.endDate > $0.startDate }
+            .sorted { $0.startDate < $1.startDate }
+        guard let lower = ordered.map(\.startDate).min(),
+              let upper = ordered.map(\.endDate).max() else { return [] }
+        var sampleQuery = FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.timestamp >= lower && $0.timestamp <= upper },
+            sortBy: [SortDescriptor(\.timestamp)]
+        )
+        sampleQuery.fetchLimit = 4_065
+        let originalSamples = try modelContext.fetch(sampleQuery)
+        guard originalSamples.count < 4_065 else { throw JourneyReconstructionError.excessiveEvidence }
+        var samplesByKey: [String: LocationSample] = [:]
+        for sample in originalSamples {
+            samplesByKey[Self.journeySampleKey(sample)] = sample
+        }
+        for window in ordered {
+            guard Set(window.samples.map(\.deviceIdentifier)).count == 1 else {
+                throw JourneyReconstructionError.staleEvidence
+            }
+            for snapshot in window.samples {
+                guard let original = samplesByKey[Self.journeySampleKey(snapshot)],
+                      original.latitude == snapshot.latitude,
+                      original.longitude == snapshot.longitude,
+                      original.horizontalAccuracy == snapshot.horizontalAccuracy,
+                      original.sourceRawValue == snapshot.sourceRawValue else {
+                    throw JourneyReconstructionError.staleEvidence
+                }
+            }
+        }
+        var moveQuery = FetchDescriptor<MoveSegment>(
+            predicate: #Predicate { $0.startDate <= upper && $0.endDate >= lower },
+            sortBy: [SortDescriptor(\.startDate)]
+        )
+        moveQuery.fetchLimit = 513
+        let existingMoves = try modelContext.fetch(moveQuery)
+        guard existingMoves.count <= 512 else { throw JourneyReconstructionError.excessiveEvidence }
+        var placeQuery = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.arrivalDate <= upper && ($0.departureDate == nil || $0.departureDate! >= lower) },
+            sortBy: [SortDescriptor(\.arrivalDate)]
+        )
+        placeQuery.fetchLimit = 241
+        let existingPlaces = try modelContext.fetch(placeQuery)
+        guard existingPlaces.count <= 240 else { throw JourneyReconstructionError.excessiveEvidence }
+        let evidenceKeys = Set(ordered.flatMap(\.samples).map(Self.journeySampleKey))
+        let replaceable = existingMoves.filter { move in
+            guard isEligibleForJourneyReconstruction(move), !move.samples.isEmpty,
+                  move.samples.allSatisfy({ evidenceKeys.contains(Self.journeySampleKey($0)) }) else { return false }
+            return move.dedupeKey.hasPrefix("journey-v2|") || replacingExisting
+        }
+        let originalKeysByMoveID = Dictionary(uniqueKeysWithValues: replaceable.map {
+            ($0.id, Set($0.samples.map(Self.journeySampleKey)))
+        })
+        let replaceableIDs = Set(replaceable.map(\.id))
+        let protectedMoves = existingMoves.filter { !replaceableIDs.contains($0.id) }
+        var accepted = ordered.filter { window in
+            guard let device = window.samples.first?.deviceIdentifier else { return false }
+            // An untouched manual/imported/workout/precise route wins over all
+            // automatic windows, not merely over a matching endpoint pair.
+            guard !window.samples.contains(where: {
+                switch $0.source {
+                case .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture, .routeTracking, .watchRouteTracking: return true
+                default: return false
+                }
+            }) else { return false }
+            return !protectedMoves.contains {
+                $0.deviceIdentifier == device && $0.startDate < window.endDate && $0.endDate > window.startDate
+            } && !window.samples.contains { snapshot in
+                guard let owner = samplesByKey[Self.journeySampleKey(snapshot)]?.moveSegment else { return false }
+                return !replaceableIDs.contains(owner.id)
+            }
+        }
+        // Never split just one side of a coarse move when protected history
+        // blocks the rest: retaining its full interval would double-count travel.
+        while !accepted.isEmpty {
+            let acceptedKeys = Set(accepted.flatMap(\.samples).map(Self.journeySampleKey))
+            let incomplete = replaceable.filter {
+                !(originalKeysByMoveID[$0.id] ?? []).isSubset(of: acceptedKeys)
+            }
+            let remaining = accepted.filter { window in
+                !incomplete.contains {
+                    $0.deviceIdentifier == window.samples.first?.deviceIdentifier
+                        && $0.startDate < window.endDate && $0.endDate > window.startDate
+                }
+            }
+            if remaining.count == accepted.count { break }
+            accepted = remaining
+        }
+        guard !accepted.isEmpty else { return [] }
+        // Commit prior capture/editor work before establishing the rollback
+        // boundary. A failed reconstruction must never roll back someone else's
+        // pending samples or edits on this shared context.
+        if modelContext.hasChanges { try modelContext.save() }
+        var changedMoves: [MoveSegment] = []
+        var hasChanges = false
+        do {
+            var places = existingPlaces
+            for window in accepted where window.kind == .stationary && window.confidence == .supported {
+                guard let anchor = window.samples.min(by: { $0.horizontalAccuracy < $1.horizontalAccuracy }),
+                      anchor.horizontalAccuracy >= 0, anchor.horizontalAccuracy <= 250 else { continue }
+                let coordinate = anchor.coordinate
+                let near = places.filter { place in
+                    place.deviceIdentifier == anchor.deviceIdentifier
+                        && place.arrivalDate <= window.endDate
+                        && (place.departureDate ?? window.endDate) >= window.startDate
+                        && Self.distanceMeters(from: place.coordinate, to: coordinate)
+                            <= max(100, place.horizontalAccuracy + anchor.horizontalAccuracy)
+                }
+                // Actual CLVisit metadata and user labels are authoritative.
+                if let authoritative = near.first(where: { $0.provenance != .inferredLocationSamples }) {
+                    for inferred in near where inferred.provenance == .inferredLocationSamples {
+                        guard inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                              inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                              (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
+                        for move in inferred.incomingMoves { move.endPlace = authoritative }
+                        for move in inferred.outgoingMoves { move.startPlace = authoritative }
+                        places.removeAll { $0.id == inferred.id }
+                        modelContext.delete(inferred)
+                        hasChanges = true
+                    }
+                    continue
+                }
+                if let inferred = near.first(where: { $0.provenance == .inferredLocationSamples }) {
+                    guard inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                          inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                          (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
+                    if inferred.arrivalDate != window.startDate || inferred.departureDate != window.endDate
+                        || inferred.latitude != coordinate.latitude || inferred.longitude != coordinate.longitude {
+                        inferred.arrivalDate = window.startDate
+                        inferred.departureDate = window.endDate
+                        inferred.latitude = coordinate.latitude
+                        inferred.longitude = coordinate.longitude
+                        inferred.horizontalAccuracy = max(anchor.horizontalAccuracy, 20)
+                        inferred.dayTimeline = try timeline(for: window.startDate)
+                        hasChanges = true
+                    }
+                    continue
+                }
+                let place = VisitPlace(
+                    arrivalDate: window.startDate, departureDate: window.endDate,
+                    latitude: coordinate.latitude, longitude: coordinate.longitude,
+                    horizontalAccuracy: max(anchor.horizontalAccuracy, 20), autoLabel: "Inferred stop"
+                )
+                place.provenance = .inferredLocationSamples
+                place.deviceIdentifier = anchor.deviceIdentifier
+                place.dayTimeline = try timeline(for: window.startDate)
+                modelContext.insert(place)
+                places.append(place)
+                hasChanges = true
+            }
+            // An observation-derived dwell is rebuildable. Remove it only when
+            // this complete evidence window no longer supports any stay there;
+            // actual visits, annotations, and protected linked routes survive.
+            let stationary = accepted.filter { $0.kind == .stationary && $0.confidence == .supported }
+            for inferred in places where inferred.provenance == .inferredLocationSamples {
+                guard inferred.arrivalDate >= lower, (inferred.departureDate ?? inferred.arrivalDate) <= upper,
+                      inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                      inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                      (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction),
+                      !stationary.contains(where: { window in
+                          window.samples.first?.deviceIdentifier == inferred.deviceIdentifier
+                              && window.startDate <= (inferred.departureDate ?? inferred.arrivalDate)
+                              && window.endDate >= inferred.arrivalDate
+                      }) else { continue }
+                let id = inferred.id
+                for move in inferred.incomingMoves { move.endPlace = nil }
+                for move in inferred.outgoingMoves { move.startPlace = nil }
+                places.removeAll { $0.id == id }
+                modelContext.delete(inferred)
+                hasChanges = true
+            }
+            let movementWindows = accepted.filter { $0.kind != .stationary && $0.samples.count >= 2 }
+            var usedMoveIDs = Set<UUID>()
+            var claimedSampleKeys = Set<String>()
+            // Later windows own a shared boundary fix. Both legs keep their
+            // observed boundary geometry in reconstructionAnchorsData.
+            for window in movementWindows.reversed() {
+                guard let first = window.samples.first, let last = window.samples.last else { continue }
+                let key = "journey-v2|\(first.deviceIdentifier)|\(window.startDate.timeIntervalSince1970)"
+                let equivalent = replaceable.first { !usedMoveIDs.contains($0.id) && $0.dedupeKey == key }
+                    ?? replaceable.first {
+                        !usedMoveIDs.contains($0.id) && $0.deviceIdentifier == first.deviceIdentifier
+                            && abs($0.startDate.timeIntervalSince(window.startDate)) < 1
+                            && abs($0.endDate.timeIntervalSince(window.endDate)) < 1
+                    }
+                let assigned = window.samples.compactMap { snapshot -> LocationSample? in
+                    let sampleKey = Self.journeySampleKey(snapshot)
+                    guard claimedSampleKeys.insert(sampleKey).inserted else { return nil }
+                    return samplesByKey[sampleKey]
+                }
+                let coordinates = window.samples.map(\.coordinate)
+                let anchors = try JSONEncoder().encode(coordinates.map(RouteCoordinateStoragePoint.init))
+                let distance = zip(coordinates, coordinates.dropFirst()).reduce(0.0) {
+                    $0 + Self.distanceMeters(from: $1.0, to: $1.1)
+                }
+                let startPlace = journeyEndpoint(near: first, at: window.startDate, isDeparture: true, places: places)
+                let endPlace = journeyEndpoint(near: last, at: window.endDate, isDeparture: false, places: places)
+                let move = equivalent ?? MoveSegment(
+                    dedupeKey: key, startDate: window.startDate, endDate: window.endDate,
+                    transportMode: window.transportMode, distanceMeters: distance, stepCount: nil
+                )
+                if equivalent == nil { modelContext.insert(move) }
+                usedMoveIDs.insert(move.id)
+                let oldKeys = Set(move.samples.map(Self.journeySampleKey))
+                let newKeys = Set(assigned.map(Self.journeySampleKey))
+                // An explicit repair must also retry derived matching when the
+                // inferred leg boundaries themselves have not changed.
+                let changed = replacingExisting || equivalent == nil || move.startDate != window.startDate || move.endDate != window.endDate
+                    || move.transportMode != window.transportMode || move.reconstructionAnchorsData != anchors
+                    || move.startPlace?.id != startPlace?.id || move.endPlace?.id != endPlace?.id || oldKeys != newKeys
+                    || (window.stepCount != nil && move.stepCount != window.stepCount)
+                if changed {
+                    move.dedupeKey = key
+                    move.deviceIdentifier = first.deviceIdentifier
+                    move.startDate = window.startDate
+                    move.endDate = window.endDate
+                    move.transportMode = window.kind == .unknown ? .unknown : window.transportMode
+                    move.distanceMeters = distance
+                    move.stepCount = window.stepCount ?? move.stepCount
+                    move.startPlace = startPlace
+                    move.endPlace = endPlace
+                    move.dayTimeline = try timeline(for: window.startDate)
+                    move.reconstructionAnchorsData = anchors
+                    move.clearCachedRouteCoordinates()
+                    for sample in move.samples where !newKeys.contains(Self.journeySampleKey(sample)) && sample.moveSegment?.id == move.id { sample.moveSegment = nil }
+                    for sample in assigned { sample.moveSegment = move }
+                    changedMoves.append(move)
+                    hasChanges = true
+                }
+            }
+            let acceptedKeys = Set(accepted.flatMap(\.samples).map(Self.journeySampleKey))
+            for move in replaceable where !usedMoveIDs.contains(move.id) {
+                // A partial plan must not erase unprocessed history.
+                guard let originalKeys = originalKeysByMoveID[move.id], !originalKeys.isEmpty,
+                      originalKeys.isSubset(of: acceptedKeys) else { continue }
+                for sample in move.samples where sample.moveSegment?.id == move.id { sample.moveSegment = nil }
+                modelContext.delete(move)
+                hasChanges = true
+            }
+            if hasChanges {
+                try modelContext.save()
+                let affectedDays = Set([dayKey] + accepted.map { DayTimeline.makeDayKey(for: $0.startDate) })
+                for affectedDay in affectedDays { ExplorationIncrementalHooks.enqueueLiveDay(affectedDay) }
+                NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil,
+                                                userInfo: ["dayKeys": Array(affectedDays)])
+                NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: nil,
+                                                userInfo: ["dayKeys": Array(affectedDays)])
+            }
+            return changedMoves.sorted { $0.startDate < $1.startDate }
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+    }
+
+    private static func journeySampleKey(_ sample: LocationSample) -> String {
+        "\(sample.deviceIdentifier)|\(sample.dedupeKey)|\(sample.timestamp.timeIntervalSinceReferenceDate)"
+    }
+
+    private static func journeySampleKey(_ sample: TimelineSampleSnapshot) -> String {
+        "\(sample.deviceIdentifier)|\(sample.dedupeKey)|\(sample.timestamp.timeIntervalSinceReferenceDate)"
+    }
+
+    private func isEligibleForJourneyReconstruction(_ move: MoveSegment) -> Bool {
+        guard isEligibleForAutomaticContainmentReconciliation(move), !move.usesHighAccuracyRouteTracking else { return false }
+        return !move.samples.contains { $0.source == .manualPreciseCapture }
+            && [move.startPlace, move.endPlace].compactMap { $0 }.allSatisfy {
+                $0.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                    && $0.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+            }
+    }
+
+    private func journeyEndpoint(
+        near sample: TimelineSampleSnapshot, at timestamp: Date, isDeparture: Bool, places: [VisitPlace]
+    ) -> VisitPlace? {
+        places.filter { place in
+            guard place.deviceIdentifier == sample.deviceIdentifier,
+                  Self.distanceMeters(from: place.coordinate, to: sample.coordinate)
+                    <= max(100, place.horizontalAccuracy + sample.horizontalAccuracy) else { return false }
+            let boundary = isDeparture ? (place.departureDate ?? place.arrivalDate) : place.arrivalDate
+            return abs(boundary.timeIntervalSince(timestamp)) <= 3 * 60
+        }.min { lhs, rhs in
+            if lhs.provenance != rhs.provenance {
+                return lhs.provenance != .inferredLocationSamples
+            }
+            return lhs.horizontalAccuracy < rhs.horizontalAccuracy
         }
     }
 
@@ -2986,6 +3396,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
             let canAutomaticallyReconcile = isEligibleForAutomaticContainmentReconciliation(candidate)
                 && isEligibleForAutomaticContainmentReconciliation(canonical)
+                && !candidate.dedupeKey.hasPrefix("journey-v2|")
+                && !canonical.dedupeKey.hasPrefix("journey-v2|")
             let isStrictDuplicate = canAutomaticallyReconcile && isDuplicateMove(
                 candidate,
                 comparedToStartCoordinate: canonicalStartCoordinate,
@@ -3029,6 +3441,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         anchorID: UUID? = nil
     ) -> (longer: MoveSegment, shorter: MoveSegment)? {
         guard lhs.id != rhs.id,
+              !lhs.dedupeKey.hasPrefix("journey-v2|"),
+              !rhs.dedupeKey.hasPrefix("journey-v2|"),
               isEligibleForAutomaticContainmentReconciliation(lhs),
               isEligibleForAutomaticContainmentReconciliation(rhs),
               areTransportModesCompatible(lhs.transportMode, rhs.transportMode) else {

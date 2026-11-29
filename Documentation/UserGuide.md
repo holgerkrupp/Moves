@@ -43,3 +43,22 @@ and source locations rather than duplicating the guide text.
   feature, setting, permission, platform entry point, or workflow changes.
 - Keep the separate Mac help topics for the sidebar, inspector, route import
   queue, Quick Look, and keyboard shortcuts when those workflows change.
+
+## Multimodal reconstruction and selected-day repair
+
+On iPhone and iPad, **Repair Timeline → Reconstruct from Recorded Fixes…**
+asks for confirmation before replaying the selected day's saved evidence. It can
+replace eligible automatic movements and inferred stops and retry their derived route
+matches even when leg boundaries are unchanged; it preserves captured
+fixes, explicit edits, comments, imported geometry, and Health routes. It does not
+request new GPS fixes or rewrite all historical days. **Fill Missing Moves** and
+automatic reconstruction remain conservative around existing history.
+
+Movement and stationary windows use timestamped fixes, observed visits and available
+historical motion evidence. Each supported leg is classified separately. Inferred
+stops describe observed stationary intervals, not verified venue identities or exact
+arrival/departure times. The live mode estimates from the 13 September 2026 baseline (`6d7b73cd`) are
+applied separately to each leg. Unavailable corroborating routes retain a provisional
+car/train estimate; insufficient observations may still leave legs Unknown. Train geometry uses transit routing only when
+available and otherwise retains observed anchors; matched points never become raw
+GPS data. Signed-device mixed-mode validation is tracked in #199.
