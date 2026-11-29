@@ -557,7 +557,10 @@ private struct StartupPerformanceDebugView: View {
         "initialTimelineWindowLoadStart", "initialTimelineWindowLoadEnd", "todaySelectedFromInitialWindow",
         "selectedDayPresentationStart", "selectedDayPresentationEnd",
         "selectedDayMapPresentationStart", "selectedDayMapPresentationEnd",
-        "firstTimelineInteractive", "activeServicesStart", "deferredMaintenanceStart",
+        "selectedDaySourceQueryStart", "selectedDaySourceQueryEnd", "selectedDaySourceCacheHit",
+        "selectedDaySourceRequestJoined", "selectedDaySourceQueryCancelled",
+        "firstTimelineInteractive", "firstRecordedRouteDisplayed", "mapKitMounted",
+        "activeServicesStart", "deferredMaintenanceStart",
         "deferredMaintenanceEnd", "todayMoveFetch", "todayPlaceFetch",
         "todayLocationSampleFetch", "devicePresenceRefresh", "devicePresenceFetch",
         "devicePresenceSave", "diagnosticsSnapshotQuery"

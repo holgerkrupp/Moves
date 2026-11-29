@@ -9,7 +9,7 @@ enum TimelineDayPresentationLimits {
     static let maxRouteSamplesPerMove = 500
 }
 
-struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable {
+struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
     let id: UUID
     let deviceIdentifier: String
     let arrivalDate: Date
@@ -52,7 +52,7 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable {
     }
 }
 
-struct TimelineSampleSnapshot: Identifiable, Sendable, Hashable {
+struct TimelineSampleSnapshot: Identifiable, Sendable, Hashable, Codable {
     var id: String { dedupeKey + "|" + String(timestamp.timeIntervalSince1970) }
     let dedupeKey: String
     let deviceIdentifier: String
@@ -111,7 +111,7 @@ struct TimelineSampleSnapshot: Identifiable, Sendable, Hashable {
     }
 }
 
-struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable {
+struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     let id: UUID
     let deviceIdentifier: String
     let startDate: Date

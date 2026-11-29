@@ -624,12 +624,15 @@ struct ContentView: View {
     }
 
     private var selectedDay: DayTimeline? {
-        if recordedDayTimelines.indices.contains(displayedPageIndex) {
-            return recordedDayTimelines[displayedPageIndex]
+        if !selectedDayKey.isEmpty {
+            if let selected = recordedDayTimelines.first(where: { $0.dayKey == selectedDayKey }) {
+                return selected
+            }
+            if selectedDayKey == todayKey {
+                return timelineWindow.todayDay
+            }
         }
-        guard recordedDayTimelines.isEmpty,
-              selectedDayKey.isEmpty || selectedDayKey == todayKey else { return nil }
-        return timelineWindow.todayDay
+        return recordedDayTimelines.last ?? timelineWindow.todayDay
     }
 
     private var todayKey: String {
@@ -643,15 +646,12 @@ struct ContentView: View {
         if let keyedIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == selectedDayKey }) {
             return keyedIndex
         }
-        if selectedDayKey.isEmpty {
-            return recordedDayTimelines.count - 1
-        }
-        return min(max(selectedPageIndex, 0), recordedDayTimelines.count - 1)
+        return recordedDayTimelines.count - 1
     }
 
     private var pagerSelection: Binding<String> {
         Binding(
-            get: { selectedDayKey.isEmpty ? recordedDayTimelines.last?.dayKey ?? "" : selectedDayKey },
+            get: { selectedDayKey.isEmpty ? visibleTimelinePages.last?.day.dayKey ?? "" : selectedDayKey },
             set: { newKey in
                 guard !newKey.isEmpty else { return }
                 selectedDayKey = newKey
@@ -1041,28 +1041,17 @@ struct ContentView: View {
                     }
                 }
 
-                if recordedDayTimelines.isEmpty {
-                    if let todayDay = timelineWindow.todayDay,
-                       selectedDayKey.isEmpty || selectedDayKey == todayKey {
-                        dayHeader
-                            .safeAreaPadding(.horizontal, 14)
-                            .padding(.top, 10)
-
-                        DayTimelinePage(
-                            dayTimeline: todayDay,
-                            isActive: true,
-                            mapSelection: $timelineMapSelection
-                        )
-                        .ignoresSafeArea(.container, edges: .bottom)
-                    } else {
-                        emptyState
-                            .safeAreaPadding(.horizontal, 14)
-                    }
+                if visibleTimelinePages.isEmpty {
+                    emptyState
+                        .safeAreaPadding(.horizontal, 14)
                 } else {
                     dayHeader
                         .safeAreaPadding(.horizontal, 14)
                         .padding(.top, 10)
 
+                    // Keep one pager hierarchy from the first frame. Today is supplied
+                    // by the fast launch query while the bounded navigation window is
+                    // still hydrating, so its page identity survives that hand-off.
                     TabView(selection: pagerSelection) {
                         ForEach(visibleTimelinePages) { page in
                             DayTimelinePage(
@@ -1141,9 +1130,15 @@ struct ContentView: View {
     /// eager page construction explicit and prevents a future root query from reintroducing
     /// an all-history launch cost.
     private var visibleTimelinePages: [VisibleTimelinePage] {
-        recordedDayTimelines.enumerated().map { index, day in
-            VisibleTimelinePage(index: index, day: day)
+        if !recordedDayTimelines.isEmpty {
+            return recordedDayTimelines.enumerated().map { index, day in
+                VisibleTimelinePage(index: index, day: day)
+            }
         }
+        if let todayDay = timelineWindow.todayDay {
+            return [VisibleTimelinePage(index: 0, day: todayDay)]
+        }
+        return []
     }
 
     private var usesPhoneToolbar: Bool {

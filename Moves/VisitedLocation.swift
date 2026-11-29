@@ -699,6 +699,9 @@ enum TimelineDeletion {
         in context: ModelContext,
         undoManager: UndoManager?
     ) throws {
+        #if os(iOS)
+        TimelinePresentationCacheInvalidator.removePersisted(dayKey: place.dayTimeline?.dayKey)
+        #endif
         if mergeAdjacentRoutes, let (incoming, outgoing) = adjacentMoves(for: place) {
             let payload = DeletedTimelineMergedPlace(
                 place: place,
@@ -775,6 +778,9 @@ enum TimelineDeletion {
     }
 
     static func delete(move: MoveSegment, in context: ModelContext, undoManager: UndoManager?) throws {
+        #if os(iOS)
+        TimelinePresentationCacheInvalidator.removePersisted(dayKey: move.dayTimeline?.dayKey)
+        #endif
         let payload = DeletedTimelineMove(move: move)
         context.delete(move)
         try context.save()
@@ -783,6 +789,9 @@ enum TimelineDeletion {
     }
 
     static func delete(sample: LocationSample, in context: ModelContext, undoManager: UndoManager?) throws {
+        #if os(iOS)
+        TimelinePresentationCacheInvalidator.removePersisted(dayKey: sample.dayTimeline?.dayKey)
+        #endif
         let payload = DeletedTimelineSample(sample: sample)
         context.delete(sample)
         try context.save()
@@ -791,6 +800,9 @@ enum TimelineDeletion {
     }
 
     static func delete(day: DayTimeline, in context: ModelContext, undoManager: UndoManager?) throws {
+        #if os(iOS)
+        TimelinePresentationCacheInvalidator.removePersisted(dayKey: day.dayKey)
+        #endif
         let payload = DeletedTimelineDay(day: day)
         context.delete(day)
         try context.save()
