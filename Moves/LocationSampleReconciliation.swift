@@ -1,7 +1,7 @@
 import Foundation
 import CoreLocation
 
-enum JourneyWindowKind: Sendable, Equatable { case movement, stationary, unknown }
+enum JourneyWindowKind: Sendable, Equatable { case movement, stationary, unknown, unobserved }
 enum JourneyWindowConfidence: Sendable, Equatable { case weak, supported }
 
 /// Immutable source evidence. Adjacent windows can share an observed boundary
@@ -14,6 +14,13 @@ struct ReconstructedJourneyWindow: Sendable {
     let transportMode: TransportMode
     let confidence: JourneyWindowConfidence
     var stepCount: Int? = nil
+
+    /// Inaccurate OS observations remain part of the evidence and persistence
+    /// transaction, but must not become precise route or speed anchors.
+    var routeSamples: [TimelineSampleSnapshot] {
+        let reliable = samples.filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250 }
+        return reliable.count >= 2 ? reliable : samples
+    }
 }
 
 struct MotionActivityInterval: Sendable {
@@ -43,7 +50,18 @@ enum JourneyEvidenceSegmentation {
                     && $0.horizontalAccuracy >= 0 && $0.source.isOSLocationFix
             }.sorted { $0.timestamp < $1.timestamp }
             guard points.count >= 2 else { continue }
-            let stays = stayIntervals(points: points, visits: visits.filter { $0.deviceIdentifier == device })
+            let anchorIndices = points.indices.filter { points[$0].horizontalAccuracy <= 250 }
+            guard anchorIndices.count >= 2 else {
+                let kind: JourneyWindowKind = points[points.count - 1].timestamp.timeIntervalSince(points[0].timestamp) > maximumUnobservedInterval
+                    ? .unobserved : .unknown
+                result.append(ReconstructedJourneyWindow(kind: kind, samples: points,
+                    startDate: points[0].timestamp, endDate: points[points.count - 1].timestamp,
+                    transportMode: .unknown, confidence: .weak))
+                continue
+            }
+            let anchors = anchorIndices.map { points[$0] }
+            let stays = stayIntervals(points: anchors, visits: visits.filter { $0.deviceIdentifier == device })
+            var deviceWindows: [ReconstructedJourneyWindow] = []
             var runStart = 0
             var runKind: JourneyWindowKind?
             var runMode: TransportMode = .unknown
@@ -51,33 +69,63 @@ enum JourneyEvidenceSegmentation {
             var pendingStart: Int?
             func appendRun(through end: Int) {
                 guard let kind = runKind, end > runStart else { return }
-                let run = Array(points[runStart...end])
-                let precise = run.allSatisfy { $0.horizontalAccuracy <= 250 }
-                result.append(ReconstructedJourneyWindow(
+                let rawStart = anchorIndices[runStart]
+                let rawEnd = anchorIndices[end]
+                let run = Array(points[rawStart...rawEnd])
+                let anchorRun = Array(anchors[runStart...end])
+                let compactStay = anchorRun.allSatisfy {
+                    location(anchorRun[0]).distance(from: location($0)) <= 180
+                }
+                deviceWindows.append(ReconstructedJourneyWindow(
                     kind: kind, samples: run,
-                    startDate: run[0].timestamp, endDate: run[run.count - 1].timestamp,
+                    startDate: anchorRun[0].timestamp, endDate: anchorRun[anchorRun.count - 1].timestamp,
                     transportMode: kind == .stationary ? .stationary : runMode,
-                    confidence: kind == .stationary && precise ? .supported : .weak
+                    confidence: kind == .stationary && compactStay
+                        && anchorRun[anchorRun.count - 1].timestamp.timeIntervalSince(anchorRun[0].timestamp) <= maximumUnobservedInterval
+                        ? .supported : .weak
                 ))
             }
-            for index in 0..<(points.count - 1) {
-                let first = points[index]
-                let last = points[index + 1]
+            for index in 0..<(anchors.count - 1) {
+                let first = anchors[index]
+                let last = anchors[index + 1]
                 let duration = last.timestamp.timeIntervalSince(first.timestamp)
                 guard duration > 0 else { continue }
                 let isStay = stays.contains { $0.start <= first.timestamp && $0.end >= last.timestamp }
                 let activity = dominantActivity(from: first.timestamp, to: last.timestamp, motion: motion)
                 let distance = location(first).distance(from: location(last))
-                let uncertain = first.horizontalAccuracy > 250 || last.horizontalAccuracy > 250
                 let displacement = max(0, distance - first.horizontalAccuracy - last.horizontalAccuracy)
+                let firstQuiet = first.speed >= 0 && first.speed <= 1.5
+                let lastMoving = last.speed >= 4
+                let nearby = distance <= max(350, min(600, first.horizontalAccuracy + last.horizontalAccuracy + 300))
+                let incomingMovement: Bool
+                if index > 0 {
+                    let previous = anchors[index - 1]
+                    let incomingDuration = first.timestamp.timeIntervalSince(previous.timestamp)
+                    let incomingDisplacement = max(0, location(previous).distance(from: location(first))
+                                                   - previous.horizontalAccuracy - first.horizontalAccuracy)
+                    incomingMovement = incomingDuration > 0 && incomingDuration <= 15 * 60
+                        && (previous.speed >= 4 || incomingDisplacement / incomingDuration >= 4)
+                } else { incomingMovement = false }
+                // A slow arrival followed by a nearby fast departure supports a
+                // transfer pause, not travel spread over the whole wait. Its
+                // boundaries remain observed brackets, not exact departures.
+                let transferPause = incomingMovement && firstQuiet && lastMoving && nearby
+                    && duration >= minimumStayDuration && duration <= 30 * 60
+                // A long gap with independently supported arrival and departure
+                // can bracket one possible destination area. It does not prove
+                // uninterrupted occupancy or identify individual activities.
+                let possibleDestinationStay = incomingMovement && firstQuiet && lastMoving
+                    && duration > maximumUnobservedInterval && distance <= 750
+                let quietBeforeDeparture = firstQuiet && lastMoving && nearby
+                    && duration >= minimumStayDuration && !incomingMovement
                 let kind: JourneyWindowKind
                 let mode: TransportMode
-                if isStay {
+                if isStay || transferPause || possibleDestinationStay {
                     kind = .stationary; mode = .stationary
                 } else if duration > maximumUnobservedInterval && activity == nil {
-                    kind = .unknown; mode = .unknown
-                } else if (uncertain && displacement < 100) || (displacement < 50 && activity == nil) {
-                    kind = .unknown; mode = .unknown
+                    kind = .unobserved; mode = .unknown
+                } else if quietBeforeDeparture || (displacement < 50 && activity == nil) {
+                    kind = .unobserved; mode = .unknown
                 } else {
                     kind = .movement
                     mode = activity?.mode == .stationary ? .unknown : (activity?.mode ?? .unknown)
@@ -90,10 +138,8 @@ enum JourneyEvidenceSegmentation {
                     runKind = kind; runMode = mode
                 } else if mode != runMode && mode != .unknown && runMode != .unknown {
                     if pendingMode != mode { pendingMode = mode; pendingStart = index }
-                    // A sustained change is elapsed evidence, not a requirement
-                    // that two adjacent GPS fixes be at least two minutes apart.
                     if let boundary = pendingStart,
-                       last.timestamp.timeIntervalSince(points[boundary].timestamp) >= 120 {
+                       last.timestamp.timeIntervalSince(anchors[boundary].timestamp) >= 120 {
                         appendRun(through: boundary)
                         runStart = boundary; runMode = mode
                         pendingMode = nil; pendingStart = nil
@@ -103,12 +149,56 @@ enum JourneyEvidenceSegmentation {
                     if runMode == .unknown && mode != .unknown { runMode = mode }
                 }
             }
-            appendRun(through: points.count - 1)
+            appendRun(through: anchors.count - 1)
+            // Keep coarse leading/trailing observations for atomic evidence
+            // coverage without pretending their geometry or duration is travel.
+            if let first = anchorIndices.first, first > 0 {
+                let raw = Array(points[0...first])
+                deviceWindows.insert(ReconstructedJourneyWindow(kind: .unobserved, samples: raw,
+                    startDate: raw[0].timestamp, endDate: raw[raw.count - 1].timestamp,
+                    transportMode: .unknown, confidence: .weak), at: 0)
+            }
+            if let last = anchorIndices.last, last < points.count - 1 {
+                let raw = Array(points[last...])
+                deviceWindows.append(ReconstructedJourneyWindow(kind: .unobserved, samples: raw,
+                    startDate: raw[0].timestamp, endDate: raw[raw.count - 1].timestamp,
+                    transportMode: .unknown, confidence: .weak))
+            }
+            for window in deviceWindows { result.append(contentsOf: splitObservedSpeedRegime(window)) }
         }
         return result.sorted {
             if $0.startDate != $1.startDate { return $0.startDate < $1.startDate }
             return ($0.samples.first?.deviceIdentifier ?? "") < ($1.samples.first?.deviceIdentifier ?? "")
         }
+    }
+
+    /// A sustained slow final leg after well-observed motorized travel can be
+    /// separated even when Core Motion history has expired. One braking fix is
+    /// insufficient; require several slow observations across meaningful time.
+    private static func splitObservedSpeedRegime(_ window: ReconstructedJourneyWindow) -> [ReconstructedJourneyWindow] {
+        let anchors = window.routeSamples
+        guard window.kind == .movement, window.transportMode == .unknown, anchors.count >= 5 else { return [window] }
+        var firstSlow = anchors.count
+        for index in anchors.indices.reversed() {
+            let speed = anchors[index].speed
+            guard speed >= 0 && speed <= 7 else { break }
+            firstSlow = index
+        }
+        guard firstSlow > 0, anchors.count - firstSlow >= 2,
+              let last = anchors.last,
+              last.timestamp.timeIntervalSince(anchors[firstSlow].timestamp) >= 2 * 60,
+              anchors[..<firstSlow].filter({ $0.speed >= 9 }).count >= 2 else { return [window] }
+        let boundary = anchors[firstSlow - 1]
+        guard boundary.timestamp.timeIntervalSince(window.startDate) >= 10 * 60,
+              last.timestamp.timeIntervalSince(boundary.timestamp) >= 3 * 60,
+              let rawBoundary = window.samples.firstIndex(where: { $0.id == boundary.id }),
+              rawBoundary > 0, rawBoundary < window.samples.count - 1 else { return [window] }
+        return [
+            ReconstructedJourneyWindow(kind: .movement, samples: Array(window.samples[...rawBoundary]),
+                startDate: window.startDate, endDate: boundary.timestamp, transportMode: .unknown, confidence: .weak),
+            ReconstructedJourneyWindow(kind: .movement, samples: Array(window.samples[rawBoundary...]),
+                startDate: boundary.timestamp, endDate: window.endDate, transportMode: .unknown, confidence: .weak)
+        ]
     }
 
     private static func stayIntervals(points: [TimelineSampleSnapshot], visits: [TimelinePlaceSnapshot]) -> [DateInterval] {
@@ -257,7 +347,7 @@ final class LocationSampleReconciliation {
         for window in windows {
             guard !Task.isCancelled else { return [] }
             guard window.kind == .movement else { result.append(window); continue }
-            let locations = window.samples.map(JourneyEvidenceSegmentation.location)
+            let locations = window.routeSamples.map(JourneyEvidenceSegmentation.location)
             let evidence = await motionClassifier.classifyEvidence(
                 start: window.startDate, end: window.endDate, locations: locations, timingConfidence: .low
             )
@@ -292,7 +382,7 @@ final class LocationSampleReconciliation {
             }
             if allowsRouteCorroboration, motorized, !motorizedCorroborated, motorizedProbes < 4,
                motorizedAttemptsByDay[matchingDay, default: 0] < 4, locations.count >= 3,
-               locations.allSatisfy({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }) {
+               locations.filter({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }).count >= 3 {
                 motorizedProbes += 1
                 motorizedAttemptsByDay[matchingDay, default: 0] += 1
                 if let supported = await RoadRouteMatcher.supportedMotorizedMode(for: locations) {
@@ -313,7 +403,7 @@ final class LocationSampleReconciliation {
             result.append(ReconstructedJourneyWindow(
                 kind: window.kind, samples: window.samples, startDate: window.startDate, endDate: window.endDate,
                 transportMode: resolved,
-                confidence: resolved == .unknown || window.samples.contains(where: { $0.horizontalAccuracy > 250 })
+                confidence: resolved == .unknown || window.routeSamples.contains(where: { $0.horizontalAccuracy > 250 })
                     || ((resolved == .automotive || resolved == .train) && !motorizedCorroborated) ? .weak : .supported,
                 stepCount: steps
             ))

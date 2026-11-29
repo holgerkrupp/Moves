@@ -2507,16 +2507,22 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         var hasChanges = false
         do {
             var places = existingPlaces
-            for window in accepted where window.kind == .stationary && window.confidence == .supported {
-                guard let anchor = window.samples.min(by: { $0.horizontalAccuracy < $1.horizontalAccuracy }),
+            for window in accepted where window.kind == .stationary {
+                guard let anchor = window.routeSamples.min(by: { $0.horizontalAccuracy < $1.horizontalAccuracy }),
                       anchor.horizontalAccuracy >= 0, anchor.horizontalAccuracy <= 250 else { continue }
                 let coordinate = anchor.coordinate
+                let extent = window.routeSamples.map {
+                    Self.distanceMeters(from: coordinate, to: $0.coordinate)
+                }.max() ?? 0
+                let inferredAccuracy = max(20, anchor.horizontalAccuracy,
+                    window.confidence == .weak ? extent : 0)
+                let inferredLabel = window.confidence == .weak ? "Possible stay" : "Inferred stop"
                 let near = places.filter { place in
                     place.deviceIdentifier == anchor.deviceIdentifier
                         && place.arrivalDate <= window.endDate
                         && (place.departureDate ?? window.endDate) >= window.startDate
                         && Self.distanceMeters(from: place.coordinate, to: coordinate)
-                            <= max(100, place.horizontalAccuracy + anchor.horizontalAccuracy)
+                            <= max(100, place.horizontalAccuracy + inferredAccuracy)
                 }
                 // Actual CLVisit metadata and user labels are authoritative.
                 if let authoritative = near.first(where: { $0.provenance != .inferredLocationSamples }) {
@@ -2537,12 +2543,18 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                           inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                           (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
                     if inferred.arrivalDate != window.startDate || inferred.departureDate != window.endDate
-                        || inferred.latitude != coordinate.latitude || inferred.longitude != coordinate.longitude {
+                        || inferred.latitude != coordinate.latitude || inferred.longitude != coordinate.longitude
+                        || inferred.horizontalAccuracy != inferredAccuracy
+                        || ((inferred.autoLabel == "Inferred stop" || inferred.autoLabel == "Possible stay")
+                            && inferred.autoLabel != inferredLabel) {
                         inferred.arrivalDate = window.startDate
                         inferred.departureDate = window.endDate
                         inferred.latitude = coordinate.latitude
                         inferred.longitude = coordinate.longitude
-                        inferred.horizontalAccuracy = max(anchor.horizontalAccuracy, 20)
+                        inferred.horizontalAccuracy = inferredAccuracy
+                        if inferred.autoLabel == "Inferred stop" || inferred.autoLabel == "Possible stay" {
+                            inferred.autoLabel = inferredLabel
+                        }
                         inferred.dayTimeline = try timeline(for: window.startDate)
                         hasChanges = true
                     }
@@ -2551,10 +2563,14 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 let place = VisitPlace(
                     arrivalDate: window.startDate, departureDate: window.endDate,
                     latitude: coordinate.latitude, longitude: coordinate.longitude,
-                    horizontalAccuracy: max(anchor.horizontalAccuracy, 20), autoLabel: "Inferred stop"
+                    horizontalAccuracy: inferredAccuracy, autoLabel: inferredLabel
                 )
                 place.provenance = .inferredLocationSamples
                 place.deviceIdentifier = anchor.deviceIdentifier
+                if let regular = try matchedRegularPlace(near: coordinate, accuracy: anchor.horizontalAccuracy) {
+                    place.regularPlaceID = regular.id
+                    place.regularPlaceName = regular.name
+                }
                 place.dayTimeline = try timeline(for: window.startDate)
                 modelContext.insert(place)
                 places.append(place)
@@ -2563,7 +2579,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             // An observation-derived dwell is rebuildable. Remove it only when
             // this complete evidence window no longer supports any stay there;
             // actual visits, annotations, and protected linked routes survive.
-            let stationary = accepted.filter { $0.kind == .stationary && $0.confidence == .supported }
+            let stationary = accepted.filter { $0.kind == .stationary }
             for inferred in places where inferred.provenance == .inferredLocationSamples {
                 guard inferred.arrivalDate >= lower, (inferred.departureDate ?? inferred.arrivalDate) <= upper,
                       inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
@@ -2582,14 +2598,15 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 hasChanges = true
             }
             let movementWindows = accepted.filter {
-                $0.kind != .stationary && Self.hasMeaningfulJourneyExcursion($0.samples)
+                ($0.kind == .movement || $0.kind == .unknown)
+                    && Self.hasMeaningfulJourneyExcursion($0.routeSamples)
             }
             var usedMoveIDs = Set<UUID>()
             var claimedSampleKeys = Set<String>()
             // Later windows own a shared boundary fix. Both legs keep their
             // observed boundary geometry in reconstructionAnchorsData.
             for window in movementWindows.reversed() {
-                guard let first = window.samples.first, let last = window.samples.last else { continue }
+                guard let first = window.routeSamples.first, let last = window.routeSamples.last else { continue }
                 let key = "journey-v2|\(first.deviceIdentifier)|\(window.startDate.timeIntervalSince1970)"
                 let equivalent = replaceable.first { !usedMoveIDs.contains($0.id) && $0.dedupeKey == key }
                     ?? replaceable.first {
@@ -2602,7 +2619,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     guard claimedSampleKeys.insert(sampleKey).inserted else { return nil }
                     return samplesByKey[sampleKey]
                 }
-                let coordinates = window.samples.map(\.coordinate)
+                let coordinates = window.routeSamples.map(\.coordinate)
                 let anchors = try JSONEncoder().encode(coordinates.map(RouteCoordinateStoragePoint.init))
                 let distance = zip(coordinates, coordinates.dropFirst()).reduce(0.0) {
                     $0 + Self.distanceMeters(from: $1.0, to: $1.1)

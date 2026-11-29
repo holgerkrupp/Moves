@@ -205,7 +205,7 @@ final class LocationSampleReconciliationTests: XCTestCase {
         let extended = JourneyEvidenceSegmentation.windows(samples: (samples + [late]).map(TimelineSampleSnapshot.init))
         XCTAssertEqual(extended.first?.startDate, start)
         XCTAssertEqual(extended.last?.endDate, late.timestamp)
-        XCTAssertEqual(extended.last?.kind, .unknown, "Do not call an unobserved long span travel or a stay")
+        XCTAssertEqual(extended.last?.kind, .unobserved, "Do not call an unobserved long span travel or a stay")
     }
 
     func testCoarseObservationsRemainWeakAndDoNotInventStaysOrModes() async {
@@ -222,7 +222,7 @@ final class LocationSampleReconciliationTests: XCTestCase {
         let windows = await LocationSampleReconciliation().reconstruct(samples: coarse, visits: [], motionClassifier: SampleWalkingClassifier())
         XCTAssertEqual(windows.count, 1)
         XCTAssertEqual(windows.first?.samples.count, 2)
-        XCTAssertEqual(windows.first?.kind, .unknown)
+        XCTAssertEqual(windows.first?.kind, .unobserved)
         XCTAssertEqual(windows.first?.transportMode, .unknown)
         XCTAssertEqual(windows.first?.confidence, .weak)
     }
@@ -396,6 +396,100 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertNil(JourneyEvidenceSegmentation.dominantActivity(from: start, to: end, motion: history))
     }
 
+    func testSparseQualityAlternationKeepsJourneyBranchesAndApproximateStay() throws {
+        let evidence = SanitizedSparseJourneyFixture.snapshots()
+        let original = evidence
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence)
+        let movement = windows.filter { $0.kind == .movement }
+        func indices(_ window: ReconstructedJourneyWindow) -> [Int] {
+            window.samples.compactMap { Int($0.dedupeKey.replacingOccurrences(of: "sparse-", with: "")) }
+        }
+        let boundaries = movement.map { [indices($0).first!, indices($0).last!] }
+        XCTAssertEqual(boundaries, [[7, 10], [11, 23], [24, 37], [37, 40]],
+                       "Waits and coarse-fix alternation must not become cycling averages or tiny Unknown moves")
+        XCTAssertFalse(windows.contains { $0.kind == .unknown })
+        let longGap = try XCTUnwrap(windows.first { indices($0).first == 23 && indices($0).last == 24 })
+        XCTAssertEqual(longGap.kind, .stationary)
+        XCTAssertEqual(longGap.confidence, .weak)
+        XCTAssertGreaterThan(longGap.endDate.timeIntervalSince(longGap.startDate), 3 * 60 * 60)
+        XCTAssertFalse(movement.contains {
+            $0.startDate < evidence[24].timestamp && $0.endDate > evidence[23].timestamp
+        }, "The unsupported long gap is not continuously observed travel or an exact stay")
+        let transfer = windows.first { indices($0).first == 10 && indices($0).last == 11 }
+        XCTAssertEqual(transfer?.kind, .stationary)
+        XCTAssertEqual(transfer?.confidence, .weak, "A nearby slow-arrival/fast-departure pair brackets a possible transfer")
+        XCTAssertEqual(movement.first?.startDate, evidence[7].timestamp,
+                       "Do not include preceding quiet time in the first leg's speed or duration")
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)))
+        XCTAssertEqual(evidence, original)
+    }
+
+    func testSparseCoarseConstraintsRemainInEvidenceButNotPreciseRoutes() throws {
+        let evidence = SanitizedSparseJourneyFixture.snapshots()
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence)
+        let outbound = try XCTUnwrap(windows.first { $0.kind == .movement && $0.startDate == evidence[11].timestamp })
+        let returning = try XCTUnwrap(windows.first { $0.kind == .movement && $0.startDate == evidence[24].timestamp })
+        XCTAssertEqual(outbound.samples.count, 13)
+        XCTAssertEqual(outbound.routeSamples.count, 6)
+        XCTAssertEqual(returning.samples.count, 14)
+        XCTAssertEqual(returning.routeSamples.count, 9)
+        XCTAssertTrue(outbound.routeSamples.allSatisfy { $0.horizontalAccuracy <= 250 })
+        XCTAssertTrue(returning.routeSamples.allSatisfy { $0.horizontalAccuracy <= 250 })
+        XCTAssertTrue(outbound.samples.contains { $0.horizontalAccuracy > 1_000 })
+        XCTAssertTrue(returning.samples.contains { $0.horizontalAccuracy > 1_000 })
+    }
+
+    func testSparseSlowArrivalAndFastDepartureBracketOneApproximateDestinationStay() throws {
+        let evidence = SanitizedSparseJourneyFixture.snapshots()
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence)
+        let stay = try XCTUnwrap(windows.first {
+            $0.startDate == evidence[23].timestamp && $0.endDate == evidence[24].timestamp
+        })
+        XCTAssertEqual(stay.kind, .stationary)
+        XCTAssertEqual(stay.confidence, .weak, "Only an approximate area/time bracket is supported")
+        XCTAssertEqual(stay.samples.map(\.id), Array(evidence[23...24]).map(\.id))
+        let destinationStays = windows.filter {
+            $0.kind == .stationary && $0.endDate.timeIntervalSince($0.startDate) > 45 * 60
+        }
+        XCTAssertEqual(destinationStays.count, 1, "Do not invent separate venue or meal timestamps")
+        XCTAssertTrue(windows.contains {
+            $0.kind == .movement && $0.startDate == evidence[11].timestamp && $0.endDate == evidence[23].timestamp
+        })
+        XCTAssertTrue(windows.contains {
+            $0.kind == .movement && $0.startDate == evidence[24].timestamp && $0.endDate == evidence[37].timestamp
+        })
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)))
+    }
+
+    func testLongGapWithoutObservedDepartureCueRemainsUnobserved() throws {
+        let original = SanitizedSparseJourneyFixture.snapshots()
+        let evidence = original.enumerated().map { index, sample in
+            guard index == 24 else { return sample }
+            return TimelineSampleSnapshot(dedupeKey: sample.dedupeKey, deviceIdentifier: sample.deviceIdentifier,
+                timestamp: sample.timestamp, latitude: sample.latitude, longitude: sample.longitude,
+                altitude: sample.altitude, horizontalAccuracy: sample.horizontalAccuracy,
+                speed: 0, sourceRawValue: sample.sourceRawValue, moveID: sample.moveID)
+        }
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence)
+        let gap = try XCTUnwrap(windows.first {
+            $0.startDate == evidence[23].timestamp && $0.endDate == evidence[24].timestamp
+        })
+        XCTAssertEqual(gap.kind, .unobserved,
+                       "Nearby endpoints alone cannot establish continuous travel or a destination stay")
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)))
+        let arrival = original[23]
+        let departure = original[24]
+        let identicalDeparture = TimelineSampleSnapshot(
+            dedupeKey: departure.dedupeKey, deviceIdentifier: departure.deviceIdentifier,
+            timestamp: departure.timestamp, latitude: arrival.latitude, longitude: arrival.longitude,
+            altitude: departure.altitude, horizontalAccuracy: departure.horizontalAccuracy,
+            speed: departure.speed, sourceRawValue: departure.sourceRawValue, moveID: nil
+        )
+        let onlyTwoEndpoints = JourneyEvidenceSegmentation.windows(samples: [arrival, identicalDeparture])
+        XCTAssertEqual(onlyTwoEndpoints.first?.kind, .unobserved,
+                       "Even equal endpoints and a fast departure need independent incoming evidence")
+    }
+
     private struct Fixture {
         let context: ModelContext
         let repository: SwiftDataTimelineRepository
@@ -541,4 +635,76 @@ struct FixtureJourneyClassifier: MotionClassifier {
             motion: MultimodalJourneyFixture.motion(start: start))?.mode ?? .unknown
     }
     func stepCount(start: Date, end: Date) async -> Int? { nil }
+}
+
+/// Time-relative, transformed synthetic geometry preserving sparse observation
+/// quality and velocity structure. Contains no actual locations, absolute
+/// observation times, original device identifiers, or venue identities.
+enum SanitizedSparseJourneyFixture {
+    static let start = Date(timeIntervalSince1970: 1_700_000_000)
+    static func snapshots() -> [TimelineSampleSnapshot] {
+        let records: [(Double, Double, Double, Double, Double)] = [
+            (0, 0, 0, 8, 0.0),
+            (6963, 0, 0, 15, 0.0),
+            (22609, 1, 2, 18, 0.47),
+            (23762, 21, 3, 23, 0.94),
+            (29237, 2, 1, 24, 0.08),
+            (29626, 27, 36, 19, 0.0),
+            (31409, 3, -2, 10, 0.0),
+            (32450, -52, -69, 3, 4.72),
+            (32478, -142, -196, 2, 6.53),
+            (32550, -168, 164, 2, 15.67),
+            (32750, 918, -367, 2, 0.52),
+            (33708, 1152, -218, 15, 17.03),
+            (34068, 4355, 5960, 1257, -1.0),
+            (34070, 4429, 6193, 1266, -1.0),
+            (34079, 4491, 6390, 1364, -1.0),
+            (34368, 5155, 9435, 20, 8.47),
+            (34699, 5383, 9903, 18, 14.16),
+            (34706, 5473, 10041, 66, 17.55),
+            (35135, 9902, 16481, 1310, -1.0),
+            (35442, 8867, 18996, 1414, -1.0),
+            (35447, 8894, 19288, 1414, -1.0),
+            (35742, 4887, 21536, 78, -1.0),
+            (36139, 2411, 23367, 1436, -1.0),
+            (36439, 1473, 22661, 14, 0.55),
+            (49711, 1973, 22687, 29, 16.28),
+            (49721, 2085, 22814, 18, 13.84),
+            (49732, 2119, 22975, 5, 15.65),
+            (50020, 3961, 22772, 1000, -1.0),
+            (50321, 7100, 20025, 13, 2.8),
+            (50773, 10096, 17910, 1414, -1.0),
+            (51179, 8442, 15548, 1414, -1.0),
+            (51188, 8002, 15832, 1414, -1.0),
+            (51479, 5842, 10650, 26, 18.22),
+            (51487, 5735, 10528, 54, 15.65),
+            (51779, 5221, 9637, 13, 3.62),
+            (52079, 4230, 7706, 10, 0.0),
+            (52381, 3154, 4788, 1000, -1.0),
+            (52694, 1043, -393, 18, -1.0),
+            (53087, 577, -210, 3, 5.08),
+            (53114, 444, -130, 5, 3.62),
+            (53388, 2, 12, 14, 0.79),
+            (58474, -10, 3, 17, 0.0),
+            (67189, 4, -1, 14, 0.0),
+            (67513, 2, -1, 16, 0.0),
+            (71397, 5, 5, 13, 0.0),
+            (72912, 14, 12, 12, 0.0),
+            (73566, 19, 16, 18, 0.0),
+        ]
+        return records.enumerated().map { index, record in
+            let (seconds, east, north, accuracy, speed) = record
+            return TimelineSampleSnapshot(
+                dedupeKey: "sparse-\(index)", deviceIdentifier: "synthetic-sparse-day",
+                timestamp: start.addingTimeInterval(seconds),
+                latitude: 35 + north / 111_320,
+                longitude: -100 + east / (111_320 * cos(35 * .pi / 180)),
+                altitude: 10, horizontalAccuracy: accuracy, speed: speed,
+                sourceRawValue: index.isMultiple(of: 2)
+                    ? LocationSampleSource.significantChange.rawValue : LocationSampleSource.authorizationGrant.rawValue,
+                moveID: nil
+            )
+        }
+    }
+    static func locations() -> [CLLocation] { snapshots().map(JourneyEvidenceSegmentation.location) }
 }

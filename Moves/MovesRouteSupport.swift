@@ -1822,71 +1822,121 @@ enum ManualRouteGeometry {
 
 @MainActor
 enum RoadRouteMatcher {
-    /// Network geometry is corroborating evidence only. Both networks must
-    /// return genuine candidates; unavailable transit is never proof of a car.
-    /// Historical timing/service identity is deliberately not inferred here.
+    /// Transit route geometry is not exposed by this SDK: its transit transport
+    /// type supports ETA calculation only (MKDirectionsTypes.h). Corroborate a
+    /// rail candidate from independent railway POIs and incompatible road
+    /// geometry instead; unavailable data never becomes proof of another mode.
     static func supportedMotorizedMode(for locations: [CLLocation]) async -> TransportMode? {
         let observed = locations.filter {
             CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100
         }.sorted { $0.timestamp < $1.timestamp }
-        guard observed.count >= 3, let first = observed.first, let last = observed.last,
-              last.timestamp.timeIntervalSince(first.timestamp) >= 60,
-              first.distance(from: last) >= 1_000 else { return nil }
-        let indices = RouteCoordinateOps.sampleAnchorIndices(from: observed.map(\.coordinate), maximumCount: 8)
-        let anchors = indices.map { observed[$0] }
-        var road: [[CLLocationCoordinate2D]] = []
-        var transit: [[CLLocationCoordinate2D]] = []
-        for transport in [MKDirectionsTransportType.automobile, .transit] {
-            guard !Task.isCancelled, await DirectionsRequestLimiter.shared.reserveSlot() else { return nil }
-            let request = MKDirections.Request()
-            request.source = mapItem(for: first.coordinate)
-            request.destination = mapItem(for: last.coordinate)
-            request.transportType = transport
-            request.requestsAlternateRoutes = true
-            let directions = MKDirections(request: request)
-            do {
-                let response = try await withTaskCancellationHandler {
-                    try await directions.calculate()
-                } onCancel: {
-                    directions.cancel()
-                }
-                let candidates = response.routes.filter { $0.transportType == transport }.map { $0.polyline.allCoordinates }
-                guard !candidates.isEmpty else { return nil }
-                if transport == .transit { transit = candidates } else { road = candidates }
-            } catch {
-                _ = await DirectionsRequestLimiter.shared.registerFailure(error)
-                return nil
-            }
+        guard observed.count >= 4, let first = observed.first, let last = observed.last,
+              last.timestamp.timeIntervalSince(first.timestamp) >= 5 * 60,
+              first.distance(from: last) >= 5_000 else { return nil }
+        guard await hasNearbyRailStation(first), await hasNearbyRailStation(last),
+              !Task.isCancelled, await DirectionsRequestLimiter.shared.reserveSlot() else { return nil }
+        let request = MKDirections.Request()
+        request.source = mapItem(for: first.coordinate)
+        request.destination = mapItem(for: last.coordinate)
+        request.transportType = .automobile
+        request.requestsAlternateRoutes = true
+        let directions = MKDirections(request: request)
+        do {
+            let response = try await withTaskCancellationHandler {
+                try await directions.calculate()
+            } onCancel: { directions.cancel() }
+            let road = response.routes.filter { $0.transportType == .automobile }.map { $0.polyline.allCoordinates }
+            let indices = RouteCoordinateOps.sampleAnchorIndices(from: observed.map(\.coordinate), maximumCount: 8)
+            return supportedMotorizedMode(observed: indices.map { observed[$0] }, roadCandidates: road,
+                                          originHasRailStation: true, destinationHasRailStation: true)
+        } catch {
+            _ = await DirectionsRequestLimiter.shared.registerFailure(error)
+            return nil
         }
-        return supportedMotorizedMode(observed: anchors, roadCandidates: road, transitCandidates: transit)
     }
 
-    /// Pure geometry counterpart used by regression tests. Parallel road/rail
-    /// corridors and sparse ambiguous anchors deliberately remain Unknown.
+    /// A railway-specific search can return a station named only for its town.
+    /// The query, transport category, and bounded distance provide the station
+    /// cue together; broad publicTransport results alone do not establish rail.
+    private static func hasNearbyRailStation(_ observation: CLLocation) async -> Bool {
+        guard !Task.isCancelled, await DirectionsRequestLimiter.shared.reserveSlot() else { return false }
+        // A station's map POI may sit hundreds of metres from the platform
+        // or the first moving observation; this is a venue footprint, not GPS error.
+        let radius = min(750, max(500, observation.horizontalAccuracy * 2))
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = "railway station"
+        request.resultTypes = .pointOfInterest
+        request.region = MKCoordinateRegion(center: observation.coordinate, latitudinalMeters: radius * 2,
+                                            longitudinalMeters: radius * 2)
+        request.regionPriority = .required
+        request.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
+        let search = MKLocalSearch(request: request)
+        do {
+            let response = try await withTaskCancellationHandler {
+                try await search.start()
+            } onCancel: { search.cancel() }
+            return response.mapItems.contains { item in
+                guard let name = item.name,
+                      isRailStationCandidate(name: name, category: item.pointOfInterestCategory,
+                                             railSpecificSearch: true) else { return false }
+                return observation.distance(from: item.location) <= radius
+            }
+        } catch {
+            _ = await DirectionsRequestLimiter.shared.registerFailure(error)
+            return false
+        }
+    }
+
+    static func isRailStationCandidate(
+        name: String, category: MKPointOfInterestCategory?, railSpecificSearch: Bool
+    ) -> Bool {
+        guard category == .publicTransport, !isExplicitlyNonRailStationName(name) else { return false }
+        return railSpecificSearch || isRailStationName(name)
+    }
+
+    private static func isExplicitlyNonRailStationName(_ name: String) -> Bool {
+        let normalized = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        let words = Set(normalized.split { !$0.isLetter }.map(String.init))
+        return !words.isDisjoint(with: ["bus", "coach", "ferry", "faehre", "fahre", "autobus"])
+            || normalized.contains("busbahnhof") || normalized.contains("gare routiere")
+    }
+
+    static func isRailStationName(_ name: String) -> Bool {
+        guard !isExplicitlyNonRailStationName(name) else { return false }
+        let normalized = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        return ["bahnhof", "hbf", "s-bahn", "u-bahn", "railway station", "railroad station", "train station",
+                "rail station", "gare ferroviaire", "stazione ferroviaria", "estacion de tren"]
+            .contains(where: normalized.contains)
+    }
+
+    /// Independent station evidence plus several accurate observations off all
+    /// returned road corridors can support a rail mode. Speed alone, parallel
+    /// road/rail corridors, and failed/no-route requests remain ambiguous.
     static func supportedMotorizedMode(
-        observed: [CLLocation],
-        roadCandidates: [[CLLocationCoordinate2D]],
-        transitCandidates: [[CLLocationCoordinate2D]]
+        observed: [CLLocation], roadCandidates: [[CLLocationCoordinate2D]],
+        originHasRailStation: Bool, destinationHasRailStation: Bool
     ) -> TransportMode? {
-        guard observed.count >= 3, !roadCandidates.isEmpty, !transitCandidates.isEmpty else { return nil }
-        let coordinates = observed.map(\.coordinate)
-        func best(_ candidates: [[CLLocationCoordinate2D]], mode: TransportMode) -> (score: Double, deviation: Double)? {
-            candidates.filter {
-                $0.count > 1 && RouteMatchPlausibility.isAcceptable($0, comparedTo: coordinates, transportMode: mode)
-            }.map { route in
-                (score: RouteMatchPlausibility.selectionScore(for: route, comparedTo: coordinates),
-                 deviation: RouteMatchPlausibility.accuracyAdjustedDeviation(observed, from: route))
-            }.min { $0.score < $1.score }
-        }
-        guard let road = best(roadCandidates, mode: .automotive),
-              let transit = best(transitCandidates, mode: .train) else { return nil }
-        if transit.deviation <= 80, road.deviation >= 200, transit.score < road.score * 0.5 {
-            return .train
-        }
-        if road.deviation <= 80, transit.deviation >= 200, road.score < transit.score * 0.5 {
-            return .automotive
-        }
-        return nil
+        guard originHasRailStation, destinationHasRailStation, observed.count >= 4,
+              let first = observed.first, let last = observed.last,
+              first.distance(from: last) >= 5_000,
+              last.timestamp.timeIntervalSince(first.timestamp) >= 5 * 60,
+              observed.allSatisfy({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }) else { return nil }
+        let road = roadCandidates.filter { $0.count >= 2 }
+        guard !road.isEmpty else { return nil }
+        let traveled = zip(observed, observed.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
+        let elapsed = last.timestamp.timeIntervalSince(first.timestamp)
+        guard traveled / elapsed >= 5, traveled <= first.distance(from: last) * 1.8 else { return nil }
+        let internalAnchors = Array(observed.dropFirst().dropLast())
+        // At least two independent interior fixes must disagree with every
+        // successfully returned driving route, beyond their accuracy disks.
+        guard road.allSatisfy({ route in
+            internalAnchors.filter {
+                RouteMatchPlausibility.accuracyAdjustedDeviation([$0], from: route) > 250
+            }.count >= 2
+        }) else { return nil }
+        // Geometry is used only to support the mode; no rail line, timetable,
+        // or synthetic GPS is manufactured from these POIs.
+        return .train
     }
 
     private static let memo = RouteMatchMemo()
@@ -2232,10 +2282,10 @@ enum RoadRouteMatcher {
             // Cycling is not available in every region; walking still gives path snapping.
             return [.cycling, .walking]
         case .train:
-            // A driving route can look plausible between sparse train fixes while
-            // clearly being the wrong network. Keep the recorded fixes if transit
-            // geometry is unavailable rather than silently mapping a train to roads.
-            return [.transit]
+            // This SDK exposes transit ETAs, not rail route geometry. Keep the
+            // observed anchors; never request unsupported transit geometry or
+            // substitute an automobile route for a train.
+            return []
         case .plane:
             return []
         case .swimming, .boat, .stationary, .unknown:

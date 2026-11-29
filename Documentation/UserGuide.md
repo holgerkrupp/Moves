@@ -59,6 +59,4 @@ historical motion evidence. Each supported leg is classified separately. Inferre
 stops describe observed stationary intervals, not verified venue identities or exact
 arrival/departure times. The live mode estimates from the 13 September 2026 baseline (`6d7b73cd`) are
 applied separately to each leg. Unavailable corroborating routes retain a provisional
-car/train estimate; insufficient observations may still leave legs Unknown. Train geometry uses transit routing only when
-available and otherwise retains observed anchors; matched points never become raw
-GPS data. Signed-device mixed-mode validation is tracked in #199.
+motorized estimate; insufficient observations may still leave legs Unknown. Rail estimates require independent station and route evidence. Train geometry retains observed anchors because this SDK does not provide transit route geometry; matched points never become raw GPS data. Coarse fixes remain in the evidence but do not become precise route anchors. Long unobserved gaps do not become travel. A slow arrival and nearby later departure can bracket a Possible stay, shown with an approximate duration and a wider location uncertainty; this does not prove a particular venue. Signed-device mixed-mode validation is tracked in #199.

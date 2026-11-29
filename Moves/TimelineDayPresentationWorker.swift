@@ -23,6 +23,11 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
     let autoLabel: String?
     let comment: String?
     let dayKey: String?
+    var provenanceRawValue: String? = nil
+
+    var isInferredStay: Bool {
+        provenanceRawValue == VisitPlaceProvenance.inferredLocationSamples.rawValue
+    }
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -49,6 +54,7 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
         autoLabel = place.autoLabel
         comment = place.comment
         dayKey = place.dayTimeline?.dayKey
+        provenanceRawValue = place.provenanceRawValue
     }
 }
 

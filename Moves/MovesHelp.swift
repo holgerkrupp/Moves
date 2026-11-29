@@ -420,7 +420,7 @@ private enum MovesHelpMappingRule {
         case .swimming: "No network matching; keep the recorded GPS route."
         case .cycling: "Try cycling directions, then walking directions where cycling routing is unavailable. Keep the recorded route if neither candidate fits."
         case .automotive, .motorcycle: "Try driving directions, with walking directions as a fallback near endpoints that roads cannot reach. Keep the recorded route if no candidate fits."
-        case .train: "Try public-transit directions only; driving routes are rejected. If no suitable transit geometry is returned, keep the recorded fixes. Transit data does not guarantee a rail-only line."
+        case .train: "Keep the recorded anchors. This SDK does not provide transit route geometry, and driving routes are never substituted for rail."
         case .plane: "Use an inferred curved connector between endpoints when no detailed recorded route is available. The connector is display geometry, not recorded GPS."
         case .boat: "No road or transit matching; keep the recorded route."
         case .unknown: "No network matching; recorded coordinates are shown when available."

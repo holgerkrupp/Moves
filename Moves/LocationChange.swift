@@ -543,39 +543,69 @@ final class CoreMotionTransportClassifier: MotionClassifier {
     }
 
     private func inferFromSpeed(_ locations: [CLLocation]) -> TransportMode {
-        let validSpeeds = locations.map(\.speed).filter { $0 >= 0 }
+        Self.gpsFallbackCandidate(locations: locations)
+    }
 
-        let averageSpeed: CLLocationSpeed
-        if validSpeeds.isEmpty {
-            guard
-                let first = locations.first,
-                let last = locations.last,
-                last.timestamp > first.timestamp
-            else {
-                return .unknown
-            }
-
-            let distance = first.distance(from: last)
-            averageSpeed = distance / last.timestamp.timeIntervalSince(first.timestamp)
-        } else {
-            averageSpeed = validSpeeds.reduce(0, +) / Double(validSpeeds.count)
+    /// GPS-only candidate, not authoritative transport metadata. Accuracy and
+    /// coordinate-derived motion corroborate a fast reading; stopped samples
+    /// must not dilute a clearly motorized leg into the cycling bucket.
+    static func gpsFallbackCandidate(locations: [CLLocation]) -> TransportMode {
+        let ordered = locations.filter {
+            CLLocationCoordinate2DIsValid($0.coordinate)
+                && $0.timestamp.timeIntervalSinceReferenceDate.isFinite
+                && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250
+        }.sorted { $0.timestamp < $1.timestamp }
+        guard let first = ordered.first, let last = ordered.last else { return .unknown }
+        let duration = last.timestamp.timeIntervalSince(first.timestamp)
+        var derived: [Double] = []
+        var distance = 0.0
+        for (previous, next) in zip(ordered, ordered.dropFirst()) {
+            let elapsed = next.timestamp.timeIntervalSince(previous.timestamp)
+            guard elapsed >= 5 else { continue }
+            let separation = previous.distance(from: next)
+            let lowerBound = max(0, separation - previous.horizontalAccuracy - next.horizontalAccuracy)
+            let speed = lowerBound / elapsed
+            guard speed.isFinite, speed <= 400 else { continue }
+            derived.append(speed)
+            distance += separation
         }
-
-        switch averageSpeed {
-        case ..<0.7:
-            return .stationary
-        case ..<2.0:
-            return .walking
-        case ..<4.5:
-            return .running
-        case ..<9.0:
-            return .cycling
-        case ..<32:
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            let middle = sorted.count / 2
+            return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+        }
+        var speeds = ordered.map(\.speed).filter { $0.isFinite && $0 >= 0 && $0 <= 400 }
+        // A solitary implausibly high sensor value does not establish flight.
+        // Real sustained flight still reaches the existing plane resolver.
+        if speeds.filter({ $0 >= 75 }).count == 1, median(derived) < 55 {
+            speeds.removeAll { $0 >= 75 }
+        }
+        let average = speeds.isEmpty
+            ? (duration > 0 ? distance / duration : 0)
+            : speeds.reduce(0, +) / Double(speeds.count)
+        let accurateFastReadings = ordered.filter {
+            $0.horizontalAccuracy <= 100 && $0.speed >= 12 && $0.speed < 75
+        }.count
+        if duration >= 60, distance >= 400, accurateFastReadings > 0,
+           median(derived) >= 4, average < 9 {
             return .automotive
-        case ..<75:
-            return .train
-        default:
-            return .plane
+        }
+        // Sparse stop-to-stop observations cannot distinguish slow road travel
+        // from running/cycling when instantaneous speeds disagree substantially
+        // with the movement covered by the coordinates.
+        if (2..<9).contains(average), duration >= 60, speeds.count >= 3 {
+            let coveredAverage = distance / duration
+            if coveredAverage < average * 0.6 || coveredAverage > average * 2.5 { return .unknown }
+        }
+        switch average {
+        case ..<0.7: return .stationary
+        case ..<2.0: return .walking
+        case ..<4.5: return .running
+        case ..<9.0: return .cycling
+        case ..<32: return .automotive
+        case ..<75: return .train
+        default: return .plane
         }
     }
 

@@ -4510,7 +4510,8 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             clockText = Self.timeString(from: place.arrivalDate)
             titleText = place.displayTitle
             if let departure = place.departureDate {
-                subtitleText = "Stayed \(DurationFormatter.text(for: departure.timeIntervalSince(place.arrivalDate)))"
+                let duration = DurationFormatter.text(for: departure.timeIntervalSince(place.arrivalDate))
+                subtitleText = place.isInferredStay ? "Approximate stay · \(duration)" : "Stayed \(duration)"
             } else {
                 subtitleText = "In progress"
             }
@@ -4792,7 +4793,8 @@ enum TimelineEntry: Identifiable {
             guard let departure = place.departureDate else {
                 return "In progress"
             }
-            return "Stayed \(DurationFormatter.text(for: departure.timeIntervalSince(place.arrivalDate)))"
+            let duration = DurationFormatter.text(for: departure.timeIntervalSince(place.arrivalDate))
+            return place.isInferredStay ? "Approximate stay · \(duration)" : "Stayed \(duration)"
 
         case .move(let segment):
             let duration = DurationFormatter.text(for: segment.timelineDuration)

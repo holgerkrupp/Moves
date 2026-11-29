@@ -3646,6 +3646,49 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == move.id })
     }
 
+    func testUnobservedThreeHourIntervalDoesNotInventMoveOrVisit() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 500], duration: 3 * 60 * 60, existingNoise: false)
+        let originalIDs = Set(fixture.samples.map(\.persistentModelID))
+        let originalValues = fixture.samples.map(TimelineSampleSnapshot.init)
+        let window = ReconstructedJourneyWindow(kind: .unobserved, samples: originalValues,
+                                                startDate: fixture.window.startDate, endDate: fixture.window.endDate,
+                                                transportMode: .unknown, confidence: .weak)
+        _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), 0)
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        XCTAssertEqual(fixture.samples.map(TimelineSampleSnapshot.init), originalValues)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.dayTimeline?.dayKey == fixture.day.dayKey })
+    }
+
+    func testWeakThreeHourStayCreatesOneApproximateAreaAndIsIdempotent() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 500], duration: 3 * 60 * 60, existingNoise: false)
+        let originalIDs = Set(fixture.samples.map(\.persistentModelID))
+        let originalValues = fixture.samples.map(TimelineSampleSnapshot.init)
+        let window = ReconstructedJourneyWindow(kind: .stationary, samples: originalValues,
+                                                startDate: fixture.window.startDate, endDate: fixture.window.endDate,
+                                                transportMode: .stationary, confidence: .weak)
+        _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+        let places = try fixture.context.fetch(FetchDescriptor<VisitPlace>())
+        XCTAssertEqual(places.count, 1)
+        let place = try XCTUnwrap(places.first)
+        let originalPlaceID = place.id
+        XCTAssertEqual(place.provenance, .inferredLocationSamples)
+        XCTAssertEqual(place.autoLabel, "Possible stay")
+        XCTAssertGreaterThanOrEqual(place.horizontalAccuracy, 400, "A possible stay must cover the observed area instead of claiming a precise venue")
+        XCTAssertEqual(place.arrivalDate, fixture.window.startDate)
+        XCTAssertEqual(place.departureDate, fixture.window.endDate)
+        _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: false)
+        let replayed = try fixture.context.fetch(FetchDescriptor<VisitPlace>())
+        XCTAssertEqual(replayed.count, 1)
+        XCTAssertEqual(replayed.first?.id, originalPlaceID)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        XCTAssertEqual(fixture.samples.map(TimelineSampleSnapshot.init), originalValues)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.dayTimeline?.dayKey == fixture.day.dayKey })
+    }
+
     private func makeLocalJourneyPersistenceFixture(offsetsMeters: [Double], duration: TimeInterval, existingNoise: Bool) throws -> (
         context: ModelContext, repository: SwiftDataTimelineRepository, day: DayTimeline,
         samples: [LocationSample], window: ReconstructedJourneyWindow
@@ -3772,21 +3815,85 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<LocationSample>()), fixture.samples.count)
     }
 
-    func testMotorizedNetworkEvidenceRequiresClearAnchorFitAndBothNetworks() {
+    func testGPSFallbackKeepsSparseCarMotorizedDespiteStoppedSamples() {
+        let leg = Array(SanitizedSparseJourneyFixture.locations()[7...10])
+        XCTAssertEqual(CoreMotionTransportClassifier.gpsFallbackCandidate(locations: leg), .automotive,
+                       "A precise fast reading corroborated by the traveled coordinates must not be diluted into Cycling")
+    }
+
+    func testGPSFallbackDoesNotClaimRailFromSparseMotorizedSpeedsAlone() {
+        let outbound = Array(SanitizedSparseJourneyFixture.locations()[11...23])
+        let inbound = Array(SanitizedSparseJourneyFixture.locations()[24...37])
+        for leg in [outbound, inbound] {
+            let mode = CoreMotionTransportClassifier.gpsFallbackCandidate(locations: leg)
+            XCTAssertEqual(mode, .automotive, "This remains a provisional motorized candidate without independent rail evidence")
+        }
+    }
+
+    func testGPSFallbackLeavesSlowReturnConnectionAmbiguous() {
+        let leg = Array(SanitizedSparseJourneyFixture.locations()[37...40])
+        XCTAssertEqual(CoreMotionTransportClassifier.gpsFallbackCandidate(locations: leg), .unknown,
+                       "Sparse covered movement cannot distinguish slow road travel from running or cycling")
+    }
+
+    func testGPSFallbackPreservesWalkingAndRejectsOneImpossibleSpeed() async {
+        let start = Date(timeIntervalSince1970: 1_710_000_000)
+        let walking = (0..<5).map { index in
+            makeLocation(latitude: 52 + Double(index) * 0.0012, longitude: 13,
+                         speed: index == 2 ? 150 : 1.2,
+                         timestamp: start.addingTimeInterval(Double(index) * 120))
+        }
+        XCTAssertEqual(CoreMotionTransportClassifier.gpsFallbackCandidate(locations: walking), .walking)
+        let mode = await CoreMotionTransportClassifier().classifyTransport(start: start, end: start.addingTimeInterval(480), locations: walking)
+        XCTAssertEqual(mode, .walking)
+    }
+
+    func testRailCorroborationRequiresIndependentStationsAndPoorRoadFit() {
         let start = Date(timeIntervalSince1970: 1_790_000_000)
         let observed = [
-            makeLocation(latitude: 52.50, longitude: 13.40, speed: 20, timestamp: start),
-            makeLocation(latitude: 52.506, longitude: 13.42, speed: 20, timestamp: start.addingTimeInterval(300)),
-            makeLocation(latitude: 52.50, longitude: 13.44, speed: 20, timestamp: start.addingTimeInterval(600))
+            makeLocation(latitude: 52.50, longitude: 13.40, speed: 14, timestamp: start),
+            makeLocation(latitude: 52.515, longitude: 13.46, speed: 14, timestamp: start.addingTimeInterval(500)),
+            makeLocation(latitude: 52.515, longitude: 13.54, speed: 14, timestamp: start.addingTimeInterval(1000)),
+            makeLocation(latitude: 52.50, longitude: 13.60, speed: 14, timestamp: start.addingTimeInterval(1500))
         ]
-        let rail = observed.map(\.coordinate)
-        let road = [rail[0], CLLocationCoordinate2D(latitude: 52.50, longitude: 13.42), rail[2]]
-        XCTAssertEqual(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road], transitCandidates: [rail]), .train)
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [rail], transitCandidates: [rail]))
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road], transitCandidates: []))
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [], transitCandidates: [rail]))
-        let detour = [rail[0], CLLocationCoordinate2D(latitude: 53.0, longitude: 14.0), rail[1], rail[2]]
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road], transitCandidates: [detour]))
+        let coordinates = observed.map(\.coordinate)
+        let road = [coordinates[0], coordinates[3]]
+        XCTAssertEqual(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road],
+                       originHasRailStation: true, destinationHasRailStation: true), .train)
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [coordinates],
+                     originHasRailStation: true, destinationHasRailStation: true), "Parallel corridors remain ambiguous")
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [],
+                     originHasRailStation: true, destinationHasRailStation: true), "Offline or missing routing is not road-incompatibility evidence")
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road],
+                     originHasRailStation: false, destinationHasRailStation: true))
+        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road],
+                     originHasRailStation: true, destinationHasRailStation: false))
+    }
+
+    func testRailStationCuesExcludeGenericTransportAndBusStations() {
+        XCTAssertTrue(RoadRouteMatcher.isRailStationName("Example Hauptbahnhof"))
+        XCTAssertTrue(RoadRouteMatcher.isRailStationName("Example Train Station"))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Central Station"))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Busbahnhof"))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Bus / Train Station"))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Ferry Terminal"))
+    }
+
+    func testRailIntentSearchCanSupportGenericNamesButBroadTransportCannot() {
+        XCTAssertTrue(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: .publicTransport,
+                      railSpecificSearch: true))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: .publicTransport,
+                       railSpecificSearch: false))
+        XCTAssertTrue(RoadRouteMatcher.isRailStationCandidate(name: "Example Hauptbahnhof", category: .publicTransport,
+                      railSpecificSearch: false))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Bus Station", category: .publicTransport,
+                       railSpecificSearch: true))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Ferry Terminal", category: .publicTransport,
+                       railSpecificSearch: true))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: nil,
+                       railSpecificSearch: true))
+        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: .hotel,
+                       railSpecificSearch: true))
     }
 
     private func makeMultimodalPersistenceFixture() throws -> (
