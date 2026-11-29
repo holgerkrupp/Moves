@@ -26,7 +26,6 @@ struct MotionActivityInterval: Sendable {
 /// Bounded, device-separated movement/stay segmentation, independent of routing.
 /// A pair of equal endpoints hours apart does not prove continuous stationarity.
 enum JourneyEvidenceSegmentation {
-    static let maximumSamples = 4_001
     static let maximumUnobservedInterval: TimeInterval = 45 * 60
     static let minimumStayDuration: TimeInterval = 5 * 60
     static let maximumStaySampleGap: TimeInterval = 20 * 60
@@ -36,7 +35,6 @@ enum JourneyEvidenceSegmentation {
         visits: [TimelinePlaceSnapshot] = [],
         motion: [MotionActivityInterval] = []
     ) -> [ReconstructedJourneyWindow] {
-        guard samples.count <= maximumSamples else { return [] }
         var result: [ReconstructedJourneyWindow] = []
         for (device, deviceSamples) in Dictionary(grouping: samples, by: \.deviceIdentifier) {
             let points = deviceSamples.filter {
@@ -49,6 +47,8 @@ enum JourneyEvidenceSegmentation {
             var runStart = 0
             var runKind: JourneyWindowKind?
             var runMode: TransportMode = .unknown
+            var pendingMode: TransportMode?
+            var pendingStart: Int?
             func appendRun(through end: Int) {
                 guard let kind = runKind, end > runStart else { return }
                 let run = Array(points[runStart...end])
@@ -82,15 +82,25 @@ enum JourneyEvidenceSegmentation {
                     kind = .movement
                     mode = activity?.mode == .stationary ? .unknown : (activity?.mode ?? .unknown)
                 }
-                let sustainedModeChange = mode != runMode && duration >= 120
-                    && mode != .unknown && runMode != .unknown
-                if let current = runKind, current != kind || sustainedModeChange {
+                if let current = runKind, current != kind {
                     appendRun(through: index)
                     runStart = index; runKind = kind; runMode = mode
+                    pendingMode = nil; pendingStart = nil
                 } else if runKind == nil {
                     runKind = kind; runMode = mode
-                } else if runMode == .unknown && mode != .unknown {
-                    runMode = mode
+                } else if mode != runMode && mode != .unknown && runMode != .unknown {
+                    if pendingMode != mode { pendingMode = mode; pendingStart = index }
+                    // A sustained change is elapsed evidence, not a requirement
+                    // that two adjacent GPS fixes be at least two minutes apart.
+                    if let boundary = pendingStart,
+                       last.timestamp.timeIntervalSince(points[boundary].timestamp) >= 120 {
+                        appendRun(through: boundary)
+                        runStart = boundary; runMode = mode
+                        pendingMode = nil; pendingStart = nil
+                    }
+                } else {
+                    pendingMode = nil; pendingStart = nil
+                    if runMode == .unknown && mode != .unknown { runMode = mode }
                 }
             }
             appendRun(through: points.count - 1)
@@ -233,8 +243,7 @@ final class LocationSampleReconciliation {
     ) async -> [ReconstructedJourneyWindow] {
         let snapshots = samples.map(TimelineSampleSnapshot.init)
         guard let first = snapshots.min(by: { $0.timestamp < $1.timestamp }),
-              let last = snapshots.max(by: { $0.timestamp < $1.timestamp }),
-              snapshots.count <= JourneyEvidenceSegmentation.maximumSamples else { return [] }
+              let last = snapshots.max(by: { $0.timestamp < $1.timestamp }) else { return [] }
         let history = await motionClassifier.activityIntervals(from: first.timestamp, to: last.timestamp)
         let visitSnapshots = visits.filter { $0.provenance == .moves }.map(TimelinePlaceSnapshot.init)
         let windows = await Task.detached(priority: .utility) {

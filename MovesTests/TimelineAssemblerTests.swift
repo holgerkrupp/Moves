@@ -3498,6 +3498,90 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(Set(rematched.map(\.id)), stableIDs)
     }
 
+    func testSelectedDayRepairIgnoresUnrelatedHistoricalVisitsWithoutDepartures() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        var rawFixes = fixture.samples
+        let known = MultimodalJourneyFixture.locations()
+        // Forty-four synthetic captured observations of the shared journey,
+        // independent of the reconstructed route and its eventual number of legs.
+        for index in 0..<14 {
+            let first = known[index]
+            let last = known[index + 1]
+            for fraction in [1.0 / 3.0, 2.0 / 3.0] {
+                let location = makeLocation(
+                    latitude: first.coordinate.latitude + (last.coordinate.latitude - first.coordinate.latitude) * fraction,
+                    longitude: first.coordinate.longitude + (last.coordinate.longitude - first.coordinate.longitude) * fraction,
+                    speed: first.speed,
+                    timestamp: first.timestamp.addingTimeInterval(last.timestamp.timeIntervalSince(first.timestamp) * fraction)
+                )
+                let sample = LocationSample(location: location, source: .significantChange,
+                                            dedupeKey: "additional-\(index)-\(fraction)", deviceIdentifier: "fixture-phone")
+                sample.dayTimeline = fixture.day
+                sample.moveSegment = fixture.loop
+                fixture.context.insert(sample)
+                rawFixes.append(sample)
+            }
+        }
+        var historicalValues: [UUID: String] = [:]
+        for index in 0..<320 {
+            let arrival = fixture.day.dayStart.addingTimeInterval(-Double(index + 2) * 24 * 60 * 60)
+            let place = VisitPlace(arrivalDate: arrival, departureDate: nil,
+                                   latitude: 51.0 + Double(index) * 0.0001, longitude: 8.0,
+                                   horizontalAccuracy: 20, userLabel: "Historical visit \(index)")
+            place.deviceIdentifier = "fixture-phone"
+            fixture.context.insert(place)
+            historicalValues[place.id] = "\(arrival.timeIntervalSinceReferenceDate)|\(place.latitude)|\(place.longitude)|\(place.userLabel ?? "")"
+        }
+        try fixture.context.save()
+        let originalIDs = Set(rawFixes.map(\.persistentModelID))
+        let originalLoopID = fixture.loop.id
+        let evidence = try fixture.repository.journeyEvidence(onDayWithKey: fixture.day.dayKey)
+        XCTAssertEqual(evidence.samples.count, 44)
+        XCTAssertLessThan(evidence.visits.count, 320, "Unrelated nil-departure history must not fill the selected day's repair query")
+        let windows = MultimodalJourneyFixture.windows(samples: evidence.samples)
+        let changed = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertGreaterThan(changed.count, 1)
+        XCTAssertFalse(try fixture.context.fetch(FetchDescriptor<MoveSegment>()).contains { $0.id == originalLoopID })
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        let remainingHistory = try fixture.context.fetch(FetchDescriptor<VisitPlace>()).filter { historicalValues[$0.id] != nil }
+        XCTAssertEqual(remainingHistory.count, 320)
+        for place in remainingHistory {
+            XCTAssertNil(place.departureDate)
+            XCTAssertEqual("\(place.arrivalDate.timeIntervalSinceReferenceDate)|\(place.latitude)|\(place.longitude)|\(place.userLabel ?? "")", historicalValues[place.id])
+        }
+    }
+
+    func testSelectedDayRepairRetainsMoreThanFourThousandGenuineOSFixes() throws {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
+        let day = DayTimeline(dayStart: MultimodalJourneyFixture.start)
+        context.insert(day)
+        let firstTimestamp = day.dayStart.addingTimeInterval(6 * 60 * 60)
+        let samples = (0..<4_005).map { index in
+            let location = makeLocation(latitude: 52.0 + Double(index) * 0.0001, longitude: 13.0,
+                                        speed: 1.2, timestamp: firstTimestamp.addingTimeInterval(Double(index) * 10))
+            let sample = LocationSample(location: location, source: .significantChange,
+                                        dedupeKey: "many-raw-fixes-\(index)", deviceIdentifier: "fixture-phone")
+            sample.dayTimeline = day
+            context.insert(sample)
+            return sample
+        }
+        try context.save()
+        let originalIDs = Set(samples.map(\.persistentModelID))
+        let originalValues = samples.map { "\($0.timestamp.timeIntervalSinceReferenceDate)|\($0.latitude)|\($0.longitude)|\($0.sourceRawValue)" }
+        let evidence = try repository.journeyEvidence(onDayWithKey: day.dayKey)
+        XCTAssertEqual(evidence.samples.count, samples.count, "Fetching must batch actual observations instead of imposing a 4,000-record day limit")
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence.samples.map(TimelineSampleSnapshot.init))
+        XCTAssertFalse(windows.isEmpty)
+        let representedKeys = Set(windows.flatMap(\.samples).map(\.dedupeKey))
+        XCTAssertEqual(representedKeys, Set(samples.map(\.dedupeKey)), "Segmentation must retain every captured fix")
+        let changed = try repository.reconcileJourney(windows: windows, onDayWithKey: day.dayKey, replacingExisting: true)
+        XCTAssertFalse(changed.isEmpty)
+        XCTAssertEqual(Set(try context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        XCTAssertEqual(samples.map { "\($0.timestamp.timeIntervalSinceReferenceDate)|\($0.latitude)|\($0.longitude)|\($0.sourceRawValue)" }, originalValues)
+        XCTAssertTrue(samples.allSatisfy { $0.dayTimeline?.dayKey == day.dayKey })
+    }
+
     func testJourneyReplayProtectsManualCommentedImportedAndHealthHistory() throws {
         for protection in ["manual", "comment", "imported", "health", "precise"] {
             let fixture = try makeMultimodalPersistenceFixture()

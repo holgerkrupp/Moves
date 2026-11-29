@@ -267,6 +267,115 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(loop.first?.transportMode, .walking)
     }
 
+    func testDenseDayBeyondFormerSampleLimitRetainsStopsAndAllOriginalEvidence() {
+        let start = MultimodalJourneyFixture.start
+        let journey = MultimodalJourneyFixture.locations(start: start.addingTimeInterval(5 * 60))
+        let first = journey[0]
+        let last = journey[journey.count - 1]
+        let homeBefore = CLLocation(coordinate: first.coordinate, altitude: first.altitude,
+                                    horizontalAccuracy: 20, verticalAccuracy: 5, timestamp: start)
+        let homeAfter = CLLocation(coordinate: last.coordinate, altitude: last.altitude,
+                                   horizontalAccuracy: 20, verticalAccuracy: 5,
+                                   timestamp: last.timestamp.addingTimeInterval(10 * 60))
+        let evidence = densifiedJourneySnapshots(anchors: [homeBefore] + journey + [homeAfter])
+        let original = evidence
+        var motion = MultimodalJourneyFixture.motion(start: start.addingTimeInterval(5 * 60))
+        motion.insert(MotionActivityInterval(startDate: start, endDate: first.timestamp,
+                                             mode: .stationary, confidence: 3), at: 0)
+        motion.append(MotionActivityInterval(startDate: last.timestamp, endDate: homeAfter.timestamp,
+                                             mode: .stationary, confidence: 3))
+
+        XCTAssertGreaterThan(evidence.count, 5_000)
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence, motion: motion)
+        XCTAssertFalse(windows.isEmpty, "A dense day must not be rejected or silently truncated")
+        XCTAssertEqual(windows.first?.startDate, homeBefore.timestamp)
+        XCTAssertEqual(windows.last?.endDate, homeAfter.timestamp)
+        XCTAssertEqual(windows.first?.kind, .stationary)
+        XCTAssertEqual(windows.last?.kind, .stationary)
+        XCTAssertGreaterThanOrEqual(windows.filter { $0.kind == .stationary && $0.confidence == .supported }.count, 6)
+        XCTAssertTrue(windows.contains { $0.kind == .movement && $0.transportMode == .train })
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)),
+                       "Every original fix, including both day boundaries, must survive segmentation")
+        XCTAssertEqual(evidence, original, "Segmentation must preserve timestamps, coordinates, source and device")
+    }
+
+    func testDenseOneWayBeyondFormerSampleLimitDoesNotRequireReturnHome() {
+        let start = MultimodalJourneyFixture.start
+        // Reuse the outbound car/station/rail/destination portion of the shared
+        // fixture at a slower observation timeline; no return journey is added.
+        let anchors = MultimodalJourneyFixture.locations().prefix(8).map { fix in
+            CLLocation(coordinate: fix.coordinate, altitude: fix.altitude, horizontalAccuracy: 20,
+                       verticalAccuracy: 5, course: -1, speed: -1,
+                       timestamp: start.addingTimeInterval(fix.timestamp.timeIntervalSince(start) * 2))
+        }
+        let evidence = densifiedJourneySnapshots(anchors: Array(anchors))
+        let original = evidence
+        let motion = MultimodalJourneyFixture.motion().filter { $0.startDate < start.addingTimeInterval(57 * 60) }.map {
+            MotionActivityInterval(startDate: start.addingTimeInterval($0.startDate.timeIntervalSince(start) * 2),
+                                   endDate: start.addingTimeInterval($0.endDate.timeIntervalSince(start) * 2),
+                                   mode: $0.mode, confidence: $0.confidence)
+        }
+        XCTAssertGreaterThan(evidence.count, 5_000)
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence, motion: motion)
+        XCTAssertEqual(windows.first?.startDate, anchors.first?.timestamp)
+        XCTAssertEqual(windows.last?.endDate, anchors.last?.timestamp)
+        XCTAssertEqual(windows.last?.kind, .stationary)
+        XCTAssertGreaterThanOrEqual(windows.filter { $0.kind == .movement }.count, 2)
+        XCTAssertTrue(windows.contains { $0.kind == .movement && $0.transportMode == .train })
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)))
+        XCTAssertEqual(evidence, original)
+    }
+
+    /// Synthetic test fixes at one-second intervals with sub-accuracy jitter.
+    /// This never participates in
+    /// production recording/export; it stresses day replay above the old cap.
+    private func densifiedJourneySnapshots(anchors: [CLLocation]) -> [TimelineSampleSnapshot] {
+        var result: [TimelineSampleSnapshot] = []
+        func append(latitude: Double, longitude: Double, timestamp: Date) {
+            result.append(TimelineSampleSnapshot(
+                dedupeKey: "dense-\(result.count)", deviceIdentifier: "dense-journey-test", timestamp: timestamp,
+                latitude: latitude + (result.count.isMultiple(of: 3) ? 0.000001 : 0),
+                longitude: longitude, altitude: 10, horizontalAccuracy: 20, speed: -1,
+                sourceRawValue: result.count.isMultiple(of: 2)
+                    ? LocationSampleSource.significantChange.rawValue : LocationSampleSource.authorizationGrant.rawValue,
+                moveID: nil
+            ))
+        }
+        for (first, last) in zip(anchors, anchors.dropFirst()) {
+            let duration = last.timestamp.timeIntervalSince(first.timestamp)
+            guard duration > 0 else { continue }
+            let steps = Int(ceil(duration))
+            for offset in 0..<steps {
+                let fraction = Double(offset) / Double(steps)
+                append(latitude: first.coordinate.latitude + (last.coordinate.latitude - first.coordinate.latitude) * fraction,
+                       longitude: first.coordinate.longitude + (last.coordinate.longitude - first.coordinate.longitude) * fraction,
+                       timestamp: first.timestamp.addingTimeInterval(duration * fraction))
+            }
+        }
+        if let last = anchors.last {
+            append(latitude: last.coordinate.latitude, longitude: last.coordinate.longitude, timestamp: last.timestamp)
+        }
+        return result
+    }
+
+    func testDenseFixesDetectSustainedModeShiftWithoutAStop() {
+        let start = MultimodalJourneyFixture.start
+        let samples = (0..<600).map { index in
+            LocationSample(location: location(latitude: 53.5 + Double(index) * 0.00002,
+                longitude: 9.8, timestamp: start.addingTimeInterval(Double(index))),
+                source: .significantChange, dedupeKey: "dense-shift-\(index)", deviceIdentifier: "dense-shift")
+        }
+        let motion = [
+            MotionActivityInterval(startDate: start, endDate: start.addingTimeInterval(180), mode: .walking, confidence: 3),
+            MotionActivityInterval(startDate: start.addingTimeInterval(180), endDate: start.addingTimeInterval(600), mode: .automotive, confidence: 3)
+        ]
+        let windows = JourneyEvidenceSegmentation.windows(samples: samples.map(TimelineSampleSnapshot.init), motion: motion)
+        XCTAssertEqual(windows.filter { $0.kind == .movement }.map(\.transportMode), [.walking, .automotive])
+        XCTAssertEqual(windows.first?.startDate, samples.first?.timestamp)
+        XCTAssertEqual(windows.last?.endDate, samples.last?.timestamp)
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.dedupeKey)).count, 600)
+    }
+
     private struct Fixture {
         let context: ModelContext
         let repository: SwiftDataTimelineRepository

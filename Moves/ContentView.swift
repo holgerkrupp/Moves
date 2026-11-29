@@ -778,7 +778,7 @@ struct ContentView: View {
         } message: {
             Text("Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown.")
         }
-        .alert("Fill Missing Moves", isPresented: $isShowingGapFillResult) {
+        .alert("Repair Timeline", isPresented: $isShowingGapFillResult) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(gapFillResultMessage)

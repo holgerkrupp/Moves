@@ -1566,12 +1566,10 @@ struct JourneyReconstructionEvidence {
 }
 
 enum JourneyReconstructionError: LocalizedError {
-    case excessiveEvidence
     case staleEvidence
 
     var errorDescription: String? {
         switch self {
-        case .excessiveEvidence: "This day has too many records for a safe bounded reconstruction. Existing history was preserved."
         case .staleEvidence: "The recorded evidence changed during reconstruction. Please try again."
         }
     }
@@ -2344,8 +2342,19 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         }
     }
 
-    /// Fetch a bounded replay window, retaining the preceding observation and
-    /// visit so day boundaries do not silently discard an outgoing anchor.
+    /// Replay is scoped to a selected day, not a fixed record count. Database
+    /// faults are batched so a dense day is never rejected or silently truncated.
+    private func journeyRecords<Record: PersistentModel>(_ descriptor: FetchDescriptor<Record>) throws -> [Record] {
+        // SwiftData's batched fetch API requires persisted-only descriptors.
+        // Save prior capture/editor work first so protection sees current data.
+        if modelContext.hasChanges { try modelContext.save() }
+        var persisted = descriptor
+        persisted.includePendingChanges = false
+        return Array(try modelContext.fetch(persisted, batchSize: 256))
+    }
+
+    /// Retain the preceding observation and visit for each installation so day
+    /// boundaries do not silently discard an outgoing anchor.
     func journeyEvidence(onDayWithKey dayKey: String) throws -> JourneyReconstructionEvidence {
         var dayQuery = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
         dayQuery.fetchLimit = 1
@@ -2354,48 +2363,38 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             return JourneyReconstructionEvidence(samples: [], visits: [])
         }
         let start = day.dayStart
-        var samplesQuery = FetchDescriptor<LocationSample>(
+        let samplesQuery = FetchDescriptor<LocationSample>(
             predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end },
             sortBy: [SortDescriptor(\.timestamp)]
         )
-        samplesQuery.fetchLimit = 4_001
-        var samples = try modelContext.fetch(samplesQuery)
-        guard samples.count <= 4_000 else { throw JourneyReconstructionError.excessiveEvidence }
+        var samples = try journeyRecords(samplesQuery)
         let boundaryStart = start.addingTimeInterval(-45 * 60)
-        var boundaryQuery = FetchDescriptor<LocationSample>(
-            predicate: #Predicate { $0.timestamp >= boundaryStart && $0.timestamp < start },
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
-        )
-        // Include one boundary observation per represented installation; never
-        // join fixes from two phones to manufacture a movement.
-        boundaryQuery.fetchLimit = 64
         let representedDevices = Set(samples.map(\.deviceIdentifier))
-        var boundaryDevices = Set<String>()
-        for sample in try modelContext.fetch(boundaryQuery) {
-            if representedDevices.contains(sample.deviceIdentifier),
-               boundaryDevices.insert(sample.deviceIdentifier).inserted {
-                samples.insert(sample, at: 0)
-            }
+        // One contextual row per installation, rather than a global cap that a
+        // single densely recording device could exhaust before another device.
+        for device in representedDevices.sorted() {
+            var boundaryQuery = FetchDescriptor<LocationSample>(
+                predicate: #Predicate {
+                    $0.deviceIdentifier == device && $0.timestamp >= boundaryStart && $0.timestamp < start
+                },
+                sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+            )
+            boundaryQuery.fetchLimit = 1
+            if let sample = try modelContext.fetch(boundaryQuery).first { samples.insert(sample, at: 0) }
         }
         let lower = samples.map(\.timestamp).min() ?? start
-        var visitsQuery = FetchDescriptor<VisitPlace>(
+        let visitsQuery = FetchDescriptor<VisitPlace>(
             predicate: #Predicate { $0.arrivalDate >= lower && $0.arrivalDate < end },
             sortBy: [SortDescriptor(\.arrivalDate)]
         )
-        visitsQuery.fetchLimit = 241
-        var visits = try modelContext.fetch(visitsQuery)
-        guard visits.count <= 240 else { throw JourneyReconstructionError.excessiveEvidence }
-        var previousVisitQuery = FetchDescriptor<VisitPlace>(
-            predicate: #Predicate { $0.arrivalDate < lower },
-            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
-        )
-        previousVisitQuery.fetchLimit = 24
-        var visitDevices = Set<String>()
-        for place in try modelContext.fetch(previousVisitQuery) {
-            if representedDevices.contains(place.deviceIdentifier),
-               visitDevices.insert(place.deviceIdentifier).inserted {
-                visits.insert(place, at: 0)
-            }
+        var visits = try journeyRecords(visitsQuery)
+        for device in representedDevices.sorted() {
+            var previousVisitQuery = FetchDescriptor<VisitPlace>(
+                predicate: #Predicate { $0.deviceIdentifier == device && $0.arrivalDate < lower },
+                sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+            )
+            previousVisitQuery.fetchLimit = 1
+            if let place = try modelContext.fetch(previousVisitQuery).first { visits.insert(place, at: 0) }
         }
         return JourneyReconstructionEvidence(samples: samples, visits: visits)
     }
@@ -2411,13 +2410,11 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             .sorted { $0.startDate < $1.startDate }
         guard let lower = ordered.map(\.startDate).min(),
               let upper = ordered.map(\.endDate).max() else { return [] }
-        var sampleQuery = FetchDescriptor<LocationSample>(
+        let sampleQuery = FetchDescriptor<LocationSample>(
             predicate: #Predicate { $0.timestamp >= lower && $0.timestamp <= upper },
             sortBy: [SortDescriptor(\.timestamp)]
         )
-        sampleQuery.fetchLimit = 4_065
-        let originalSamples = try modelContext.fetch(sampleQuery)
-        guard originalSamples.count < 4_065 else { throw JourneyReconstructionError.excessiveEvidence }
+        let originalSamples = try journeyRecords(sampleQuery)
         var samplesByKey: [String: LocationSample] = [:]
         for sample in originalSamples {
             samplesByKey[Self.journeySampleKey(sample)] = sample
@@ -2436,20 +2433,27 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 }
             }
         }
-        var moveQuery = FetchDescriptor<MoveSegment>(
+        let moveQuery = FetchDescriptor<MoveSegment>(
             predicate: #Predicate { $0.startDate <= upper && $0.endDate >= lower },
             sortBy: [SortDescriptor(\.startDate)]
         )
-        moveQuery.fetchLimit = 513
-        let existingMoves = try modelContext.fetch(moveQuery)
-        guard existingMoves.count <= 512 else { throw JourneyReconstructionError.excessiveEvidence }
-        var placeQuery = FetchDescriptor<VisitPlace>(
-            predicate: #Predicate { $0.arrivalDate <= upper && ($0.departureDate == nil || $0.departureDate! >= lower) },
+        let existingMoves = try journeyRecords(moveQuery)
+        let placeQuery = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate {
+                $0.arrivalDate <= upper && ($0.arrivalDate >= lower
+                    || ($0.departureDate != nil && $0.departureDate! >= lower))
+            },
             sortBy: [SortDescriptor(\.arrivalDate)]
         )
-        placeQuery.fetchLimit = 241
-        let existingPlaces = try modelContext.fetch(placeQuery)
-        guard existingPlaces.count <= 240 else { throw JourneyReconstructionError.excessiveEvidence }
+        var existingPlaces = try journeyRecords(placeQuery)
+        // An old open visit is not evidence that the user stayed there until
+        // today. Include it only when an affected move explicitly references it.
+        var placeIDs = Set(existingPlaces.map(\.id))
+        for move in existingMoves {
+            for place in [move.startPlace, move.endPlace].compactMap({ $0 }) {
+                if placeIDs.insert(place.id).inserted { existingPlaces.append(place) }
+            }
+        }
         let evidenceKeys = Set(ordered.flatMap(\.samples).map(Self.journeySampleKey))
         let replaceable = existingMoves.filter { move in
             guard isEligibleForJourneyReconstruction(move), !move.samples.isEmpty,
