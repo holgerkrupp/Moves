@@ -1603,7 +1603,7 @@ struct ContentView: View {
             do {
                 let changed = try await captureManager.reconstructDay(onDayWithKey: dayKey, replacingExisting: true)
                 gapFillResultMessage = changed == 0
-                    ? "Saved evidence was re-evaluated. No movement segments changed; protected records were preserved."
+                    ? "Reconstruction finished using the saved evidence. Original fixes and protected records were preserved."
                     : "Reconstructed \(changed) movement segment\(changed == 1 ? "" : "s") from recorded evidence."
                 publishWidgetSnapshot()
                 cloudDataPresencePublisher.publishSoon()

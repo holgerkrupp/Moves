@@ -2581,7 +2581,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 modelContext.delete(inferred)
                 hasChanges = true
             }
-            let movementWindows = accepted.filter { $0.kind != .stationary && $0.samples.count >= 2 }
+            let movementWindows = accepted.filter {
+                $0.kind != .stationary && Self.hasMeaningfulJourneyExcursion($0.samples)
+            }
             var usedMoveIDs = Set<UUID>()
             var claimedSampleKeys = Set<String>()
             // Later windows own a shared boundary fix. Both legs keep their
@@ -2662,6 +2664,19 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         } catch {
             modelContext.rollback()
             throw error
+        }
+    }
+
+    /// Movement needs an observation outside the origin's uncertainty area.
+    /// Assess every original anchor, not only endpoint displacement: a genuine
+    /// out-and-back can finish at exactly the coordinate where it started.
+    private static func hasMeaningfulJourneyExcursion(_ samples: [TimelineSampleSnapshot]) -> Bool {
+        guard samples.count >= 2, let origin = samples.first,
+              CLLocationCoordinate2DIsValid(origin.coordinate), origin.horizontalAccuracy >= 0 else { return false }
+        return samples.contains { sample in
+            guard CLLocationCoordinate2DIsValid(sample.coordinate), sample.horizontalAccuracy >= 0 else { return false }
+            let radius = max(25, origin.horizontalAccuracy + sample.horizontalAccuracy)
+            return Self.distanceMeters(from: origin.coordinate, to: sample.coordinate) > radius
         }
     }
 

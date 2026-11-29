@@ -525,7 +525,9 @@ final class CoreMotionTransportClassifier: MotionClassifier {
                 ? min(end, ordered[index + 1].start)
                 : end
             let duration = intervalEnd.timeIntervalSince(intervalStart)
-            guard duration > 0 else { continue }
+            // September's classifier did not vote for an unclassified activity.
+            // Keep its boundary, but let missing motion fall back to GPS evidence.
+            guard duration > 0, ordered[index].mode != .unknown else { continue }
             scores[ordered[index].mode, default: 0] += duration * Double(max(ordered[index].confidence, 1))
         }
         return scores

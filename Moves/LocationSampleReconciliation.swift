@@ -142,7 +142,7 @@ enum JourneyEvidenceSegmentation {
         guard duration > 0 else { return nil }
         var scores: [TransportMode: Double] = [:]
         var covered: [TransportMode: TimeInterval] = [:]
-        for interval in motion where interval.confidence >= 2 {
+        for interval in motion where interval.confidence >= 2 && interval.mode != .unknown {
             let overlap = max(0, min(end, interval.endDate).timeIntervalSince(max(start, interval.startDate)))
             scores[interval.mode, default: 0] += overlap * Double(interval.confidence)
             covered[interval.mode, default: 0] += overlap

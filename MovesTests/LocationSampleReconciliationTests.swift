@@ -376,6 +376,26 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.dedupeKey)).count, 600)
     }
 
+    func testUnknownMotionDoesNotOverrideGPSFallbackOrExtendKnownActivity() {
+        let start = MultimodalJourneyFixture.start
+        let end = start.addingTimeInterval(3600)
+        let scores = CoreMotionTransportClassifier.durationWeightedActivityScores([
+            (start: start, confidence: 3, mode: .walking),
+            (start: start.addingTimeInterval(60), confidence: 3, mode: .unknown)
+        ], from: start, to: end)
+        XCTAssertNil(scores[.unknown], "Unclassified Core Motion callbacks are missing evidence, not a transport vote")
+        XCTAssertEqual(scores[.walking], 180)
+        let unknownOnly = CoreMotionTransportClassifier.durationWeightedActivityScores([
+            (start: start, confidence: 3, mode: .unknown)
+        ], from: start, to: end)
+        XCTAssertTrue(unknownOnly.isEmpty, "The classifier must fall back when motion history contains only unknown flags")
+        let history = [
+            MotionActivityInterval(startDate: start, endDate: start.addingTimeInterval(60), mode: .walking, confidence: 3),
+            MotionActivityInterval(startDate: start.addingTimeInterval(60), endDate: end, mode: .unknown, confidence: 3)
+        ]
+        XCTAssertNil(JourneyEvidenceSegmentation.dominantActivity(from: start, to: end, motion: history))
+    }
+
     private struct Fixture {
         let context: ModelContext
         let repository: SwiftDataTimelineRepository

@@ -3582,6 +3582,105 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertTrue(samples.allSatisfy { $0.dayTimeline?.dayKey == day.dayKey })
     }
 
+    func testConfirmedRepairRemovesOvernightThreeMeterNoiseWithoutDeletingRawFixes() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 2, 3], duration: (6 * 60 + 16) * 60, existingNoise: true)
+        let originalIDs = Set(fixture.samples.map(\.persistentModelID))
+        let originalValues = fixture.samples.map { "\($0.timestamp)|\($0.latitude)|\($0.longitude)|\($0.horizontalAccuracy)|\($0.dayTimeline?.dayKey ?? "")" }
+        let changed = try fixture.repository.reconcileJourney(windows: [fixture.window], onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertTrue(changed.isEmpty, "Stationary uncertainty must not create a replacement movement")
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        XCTAssertEqual(fixture.samples.map { "\($0.timestamp)|\($0.latitude)|\($0.longitude)|\($0.horizontalAccuracy)|\($0.dayTimeline?.dayKey ?? "")" }, originalValues)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment == nil })
+    }
+
+    func testNinetyMinuteTwentyMeterUncertainWindowDoesNotBecomeJourney() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 12, 20], duration: 91 * 60, existingNoise: false)
+        let originalIDs = Set(fixture.samples.map(\.persistentModelID))
+        XCTAssertTrue(try fixture.repository.reconcileJourney(windows: [fixture.window], onDayWithKey: fixture.day.dayKey, replacingExisting: false).isEmpty)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.dayTimeline?.dayKey == fixture.day.dayKey && $0.moveSegment == nil })
+    }
+
+    func testSameOriginLoopRetainsIntermediateFiveHundredMeterExcursion() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 500, 0], duration: 60 * 60, existingNoise: false)
+        let originalIDs = Set(fixture.samples.map(\.persistentModelID))
+        let changed = try fixture.repository.reconcileJourney(windows: [fixture.window], onDayWithKey: fixture.day.dayKey, replacingExisting: false)
+        let move = try XCTUnwrap(changed.first)
+        XCTAssertEqual(changed.count, 1)
+        XCTAssertGreaterThan(move.distanceMeters, 900)
+        XCTAssertEqual(MoveRouteGeometry.rawCoordinates(for: move).count, 3)
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), originalIDs)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.dayTimeline?.dayKey == fixture.day.dayKey })
+    }
+
+    func testNoiseRepairPreservesManualImportedAndHealthRoutes() throws {
+        for source in ["manual", "imported", "health"] {
+            let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 2, 3], duration: 6 * 60 * 60, existingNoise: true)
+            let move = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<MoveSegment>()).first)
+            switch source {
+            case "manual": move.setTransportMode(.walking, provenance: .manual)
+            case "imported": move.importedRouteData = Data([1])
+            default: fixture.samples[0].source = .healthWorkoutRoute
+            }
+            try fixture.context.save()
+            let window = ReconstructedJourneyWindow(kind: .unknown, samples: fixture.samples.map(TimelineSampleSnapshot.init),
+                                                    startDate: fixture.window.startDate, endDate: fixture.window.endDate,
+                                                    transportMode: .unknown, confidence: .weak)
+            XCTAssertTrue(try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true).isEmpty, source)
+            XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1, source)
+            XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == move.id }, source)
+        }
+    }
+
+    func testNoiseRepairDoesNotDeletePartiallyCoveredAutomaticHistory() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 2, 3], duration: 6 * 60 * 60, existingNoise: true)
+        let move = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<MoveSegment>()).first)
+        let covered = Array(fixture.samples.prefix(2))
+        let partial = ReconstructedJourneyWindow(kind: .unknown, samples: covered.map(TimelineSampleSnapshot.init),
+                                                 startDate: covered[0].timestamp, endDate: covered[1].timestamp,
+                                                 transportMode: .unknown, confidence: .weak)
+        XCTAssertTrue(try fixture.repository.reconcileJourney(windows: [partial], onDayWithKey: fixture.day.dayKey, replacingExisting: true).isEmpty)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == move.id })
+    }
+
+    private func makeLocalJourneyPersistenceFixture(offsetsMeters: [Double], duration: TimeInterval, existingNoise: Bool) throws -> (
+        context: ModelContext, repository: SwiftDataTimelineRepository, day: DayTimeline,
+        samples: [LocationSample], window: ReconstructedJourneyWindow
+    ) {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
+        let day = DayTimeline(dayStart: MultimodalJourneyFixture.start)
+        context.insert(day)
+        let start = day.dayStart.addingTimeInterval(60 * 60)
+        let samples = offsetsMeters.enumerated().map { index, offset in
+            let location = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 52 + offset / 111_320, longitude: 13),
+                                      altitude: 10, horizontalAccuracy: 5, verticalAccuracy: 5, course: -1, speed: -1,
+                                      timestamp: start.addingTimeInterval(duration * Double(index) / Double(offsetsMeters.count - 1)))
+            let sample = LocationSample(location: location, source: .significantChange,
+                                        dedupeKey: "local-noise-\(index)", deviceIdentifier: "fixture-phone")
+            sample.dayTimeline = day
+            context.insert(sample)
+            return sample
+        }
+        if existingNoise {
+            let move = MoveSegment(dedupeKey: "journey-v2|fixture-phone|\(start.timeIntervalSince1970)",
+                                   startDate: start, endDate: start.addingTimeInterval(duration),
+                                   transportMode: .unknown, distanceMeters: 3, stepCount: nil)
+            move.deviceIdentifier = "fixture-phone"
+            move.dayTimeline = day
+            context.insert(move)
+            for sample in samples { sample.moveSegment = move }
+        }
+        try context.save()
+        let window = ReconstructedJourneyWindow(kind: .unknown, samples: samples.map(TimelineSampleSnapshot.init),
+                                                startDate: start, endDate: start.addingTimeInterval(duration),
+                                                transportMode: .unknown, confidence: .weak)
+        return (context, repository, day, samples, window)
+    }
+
     func testJourneyReplayProtectsManualCommentedImportedAndHealthHistory() throws {
         for protection in ["manual", "comment", "imported", "health", "precise"] {
             let fixture = try makeMultimodalPersistenceFixture()
