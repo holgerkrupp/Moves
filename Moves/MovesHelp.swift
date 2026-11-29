@@ -155,7 +155,9 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 ]),
                 .init("Move Mapping", paragraphs: [
                     "The transport mode controls whether Moves asks MapKit for matching directions and which route color appears. The mode rules and map colors below are generated from the app’s transport modes and palette.",
-                    "A route that cannot be matched keeps its recorded coordinates when available. Network or routing failures do not prove that no terrestrial route exists."
+                    "A route that cannot be matched keeps its recorded coordinates when available. Network or routing failures do not prove that no terrestrial route exists.",
+                    "Reconstruct from Recorded Fixes can compare accurate observations with OpenStreetMap railway and road geometry. It queries rounded map areas via Overpass only during confirmed reconstruction; background capture uses cached data without requesting more areas. Coarse fixes, parallel roads, missing geometry, and unavailable services can leave the mode provisional.",
+                    "Railway evidence: © OpenStreetMap contributors, available under the Open Database License (ODbL). https://www.openstreetmap.org/copyright. Area requests disclose the queried region to overpass-api.de, but do not include individual fixes, timestamps, or device identifiers."
                 ]),
                 .init("Imported routes", paragraphs: [
                     "Import mapping choices apply to incoming route files: automatic mode inference, one selected transport mode, or raw GPS data. This is separate from matching an inferred move on a map.",
@@ -355,7 +357,11 @@ struct MovesHelpTopicView: View {
                         }
                     }
                 }
-                if topic.includesMoveMapping { MovesHelpMappingGuideView() }
+                if topic.includesMoveMapping {
+                    MovesHelpMappingGuideView()
+                    Link("© OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                        .font(.footnote)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)

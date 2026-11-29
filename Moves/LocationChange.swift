@@ -368,6 +368,7 @@ protocol TimelineAssembler {
     func fillVisitGaps(onDayWithKey dayKey: String) async -> Int
     func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int
     var reconstructionDiagnostics: String { get }
+    var reconstructionHasProvisionalModes: Bool { get }
     func flushPendingChanges()
 }
 
@@ -787,6 +788,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private let terrestrialRouteProber: TerrestrialRouteFeasibilityProber
     private let sampleReconciliation = LocationSampleReconciliation()
     private(set) var reconstructionDiagnostics = "Journey reconstruction v2: not run this session"
+    private(set) var reconstructionHasProvisionalModes = false
     private var pendingLiveSampleCount = 0
     private var pendingLiveDayKeys = Set<String>()
     private var pendingLiveSamples: [LocationSample] = []
@@ -932,6 +934,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
             allowsMotorizedRetry: replacingExisting
         )
         try Task.checkCancellation()
+        reconstructionHasProvisionalModes = windows.contains { $0.kind == .movement && $0.confidence == .weak }
         let sources = Dictionary(grouping: evidence.samples, by: \.sourceRawValue)
             .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
         let coarse = evidence.samples.filter { $0.horizontalAccuracy > 250 }.count
@@ -1519,6 +1522,8 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     func fillVisitGaps(onDayWithKey dayKey: String) async -> Int {
         await assembler.fillVisitGaps(onDayWithKey: dayKey)
     }
+
+    var reconstructionHasProvisionalModes: Bool { assembler.reconstructionHasProvisionalModes }
 
     func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int {
         try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: replacingExisting)

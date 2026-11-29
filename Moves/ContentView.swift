@@ -776,7 +776,7 @@ struct ContentView: View {
             Button("Reconstruct Day") { reconstructSelectedDay() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown.")
+            Text("Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown. Railway matching can send rounded map areas to OpenStreetMap via Overpass; individual fixes, timestamps, and device identifiers are not sent.")
         }
         .alert("Repair Timeline", isPresented: $isShowingGapFillResult) {
             Button("OK", role: .cancel) {}
@@ -1605,6 +1605,9 @@ struct ContentView: View {
                 gapFillResultMessage = changed == 0
                     ? "Reconstruction finished using the saved evidence. Original fixes and protected records were preserved."
                     : "Reconstructed \(changed) movement segment\(changed == 1 ? "" : "s") from recorded evidence."
+                if captureManager.reconstructionHasProvisionalModes {
+                    gapFillResultMessage += " Some transport modes remain uncertain. Railway data may be unavailable or ambiguous."
+                }
                 publishWidgetSnapshot()
                 cloudDataPresencePublisher.publishSoon()
             } catch {

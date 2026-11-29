@@ -3848,52 +3848,124 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(mode, .walking)
     }
 
-    func testRailCorroborationRequiresIndependentStationsAndPoorRoadFit() {
-        let start = Date(timeIntervalSince1970: 1_790_000_000)
-        let observed = [
-            makeLocation(latitude: 52.50, longitude: 13.40, speed: 14, timestamp: start),
-            makeLocation(latitude: 52.515, longitude: 13.46, speed: 14, timestamp: start.addingTimeInterval(500)),
-            makeLocation(latitude: 52.515, longitude: 13.54, speed: 14, timestamp: start.addingTimeInterval(1000)),
-            makeLocation(latitude: 52.50, longitude: 13.60, speed: 14, timestamp: start.addingTimeInterval(1500))
+    func testRailwayTrackEvidenceSupportsOutboundAndReturnOnExclusiveRailCorridor() {
+        let observed = railwayEvidenceObservations()
+        let railway = observed.map(\.coordinate)
+        let road = railway.map { CLLocationCoordinate2D(latitude: $0.latitude + 0.01, longitude: $0.longitude) }
+        let network = RailwayTrackEvidence.Network(railway: [railway], roads: [road])
+        XCTAssertTrue(RailwayTrackEvidence.supportsTrain(observed: observed, network: network))
+        let start = observed[0].timestamp
+        let returning = observed.reversed().enumerated().map { index, location in
+            makeLocation(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude,
+                         speed: 15, timestamp: start.addingTimeInterval(Double(index) * 180))
+        }
+        XCTAssertTrue(RailwayTrackEvidence.supportsTrain(observed: returning, network: network))
+    }
+
+    func testRailwayTrackEvidenceRejectsParallelRoadAndOffRailTravel() {
+        let observed = railwayEvidenceObservations()
+        let railway = observed.map(\.coordinate)
+        let closeRoad = railway.map {
+            CLLocationCoordinate2D(latitude: $0.latitude + 5 / 111_320, longitude: $0.longitude)
+        }
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed,
+                       network: .init(railway: [railway], roads: [closeRoad])),
+                       "A road inside the GPS accuracy area makes the network ambiguous")
+        let farRoad = railway.map { CLLocationCoordinate2D(latitude: $0.latitude + 0.01, longitude: $0.longitude) }
+        let onRoad = observed.enumerated().map { index, location in
+            makeLocation(latitude: farRoad[index].latitude, longitude: farRoad[index].longitude,
+                         speed: 15, timestamp: location.timestamp)
+        }
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: onRoad,
+                       network: .init(railway: [railway], roads: [farRoad])))
+        let offRail = observed.map { location in
+            makeLocation(latitude: location.coordinate.latitude + 0.02, longitude: location.coordinate.longitude,
+                         speed: 15, timestamp: location.timestamp)
+        }
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: offRail,
+                       network: .init(railway: [railway], roads: [farRoad])))
+    }
+
+    func testRailwayTrackEvidenceRequiresPreciseMovementAndBothNetworks() {
+        let observed = railwayEvidenceObservations()
+        let railway = observed.map(\.coordinate)
+        let road = railway.map { CLLocationCoordinate2D(latitude: $0.latitude + 0.01, longitude: $0.longitude) }
+        let coarse = observed.map { location in
+            CLLocation(coordinate: location.coordinate, altitude: 0, horizontalAccuracy: 800,
+                       verticalAccuracy: -1, course: -1, speed: 15, timestamp: location.timestamp)
+        }
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: coarse, network: .init(railway: [railway], roads: [road])))
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed, network: .init(railway: [], roads: [])))
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed, network: .init(railway: [railway], roads: [])))
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed, network: .init(railway: [], roads: [road])))
+        let shortBike = observed.enumerated().map { index, location in
+            makeLocation(latitude: 40, longitude: -80 + Double(index) * 0.001,
+                         speed: 4, timestamp: location.timestamp)
+        }
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: shortBike,
+                       network: .init(railway: [shortBike.map(\.coordinate)], roads: [road])))
+    }
+
+    func testRailwayTrackDecoderExcludesInactiveRailAndNonMotorizedPaths() throws {
+        let geometry: [[String: Double]] = [["lat": 40, "lon": -80], ["lat": 40, "lon": -79.99]]
+        let rejectedRailTags: [[String: String]] = [
+            ["railway": "disused"], ["disused:railway": "rail"], ["railway": "abandoned"],
+            ["railway": "construction", "construction": "rail"], ["railway": "rail", "disused": "yes"],
+            ["railway": "tram"], ["railway": "rail", "service": "yard"],
+            ["railway": "rail", "service": "siding"]
         ]
-        let coordinates = observed.map(\.coordinate)
-        let road = [coordinates[0], coordinates[3]]
-        XCTAssertEqual(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road],
-                       originHasRailStation: true, destinationHasRailStation: true), .train)
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [coordinates],
-                     originHasRailStation: true, destinationHasRailStation: true), "Parallel corridors remain ambiguous")
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [],
-                     originHasRailStation: true, destinationHasRailStation: true), "Offline or missing routing is not road-incompatibility evidence")
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road],
-                     originHasRailStation: false, destinationHasRailStation: true))
-        XCTAssertNil(RoadRouteMatcher.supportedMotorizedMode(observed: observed, roadCandidates: [road],
-                     originHasRailStation: true, destinationHasRailStation: false))
+        var elements: [[String: Any]] = [
+            ["type": "way", "id": 1, "tags": ["railway": "rail"], "geometry": geometry],
+            ["type": "way", "id": 2, "tags": ["highway": "residential"], "geometry": geometry],
+            ["type": "way", "id": 3, "tags": ["highway": "footway"], "geometry": geometry],
+            ["type": "way", "id": 4, "tags": ["highway": "path"], "geometry": geometry],
+            ["type": "way", "id": 5, "tags": ["highway": "cycleway"], "geometry": geometry],
+            ["type": "way", "id": 6, "tags": ["highway": "residential", "access": "no"], "geometry": geometry],
+            ["type": "way", "id": 7, "tags": ["highway": "track"], "geometry": geometry]
+        ]
+        elements += rejectedRailTags.enumerated().map { index, tags in
+            ["type": "way", "id": index + 10, "tags": tags, "geometry": geometry] as [String: Any]
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["elements": elements])
+        let network = try RailwayTrackEvidence.decode(data)
+        XCTAssertEqual(network.railway.count, 1)
+        XCTAssertEqual(network.roads.count, 2)
+        XCTAssertEqual(network.railway.first?.count, 2)
+        XCTAssertEqual(network.roads.first?.count, 2)
     }
 
-    func testRailStationCuesExcludeGenericTransportAndBusStations() {
-        XCTAssertTrue(RoadRouteMatcher.isRailStationName("Example Hauptbahnhof"))
-        XCTAssertTrue(RoadRouteMatcher.isRailStationName("Example Train Station"))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Central Station"))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Busbahnhof"))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Bus / Train Station"))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationName("Example Ferry Terminal"))
+    func testRailwayTrackDecoderNeverBridgesMissingGeometry() throws {
+        let geometry: [Any] = [
+            ["lat": 40.0, "lon": -80.0], ["lat": 40.0, "lon": -79.99], NSNull(),
+            ["lat": 40.0, "lon": -79.95], ["lat": 40.0, "lon": -79.94]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: ["elements": [
+            ["type": "way", "tags": ["railway": "rail"], "geometry": geometry],
+            ["type": "way", "tags": ["railway": "rail"]],
+            ["type": "way", "tags": ["railway": "rail"], "geometry": [["lat": 40.0], ["lon": -80.0]]]
+        ]])
+        let network = try RailwayTrackEvidence.decode(data)
+        XCTAssertEqual(network.railway.count, 2)
+        XCTAssertTrue(network.railway.allSatisfy { $0.count == 2 })
+        XCTAssertTrue(network.roads.isEmpty)
+        XCTAssertEqual(network.railway[0].last?.longitude, -79.99)
+        XCTAssertEqual(network.railway[1].first?.longitude, -79.95)
     }
 
-    func testRailIntentSearchCanSupportGenericNamesButBroadTransportCannot() {
-        XCTAssertTrue(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: .publicTransport,
-                      railSpecificSearch: true))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: .publicTransport,
-                       railSpecificSearch: false))
-        XCTAssertTrue(RoadRouteMatcher.isRailStationCandidate(name: "Example Hauptbahnhof", category: .publicTransport,
-                      railSpecificSearch: false))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Bus Station", category: .publicTransport,
-                       railSpecificSearch: true))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Ferry Terminal", category: .publicTransport,
-                       railSpecificSearch: true))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: nil,
-                       railSpecificSearch: true))
-        XCTAssertFalse(RoadRouteMatcher.isRailStationCandidate(name: "Example Central", category: .hotel,
-                       railSpecificSearch: true))
+    func testRailwayTrackDecoderRejectsBrokenAndExplicitlyPartialResponses() throws {
+        XCTAssertThrowsError(try RailwayTrackEvidence.decode(Data("{\"elements\":[".utf8)))
+        let partial = try JSONSerialization.data(withJSONObject: [
+            "remark": "runtime error: query incomplete", "elements": []
+        ])
+        XCTAssertThrowsError(try RailwayTrackEvidence.decode(partial))
+    }
+
+    private func railwayEvidenceObservations() -> [CLLocation] {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        return (0..<5).map { index in
+            makeLocation(latitude: 40, longitude: -80 + Double(index) * 0.03,
+                         speed: 15, timestamp: start.addingTimeInterval(Double(index) * 180))
+        }
     }
 
     private func makeMultimodalPersistenceFixture() throws -> (

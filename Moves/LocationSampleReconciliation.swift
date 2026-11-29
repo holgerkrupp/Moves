@@ -385,7 +385,7 @@ final class LocationSampleReconciliation {
                locations.filter({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }).count >= 3 {
                 motorizedProbes += 1
                 motorizedAttemptsByDay[matchingDay, default: 0] += 1
-                if let supported = await RoadRouteMatcher.supportedMotorizedMode(for: locations) {
+                if let supported = await RoadRouteMatcher.supportedMotorizedMode(for: locations, allowsRailwayLookup: allowsMotorizedRetry) {
                     mode = supported
                     motorizedCorroborated = true
                     if supportedModeByWindow.count >= 128 { supportedModeByWindow.removeAll() }
