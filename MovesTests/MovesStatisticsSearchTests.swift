@@ -390,6 +390,81 @@ final class MovesStatisticsSearchTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(statisticsWithoutOutlier.maximumDuration), 1_200, accuracy: 0.1)
     }
 
+    @MainActor
+    func testAsyncStatisticsSkipsMoveDeletedWhileYieldingBeforeEndpoints() async throws {
+        let fixture = try makeManagedStatisticsFixture(placeCount: 255)
+        var yields = 0
+        let snapshot = await MovesStatisticsSnapshot.buildAsync(dayTimelines: [fixture.day]) {
+            MainActor.assertIsolated()
+            yields += 1
+            if yields == 2 {
+                fixture.context.delete(fixture.move)
+                do { try fixture.context.save() } catch { XCTFail("Could not save deletion: \(error)") }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(yields, 2)
+        XCTAssertTrue(snapshot.moves.isEmpty)
+        XCTAssertEqual(snapshot.visits.count, 255)
+    }
+
+    @MainActor
+    func testAsyncStatisticsSkipsDayDeletedAtInitialYield() async throws {
+        let fixture = try makeManagedStatisticsFixture(placeCount: 2)
+        var deleted = false
+        let snapshot = await MovesStatisticsSnapshot.buildAsync(dayTimelines: [fixture.day]) {
+            if !deleted {
+                deleted = true
+                fixture.context.delete(fixture.day)
+                do { try fixture.context.save() } catch { XCTFail("Could not save deletion: \(error)") }
+            }
+        }
+        XCTAssertTrue(snapshot.moves.isEmpty)
+        XCTAssertTrue(snapshot.visits.isEmpty)
+    }
+
+    @MainActor
+    func testRetainedStatisticsAndJourneyDiscardSavedDeletedModels() throws {
+        let fixture = try makeManagedStatisticsFixture(placeCount: 2)
+        let snapshot = MovesStatisticsSnapshot(dayTimelines: [fixture.day])
+        let summary = try XCTUnwrap(snapshot.locations.first)
+        let journey = MovesConnectionJourney(legs: [fixture.move])
+        let journeyID = journey.id
+        fixture.context.delete(fixture.day)
+        try fixture.context.save()
+        XCTAssertTrue(snapshot.moves.isEmpty)
+        XCTAssertTrue(snapshot.visits.isEmpty)
+        XCTAssertTrue(snapshot.locations.isEmpty)
+        XCTAssertTrue(summary.visits.isEmpty)
+        XCTAssertNil(summary.latestVisit)
+        XCTAssertTrue(journey.legs.isEmpty)
+        XCTAssertEqual(journey.id, journeyID)
+        XCTAssertEqual(journey.destinationTitle, "Unknown place")
+        XCTAssertEqual(journey.distanceMeters, 0)
+    }
+
+    @MainActor
+    private func makeManagedStatisticsFixture(placeCount: Int) throws -> (
+        context: ModelContext, day: DayTimeline, move: MoveSegment
+    ) {
+        let schema = Schema([DayTimeline.self, VisitPlace.self, KnownLocation.self, MoveSegment.self, LocationSample.self])
+        let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let context = ModelContext(try ModelContainer(for: schema, configurations: [configuration]))
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let day = DayTimeline(dayStart: start)
+        context.insert(day)
+        let places = (0..<placeCount).map { index in
+            makePlace(title: "Place \(index)", arrival: start.addingTimeInterval(Double(index) * 60),
+                      departure: start.addingTimeInterval(Double(index + 1) * 60))
+        }
+        for place in places { context.insert(place); place.dayTimeline = day }
+        let move = makeMove(from: places[0], to: places[1], start: start,
+                            end: start.addingTimeInterval(60), distance: 500)
+        context.insert(move)
+        move.dayTimeline = day
+        try context.save()
+        return (context, day, move)
+    }
+
     private func makePlace(
         title: String,
         arrival: Date,

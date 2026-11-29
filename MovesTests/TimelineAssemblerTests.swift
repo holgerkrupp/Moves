@@ -3498,6 +3498,31 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(Set(rematched.map(\.id)), stableIDs)
     }
 
+    func testJourneyRepairDetachesDeletedLoopFromEndpointAndDayInverses() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        let oldMoveID = fixture.loop.id
+        let origin = try XCTUnwrap(fixture.loop.startPlace)
+        let originID = origin.id
+        XCTAssertTrue(origin.outgoingMoves.contains { $0.id == oldMoveID })
+        XCTAssertTrue(origin.incomingMoves.contains { $0.id == oldMoveID })
+        XCTAssertTrue(fixture.day.moves.contains { $0.id == oldMoveID })
+        let rawIDs = Set(fixture.samples.map(\.persistentModelID))
+        let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+        _ = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        let moves = try fixture.context.fetch(FetchDescriptor<MoveSegment>())
+        let retainedIDs = Set(moves.map(\.id))
+        XCTAssertFalse(retainedIDs.contains(oldMoveID))
+        XCTAssertFalse(fixture.day.moves.contains { $0.id == oldMoveID })
+        XCTAssertFalse(origin.incomingMoves.contains { $0.id == oldMoveID })
+        XCTAssertFalse(origin.outgoingMoves.contains { $0.id == oldMoveID })
+        XCTAssertTrue(origin.incomingMoves.allSatisfy { retainedIDs.contains($0.id) })
+        XCTAssertTrue(origin.outgoingMoves.allSatisfy { retainedIDs.contains($0.id) })
+        XCTAssertTrue(fixture.day.moves.allSatisfy { retainedIDs.contains($0.id) })
+        XCTAssertTrue(fixture.day.places.contains { $0.id == originID }, "The actual origin visit must survive the inferred-loop replacement")
+        XCTAssertEqual(Set(try fixture.context.fetch(FetchDescriptor<LocationSample>()).map(\.persistentModelID)), rawIDs)
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.dayTimeline?.dayKey == fixture.day.dayKey })
+    }
+
     func testSelectedDayRepairIgnoresUnrelatedHistoricalVisitsWithoutDepartures() throws {
         let fixture = try makeMultimodalPersistenceFixture()
         var rawFixes = fixture.samples
@@ -3811,6 +3836,7 @@ final class TimelineAssemblerTests: XCTestCase {
         _ = try fixture.repository.reconcileJourney(windows: withoutStays, onDayWithKey: fixture.day.dayKey, replacingExisting: false)
         let remaining = try fixture.context.fetch(FetchDescriptor<VisitPlace>())
         XCTAssertFalse(remaining.contains { $0.id == originalID })
+        XCTAssertFalse(fixture.day.places.contains { $0.id == originalID }, "Removed inferred stops must also leave the day's inverse collection")
         XCTAssertTrue(remaining.contains { $0.id == protected.id && $0.userLabel == "Keep this annotation" })
         XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<LocationSample>()), fixture.samples.count)
     }

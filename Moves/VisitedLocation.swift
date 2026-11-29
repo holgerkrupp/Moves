@@ -2530,9 +2530,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                         guard inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                               inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                               (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
-                        for move in inferred.incomingMoves { move.endPlace = authoritative }
-                        for move in inferred.outgoingMoves { move.startPlace = authoritative }
-                        places.removeAll { $0.id == inferred.id }
+                        let inferredID = inferred.id
+                        detachInferredJourneyVisit(inferred, replacingWith: authoritative)
+                        places.removeAll { $0.id == inferredID }
                         modelContext.delete(inferred)
                         hasChanges = true
                     }
@@ -2591,8 +2591,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                               && window.endDate >= inferred.arrivalDate
                       }) else { continue }
                 let id = inferred.id
-                for move in inferred.incomingMoves { move.endPlace = nil }
-                for move in inferred.outgoingMoves { move.startPlace = nil }
+                detachInferredJourneyVisit(inferred)
                 places.removeAll { $0.id == id }
                 modelContext.delete(inferred)
                 hasChanges = true
@@ -2664,7 +2663,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 // A partial plan must not erase unprocessed history.
                 guard let originalKeys = originalKeysByMoveID[move.id], !originalKeys.isEmpty,
                       originalKeys.isSubset(of: acceptedKeys) else { continue }
-                for sample in move.samples where sample.moveSegment?.id == move.id { sample.moveSegment = nil }
+                detachJourneyMove(move)
                 modelContext.delete(move)
                 hasChanges = true
             }
@@ -2682,6 +2681,41 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             modelContext.rollback()
             throw error
         }
+    }
+
+    /// Clear both sides while all participants are still registered models.
+    /// Deletion notifications may cause consumers to inspect these inverse
+    /// collections before SwiftData has completed its own nullification pass.
+    private func detachJourneyMove(_ move: MoveSegment) {
+        let id = move.id
+        let day = move.dayTimeline
+        let start = move.startPlace
+        let end = move.endPlace
+        for sample in move.samples where sample.moveSegment?.id == id { sample.moveSegment = nil }
+        move.samples = []
+        move.startPlace = nil
+        move.endPlace = nil
+        move.dayTimeline = nil
+        if let start { start.outgoingMoves = start.outgoingMoves.filter { !$0.isDeleted && $0.modelContext != nil && $0.id != id } }
+        if let end { end.incomingMoves = end.incomingMoves.filter { !$0.isDeleted && $0.modelContext != nil && $0.id != id } }
+        if let day { day.moves = day.moves.filter { !$0.isDeleted && $0.modelContext != nil && $0.id != id } }
+    }
+
+    private func detachInferredJourneyVisit(_ place: VisitPlace, replacingWith replacement: VisitPlace? = nil) {
+        let id = place.id
+        let day = place.dayTimeline
+        let incoming = place.incomingMoves.filter { $0.endPlace?.id == id }
+        let outgoing = place.outgoingMoves.filter { $0.startPlace?.id == id }
+        for move in incoming { move.endPlace = nil }
+        for move in outgoing { move.startPlace = nil }
+        place.incomingMoves = []
+        place.outgoingMoves = []
+        place.dayTimeline = nil
+        if let day { day.places = day.places.filter { !$0.isDeleted && $0.modelContext != nil && $0.id != id } }
+        // Retarget only after the old inverse graph is detached, so clearing
+        // the source collections cannot also clear the replacement's links.
+        for move in incoming { move.endPlace = replacement }
+        for move in outgoing { move.startPlace = replacement }
     }
 
     /// Movement needs an observation outside the origin's uncertainty area.
