@@ -583,6 +583,7 @@ actor RegularPlaceQueryWorker {
                                                              among: definitions) {
                         visit.regularPlaceID = match.id
                         visit.regularPlaceName = match.name
+                        visit.regularPlaceAssignmentIsManual = false
                     }
                     batchChangedCount += 1
                     totalMutationCount += 1
@@ -739,25 +740,32 @@ extension RegularPlaceMatcher {
     }
 
     /// One snapshot is shared by the caller's reconciliation batch. Weak observations
-    /// cannot erase an established identity; disjoint accurate evidence can correct it.
+    /// cannot erase an established identity; disjoint evidence corrects only links
+    /// recorded by this version as automatic. Legacy nil flags may be deliberate.
     @discardableResult
     static func refreshAutomaticAssociation(of visit: VisitPlace,
                                            coordinate: CLLocationCoordinate2D? = nil,
                                            accuracy: CLLocationAccuracy? = nil,
                                            definitions: [RegularPlaceDefinitionDTO]) -> Bool {
-        guard visit.regularPlaceAssignmentIsManual != true,
-              visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+        guard visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
               visit.provenance == .moves || visit.provenance == .inferredLocationSamples,
               !(visit.incomingMoves + visit.outgoingMoves).contains(where: {
                   $0.usesImportedRoute || $0.usesHealthWorkoutRoute || $0.transportModeProvenance != .automatic
               }) else { return false }
         let oldID = visit.regularPlaceID
         let oldName = visit.regularPlaceName
+        if visit.hasAuthoritativeRegularPlaceAssignment {
+            if let definition = definitions.first(where: { $0.id == oldID }) {
+                visit.regularPlaceName = definition.name
+            }
+            return oldName != visit.regularPlaceName
+        }
         let coordinate = coordinate ?? visit.coordinate
         let accuracy = accuracy ?? visit.horizontalAccuracy
         if let match = automaticMatch(coordinate: coordinate, accuracy: accuracy, among: definitions) {
             visit.regularPlaceID = match.id
             visit.regularPlaceName = match.name
+            visit.regularPlaceAssignmentIsManual = false
         } else if let id = visit.regularPlaceID {
             if let definition = definitions.first(where: { $0.id == id }) {
                 let distance = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
@@ -789,22 +797,20 @@ extension RegularPlaceMatcher {
               }) else { return false }
         let oldID = destination.regularPlaceID
         let oldName = destination.regularPlaceName
-        if source.regularPlaceAssignmentIsManual == true,
-           destination.regularPlaceAssignmentIsManual != true,
+        if source.hasAuthoritativeRegularPlaceAssignment,
+           !destination.hasAuthoritativeRegularPlaceAssignment,
            (destination.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
             || destination.userLabel == source.userLabel),
-           let definition = definitions.first(where: { $0.id == source.regularPlaceID }),
-           destination.horizontalAccuracy >= 0,
-           CLLocation(latitude: destination.latitude, longitude: destination.longitude)
-            .distance(from: CLLocation(latitude: definition.latitude, longitude: definition.longitude))
-                <= definition.radiusMeters + destination.horizontalAccuracy {
-            destination.regularPlaceID = definition.id
-            destination.regularPlaceName = definition.name
-            destination.regularPlaceAssignmentIsManual = true
+           let sourceID = source.regularPlaceID {
+            // Duplicate canonicalization must not turn a legacy deliberate
+            // assignment into an automatic link simply because its flag is nil.
+            destination.regularPlaceID = sourceID
+            destination.regularPlaceName = definitions.first(where: { $0.id == sourceID })?.name ?? source.regularPlaceName
+            destination.regularPlaceAssignmentIsManual = source.regularPlaceAssignmentIsManual
             return oldID != destination.regularPlaceID || oldName != destination.regularPlaceName
         }
         refreshAutomaticAssociation(of: destination, definitions: definitions)
-        guard destination.regularPlaceAssignmentIsManual != true,
+        guard !destination.hasAuthoritativeRegularPlaceAssignment,
               destination.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
               destination.regularPlaceID == nil,
               let sourceID = source.regularPlaceID,

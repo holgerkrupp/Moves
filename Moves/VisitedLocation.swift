@@ -1145,6 +1145,14 @@ final class VisitPlace {
     var regularPlaceAssignmentIsManual: Bool? = nil
     var autoLabel: String? = nil
     var comment: String? = nil
+
+    /// Older releases did not distinguish deliberate and automatic assignments.
+    /// A legacy identity therefore keeps user authority until explicitly removed.
+    var hasAuthoritativeRegularPlaceAssignment: Bool {
+        regularPlaceAssignmentIsManual == true
+            || (regularPlaceID != nil && regularPlaceAssignmentIsManual == nil)
+    }
+
     /// The source that created this place. Nil keeps older records unchanged.
     var provenanceRawValue: String? = nil
     /// PhotoKit local identifiers for assets that contributed to this visit.
@@ -2197,6 +2205,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         )
         place.regularPlaceID = regularPlace?.id
         place.regularPlaceName = regularPlace?.name
+        if regularPlace != nil { place.regularPlaceAssignmentIsManual = false }
         place.deviceIdentifier = deviceIdentifier
         place.dayTimeline = try timeline(for: arrival)
         modelContext.insert(place)
@@ -2612,7 +2621,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                         hasChanges = true
                     }
                     for inferred in near where inferred.provenance == .inferredLocationSamples {
-                        guard inferred.regularPlaceAssignmentIsManual != true,
+                        guard !inferred.hasAuthoritativeRegularPlaceAssignment,
                               inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                               inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                               (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
@@ -2628,7 +2637,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     continue
                 }
                 if let inferred = near.first(where: { $0.provenance == .inferredLocationSamples }) {
-                    guard inferred.regularPlaceAssignmentIsManual != true,
+                    guard !inferred.hasAuthoritativeRegularPlaceAssignment,
                               inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                           inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                           (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
@@ -2679,7 +2688,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             // actual visits, annotations, and protected linked routes survive.
             let stationary = accepted.filter { $0.kind == .stationary }
             for inferred in places where inferred.provenance == .inferredLocationSamples {
-                guard inferred.regularPlaceAssignmentIsManual != true,
+                guard !inferred.hasAuthoritativeRegularPlaceAssignment,
                       inferred.arrivalDate >= lower, (inferred.departureDate ?? inferred.arrivalDate) <= upper,
                       inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                       inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
@@ -2842,7 +2851,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         guard isEligibleForAutomaticContainmentReconciliation(move), !move.usesHighAccuracyRouteTracking else { return false }
         return !move.samples.contains { $0.source == .manualPreciseCapture }
             && [move.startPlace, move.endPlace].compactMap { $0 }.allSatisfy {
-                $0.regularPlaceAssignmentIsManual != true
+                !$0.hasAuthoritativeRegularPlaceAssignment
                     && $0.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
                     && $0.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
             }
@@ -3171,18 +3180,18 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         departureDate: Date?,
         resolvePlaceName: Bool = true
     ) throws -> VisitPlace {
+        let definitions = try regularPlaceDefinitions()
         if let existing = try existingVisit(near: arrivalDate, coordinate: location.coordinate) {
             existing.horizontalAccuracy = min(existing.horizontalAccuracy, max(location.horizontalAccuracy, 20))
-            if existing.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-               let regularPlace = try matchedRegularPlace(near: location.coordinate, accuracy: existing.horizontalAccuracy) {
-                existing.regularPlaceID = regularPlace.id
-                existing.regularPlaceName = regularPlace.name
+            if resolvePlaceName {
+                RegularPlaceMatcher.refreshAutomaticAssociation(of: existing, coordinate: location.coordinate,
+                    accuracy: location.horizontalAccuracy, definitions: definitions)
             }
             if existing.departureDate == nil {
                 existing.departureDate = departureDate
             }
             existing.dayTimeline = try timeline(for: arrivalDate)
-            let canonical = try collapseDuplicatePlaces(around: existing)
+            let canonical = try collapseDuplicatePlaces(around: existing, definitions: definitions)
             NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
             return canonical
         }
@@ -3195,17 +3204,13 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             horizontalAccuracy: max(location.horizontalAccuracy, 20),
             userLabel: nil
         )
-        if resolvePlaceName, let regularPlace = try matchedRegularPlace(
-            near: location.coordinate,
-            accuracy: max(location.horizontalAccuracy, 20)
-        ) {
-            place.regularPlaceID = regularPlace.id
-            place.regularPlaceName = regularPlace.name
+        if resolvePlaceName {
+            RegularPlaceMatcher.refreshAutomaticAssociation(of: place, definitions: definitions)
         }
         place.deviceIdentifier = deviceIdentifier
         place.dayTimeline = try timeline(for: arrivalDate)
         modelContext.insert(place)
-        let canonical = try collapseDuplicatePlaces(around: place)
+        let canonical = try collapseDuplicatePlaces(around: place, definitions: definitions)
         NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
         return canonical
     }
@@ -3617,7 +3622,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     private func isDuplicatePlace(_ lhs: VisitPlace, comparedTo rhs: VisitPlace) -> Bool {
         if let left = lhs.userLabel, !left.isEmpty, let right = rhs.userLabel, !right.isEmpty, left != right { return false }
         if let left = lhs.comment, !left.isEmpty, let right = rhs.comment, !right.isEmpty, left != right { return false }
-        if lhs.regularPlaceAssignmentIsManual == true, rhs.regularPlaceAssignmentIsManual == true,
+        if lhs.hasAuthoritativeRegularPlaceAssignment, rhs.hasAuthoritativeRegularPlaceAssignment,
            lhs.regularPlaceID != rhs.regularPlaceID { return false }
         let coordinateDistance = Self.distanceMeters(from: lhs.coordinate, to: rhs.coordinate)
         guard coordinateDistance <= Self.placeDedupeDistanceThreshold else {
@@ -4085,18 +4090,6 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
     private func regularPlaceDefinitions() throws -> [RegularPlaceDefinitionDTO] {
         try modelContext.fetch(FetchDescriptor<KnownLocation>()).map(RegularPlaceDefinitionDTO.init)
-    }
-
-    private func matchedRegularPlace(
-        near coordinate: CLLocationCoordinate2D,
-        accuracy: CLLocationAccuracy
-    ) throws -> KnownLocation? {
-        let knownLocations = try modelContext.fetch(FetchDescriptor<KnownLocation>())
-        return RegularPlaceMatcher.match(
-            coordinate: coordinate,
-            accuracy: accuracy,
-            among: knownLocations
-        )
     }
 
     private static func distanceMeters(from lhs: CLLocationCoordinate2D, to rhs: CLLocationCoordinate2D) -> CLLocationDistance {

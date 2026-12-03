@@ -162,6 +162,7 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
         for visit in visits {
             visit.regularPlaceID = saved.id
             visit.regularPlaceName = saved.name
+            visit.regularPlaceAssignmentIsManual = false
             context.insert(visit)
         }
         context.insert(saved)
@@ -264,6 +265,7 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
                                    latitude: 53.551, longitude: 9.99, horizontalAccuracy: 5)
         automatic.regularPlaceID = oldLocation.id
         automatic.regularPlaceName = oldLocation.name
+        automatic.regularPlaceAssignmentIsManual = false
         let manual = VisitPlace(arrivalDate: Date(timeIntervalSince1970: 200), departureDate: nil,
                                 latitude: 53.5501, longitude: 9.99, horizontalAccuracy: 5,
                                 userLabel: "Client", comment: "Keep this note")
@@ -333,6 +335,7 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
                                    latitude: 53.551, longitude: 9.99, horizontalAccuracy: 5)
             visit.regularPlaceID = location.id
             visit.regularPlaceName = location.name
+            visit.regularPlaceAssignmentIsManual = false
             context.insert(visit)
         }
         try context.save()
@@ -396,6 +399,7 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
         let visit = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 5)
         XCTAssertTrue(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [definition]))
         XCTAssertEqual(visit.regularPlaceID, definition.id)
+        XCTAssertEqual(visit.regularPlaceAssignmentIsManual, false)
         visit.horizontalAccuracy = 100
         XCTAssertFalse(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [definition]))
         XCTAssertEqual(visit.regularPlaceID, definition.id, "A coarser observation cannot disprove Home")
@@ -454,6 +458,7 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
         let source = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 5)
         source.regularPlaceID = home.id
         source.regularPlaceName = "Home"
+        source.regularPlaceAssignmentIsManual = false
         let canonical = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 100)
         XCTAssertTrue(RegularPlaceMatcher.mergeAssociation(from: source, into: canonical, definitions: [home]))
         XCTAssertEqual(canonical.regularPlaceID, home.id)
@@ -475,6 +480,26 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
         XCTAssertTrue(RegularPlaceMatcher.mergeAssociation(from: source, into: canonical, definitions: [home, nearby]))
         XCTAssertEqual(canonical.regularPlaceID, nearby.id)
         XCTAssertEqual(canonical.regularPlaceAssignmentIsManual, true)
+    }
+
+    @MainActor
+    func testLegacyDeliberateIdentitySurvivesDisjointEvidenceAndDuplicateCanonicalization() {
+        let home = RegularPlaceDefinitionDTO(id: UUID(), name: "Home renamed", latitude: 52, longitude: 13, radiusMeters: 50)
+        let work = RegularPlaceDefinitionDTO(id: UUID(), name: "Work", latitude: 53, longitude: 13, radiusMeters: 50)
+        let legacy = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 53, longitude: 13, horizontalAccuracy: 5)
+        legacy.regularPlaceID = home.id
+        legacy.regularPlaceName = "Home"
+        XCTAssertNil(legacy.regularPlaceAssignmentIsManual, "Old releases did not record assignment authority")
+        XCTAssertTrue(RegularPlaceMatcher.refreshAutomaticAssociation(of: legacy, definitions: [home, work]))
+        XCTAssertEqual(legacy.regularPlaceID, home.id)
+        XCTAssertEqual(legacy.regularPlaceName, home.name)
+        XCTAssertNil(legacy.regularPlaceAssignmentIsManual)
+        let canonical = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 53, longitude: 13, horizontalAccuracy: 5)
+        XCTAssertTrue(RegularPlaceMatcher.mergeAssociation(from: legacy, into: canonical, definitions: [home, work]))
+        XCTAssertEqual(canonical.regularPlaceID, home.id)
+        XCTAssertNil(canonical.regularPlaceAssignmentIsManual)
+        XCTAssertFalse(RegularPlaceMatcher.refreshAutomaticAssociation(of: canonical, definitions: [home, work]))
+        XCTAssertEqual(canonical.regularPlaceID, home.id)
     }
 
     @MainActor

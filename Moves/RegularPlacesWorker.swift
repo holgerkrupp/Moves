@@ -259,6 +259,7 @@ actor RegularPlacesWorker {
                    let match = RegularPlaceMatcher.match(coordinate: visit.coordinate, accuracy: visit.horizontalAccuracy, among: replacements) {
                     visit.regularPlaceID = match.id
                     visit.regularPlaceName = match.name
+                    visit.regularPlaceAssignmentIsManual = false
                 }
             }
             try saveWithSignpost()
