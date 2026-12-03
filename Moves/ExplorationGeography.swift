@@ -180,6 +180,78 @@ struct ExplorationCountryResolver: Sendable {
         return sampleCountry(in: bounds, grid: max(1, sampleGrid))
     }
 
+    /// Safe block/route shortcut: no boundary or hole may enter the rectangle.
+    func interiorCountry(in bounds: FogCellGeographicBounds) -> ExplorationCountry? {
+        let candidates = candidateCountries(for: bounds).filter {
+            $0.maxLatitude >= bounds.south && $0.minLatitude <= bounds.north
+                && longitudeIntersects(bounds, min: $0.minLongitude, max: $0.maxLongitude)
+        }
+        guard candidates.count == 1, let country = candidates.first,
+              country.containsEntirely(bounds) else { return nil }
+        return ExplorationCountry(id: country.id, name: country.name)
+    }
+
+    /// Splits an observed geometry segment at every candidate boundary. Testing
+    /// interval interiors retains a crossing even when both endpoints are in the
+    /// same country, without classifying the millions of raster cells it spans.
+    func countryFractions(from start: CLLocationCoordinate2D, to end: CLLocationCoordinate2D) -> [String: Double] {
+        guard CLLocationCoordinate2DIsValid(start), CLLocationCoordinate2DIsValid(end) else { return [:] }
+        let x0 = FogRasterV1.normalizedLongitude(start.longitude)
+        var delta = FogRasterV1.normalizedLongitude(end.longitude) - x0
+        if delta > 180 { delta -= 360 }
+        if delta < -180 { delta += 360 }
+        let x1 = x0 + delta
+        let y0 = start.latitude, y1 = end.latitude
+        if abs(delta) + abs(y1 - y0) < 1e-12 {
+            return country(at: start).map { [$0.id: 1] } ?? [:]
+        }
+        if min(x0, x1) >= -180, max(x0, x1) <= 180,
+           let interior = interiorCountry(in: FogCellGeographicBounds(
+               west: min(x0, x1), south: min(y0, y1), east: max(x0, x1), north: max(y0, y1))) {
+            return [interior.id: 1]
+        }
+        let west = min(x0, x1), east = max(x0, x1)
+        let south = min(y0, y1), north = max(y0, y1)
+        let bounds = FogCellGeographicBounds(west: max(-180, west), south: south, east: min(180, east), north: north)
+        var candidates = candidateCountries(for: bounds)
+        if east > 180 {
+            candidates += candidateCountries(for: FogCellGeographicBounds(west: -180, south: south, east: east - 360, north: north))
+        } else if west < -180 {
+            candidates += candidateCountries(for: FogCellGeographicBounds(west: west + 360, south: south, east: 180, north: north))
+        }
+        var cuts = [0.0, 1.0]
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate.id).inserted {
+            for polygon in candidate.polygons {
+                for ring in polygon {
+                    guard ring.count > 1 else { continue }
+                    for i in ring.indices {
+                        let a = ring[i], b = ring[(i + 1) % ring.count]
+                        // Shift each edge near this segment; do not interpolate
+                        // the long way around the international date line.
+                        var ax = a[0], bx = b[0]
+                        while ax - x0 > 180 { ax -= 360 }
+                        while ax - x0 < -180 { ax += 360 }
+                        while bx - ax > 180 { bx -= 360 }
+                        while bx - ax < -180 { bx += 360 }
+                        if let t = explorationSegmentIntersection(
+                            x0: x0, y0: y0, x1: x1, y1: y1,
+                            ax: ax, ay: a[1], bx: bx, by: b[1]) { cuts.append(t) }
+                    }
+                }
+            }
+        }
+        cuts.sort()
+        var result = [String: Double]()
+        for (lower, upper) in zip(cuts, cuts.dropFirst()) where upper - lower > 1e-12 {
+            let t = (lower + upper) / 2
+            let point = CLLocationCoordinate2D(latitude: y0 + (y1 - y0) * t,
+                                               longitude: FogRasterV1.normalizedLongitude(x0 + delta * t))
+            if let country = country(at: point) { result[country.id, default: 0] += upper - lower }
+        }
+        return result
+    }
+
     private static func bucketCoordinate(_ value: Double, offset: Double, width: Double, count: Int) -> Int {
         min(max(Int(floor((value + offset) / width)), 0), count - 1)
     }
@@ -302,7 +374,26 @@ struct ExplorationCountryResolver: Sendable {
                 (longitude: bounds.east, latitude: bounds.north),
                 (longitude: (bounds.west + bounds.east) / 2, latitude: (bounds.south + bounds.north) / 2)
             ]
-            return points.allSatisfy { contains(longitude: $0.longitude, latitude: $0.latitude) }
+            guard points.allSatisfy({ contains(longitude: $0.longitude, latitude: $0.latitude) }) else { return false }
+            // Corner tests alone miss enclaves, holes and concave coastlines.
+            // A ring entering the box makes it an edge case, not an interior.
+            for polygon in polygons {
+                for ring in polygon {
+                    for i in ring.indices {
+                        let a = ring[i], b = ring[(i + 1) % ring.count]
+                        if a[0] >= bounds.west, a[0] <= bounds.east,
+                           a[1] >= bounds.south, a[1] <= bounds.north { return false }
+                        for edge in [(bounds.west, bounds.south, bounds.east, bounds.south),
+                                     (bounds.east, bounds.south, bounds.east, bounds.north),
+                                     (bounds.east, bounds.north, bounds.west, bounds.north),
+                                     (bounds.west, bounds.north, bounds.west, bounds.south)] {
+                            if explorationSegmentIntersection(x0: a[0], y0: a[1], x1: b[0], y1: b[1],
+                                ax: edge.0, ay: edge.1, bx: edge.2, by: edge.3) != nil { return false }
+                        }
+                    }
+                }
+            }
+            return true
         }
 
         func coveredArea(in bounds: FogCellGeographicBounds) -> Double {
@@ -618,4 +709,16 @@ private func intersection(
 private func mercatorY(_ latitude: Double) -> Double {
     let clamped = min(max(latitude, -FogRasterV1.webMercatorMaximumLatitude), FogRasterV1.webMercatorMaximumLatitude)
     return log(tan(.pi / 4 + clamped * .pi / 360))
+}
+
+/// Parametric intersection on the locally unwrapped longitude/latitude plane.
+private func explorationSegmentIntersection(x0: Double, y0: Double, x1: Double, y1: Double,
+                                           ax: Double, ay: Double, bx: Double, by: Double) -> Double? {
+    let dx = x1 - x0, dy = y1 - y0, ex = bx - ax, ey = by - ay
+    let denominator = dx * ey - dy * ex
+    guard abs(denominator) > 1e-14 else { return nil }
+    let t = ((ax - x0) * ey - (ay - y0) * ex) / denominator
+    let u = ((ax - x0) * dy - (ay - y0) * dx) / denominator
+    guard t >= 0, t <= 1, u >= 0, u <= 1 else { return nil }
+    return t
 }

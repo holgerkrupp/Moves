@@ -799,6 +799,10 @@ final class MovesSyncDiagnostics: ObservableObject {
 
         if stage == .cloudKitImport, event.endDate != nil, event.succeeded {
             notificationCenter.post(name: .movesCloudKitImportObserved, object: nil)
+            // Only request the existing background worker. Its bounded revision
+            // sweep rederives changed/deleted days from this device's store.
+            // No route decoding or geometry processing runs in the sync callback.
+            ExplorationPreparationBackgroundTask.schedule()
         }
     }
 

@@ -10,6 +10,160 @@ import FogOfWorldKit
 typealias FogBitmapBlock = Moves.FogBitmapBlock
 
 final class ExplorationTests: XCTestCase {
+    func testCountrySourceFactsRetainCrossingsAndDistinguishTransitFromStay() throws {
+        let resolver = try crossingResolver()
+        let start = Date(timeIntervalSince1970: 1_000)
+        var facts = ExplorationCountrySourceFacts()
+        facts.beginMove(id: UUID(), start: start, end: start.addingTimeInterval(800),
+                        distance: 8_000, provenance: .recorded, isFlight: false)
+        facts.addSegment(from: .init(latitude: 0, longitude: -4),
+                         to: .init(latitude: 0, longitude: 4), resolver: resolver)
+        // The serialized cursor includes the in-flight country accumulator.
+        facts = try JSONDecoder().decode(ExplorationCountrySourceFacts.self, from: JSONEncoder().encode(facts))
+        facts.finishMove()
+        XCTAssertEqual(facts.moveCounts, ["AA": 1, "BB": 1])
+        XCTAssertEqual(facts.distanceMeters["AA", default: 0], 6_000, accuracy: 0.01)
+        XCTAssertEqual(facts.distanceMeters["BB", default: 0], 2_000, accuracy: 0.01)
+        XCTAssertEqual(facts.moveDurations["BB", default: 0], 200, accuracy: 0.01)
+        XCTAssertEqual(facts.statuses["AA"], .transit)
+        facts.addVisit(coordinate: .init(latitude: 0, longitude: 0), arrival: start,
+                       departure: start.addingTimeInterval(600), provenance: .recorded, resolver: resolver)
+        XCTAssertEqual(facts.statuses["BB"], .visited)
+        XCTAssertEqual(facts.visitCounts["BB"], 1)
+    }
+
+    func testCountrySourceFactsExcludeFlightCrossingsAndUncertainShortStops() throws {
+        let resolver = try crossingResolver()
+        let start = Date(timeIntervalSince1970: 1_000)
+        var facts = ExplorationCountrySourceFacts()
+        facts.beginMove(id: UUID(), start: start, end: start.addingTimeInterval(800),
+                        distance: 8_000, provenance: .imported, isFlight: true)
+        facts.addSegment(from: .init(latitude: 0, longitude: -4),
+                         to: .init(latitude: 0, longitude: 4), resolver: resolver)
+        facts.finishMove()
+        XCTAssertTrue(facts.moveCounts.isEmpty)
+        XCTAssertTrue(facts.statuses.isEmpty)
+        facts.addVisit(coordinate: .init(latitude: 0, longitude: 0), arrival: start,
+                       departure: start.addingTimeInterval(60), provenance: .imported, resolver: resolver)
+        XCTAssertEqual(facts.statuses["BB"], .transit)
+        XCTAssertEqual(facts.provenance["BB"], [.imported])
+    }
+
+    func testCountryCrossingChecksDoNotMissAnEnclaveOrInventParallelCrossing() throws {
+        let resolver = try crossingResolver()
+        let crossing = resolver.countryFractions(from: .init(latitude: 0, longitude: -4),
+                                                 to: .init(latitude: 0, longitude: 4))
+        XCTAssertEqual(crossing["AA", default: 0], 0.75, accuracy: 0.00001)
+        XCTAssertEqual(crossing["BB", default: 0], 0.25, accuracy: 0.00001)
+        let parallel = resolver.countryFractions(from: .init(latitude: 2, longitude: -4),
+                                                 to: .init(latitude: 2, longitude: 4))
+        XCTAssertEqual(parallel, ["AA": 1])
+        XCTAssertNil(resolver.interiorCountry(in: FogCellGeographicBounds(west: -4, south: -4, east: 4, north: 4)))
+    }
+
+    func testCountryFactsIndexUsesReverseLookupAndReplacesDeletedDay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resolver = try ExplorationCountryResolver.bundled()
+        let date = Date(timeIntervalSince1970: 1_000)
+        var facts = ExplorationCountrySourceFacts()
+        facts.beginMove(id: UUID(), start: date, end: date.addingTimeInterval(600),
+                        distance: 100, provenance: .recorded, isFlight: false)
+        facts.addSegment(from: .init(latitude: 48.1374, longitude: 11.5755),
+                         to: .init(latitude: 48.1384, longitude: 11.5755), resolver: resolver)
+        facts.finishMove()
+        let store = ExplorationCountryPresenceIndexStore(rootURL: root)
+        let shard = ExplorationShard(sourceID: "day:1970-01-01", revision: 1, logicalStart: date, blocks: [])
+        try await store.update(with: shard, sourceFacts: facts)
+        // A malformed unrelated day proves indexed queries don't scan all days.
+        try ExplorationFileStorage.writeAtomically(Data("bad".utf8),
+            to: root.appendingPathComponent("v1/derived/country-presence-days/1999-01-01.json"))
+        let keys = try await store.dayKeys(for: "DE")
+        XCTAssertEqual(keys, ["1970-01-01"])
+        let summaries = try await store.countrySummaries()
+        XCTAssertEqual(summaries.first?.moveCount, 1)
+        XCTAssertEqual(summaries.first?.hasCompleteSourceFacts, true)
+        XCTAssertEqual(summaries.first?.statuses, [.transit])
+        try await store.update(with: ExplorationShard(sourceID: shard.sourceID, revision: 2, logicalStart: date, blocks: []),
+                               sourceFacts: ExplorationCountrySourceFacts())
+        let removed = try await store.dayKeys(for: "DE")
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    func testCountryIndexReplaysInterruptedReverseIndexPublication() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        let entry = ExplorationCountryPresenceEntry(dayKey: "1970-01-01", date: date,
+            countryCellCounts: [:], countryMoveCounts: ["DE": 2], countryStatuses: ["DE": .transit], hasSourceFacts: true)
+        let jsonEntry = try JSONSerialization.jsonObject(with: JSONEncoder().encode(entry))
+        let pending: [String: Any] = ["entry": jsonEntry, "countryIDs": ["DE"]]
+        try ExplorationFileStorage.writeAtomically(try JSONSerialization.data(withJSONObject: pending),
+            to: root.appendingPathComponent("v1/derived/country-presence-pending.json"))
+        let store = ExplorationCountryPresenceIndexStore(rootURL: root)
+        let keys = try await store.dayKeys(for: "DE")
+        XCTAssertEqual(keys, [entry.dayKey])
+        let restarted = ExplorationCountryPresenceIndexStore(rootURL: root)
+        let summaries = try await restarted.countrySummaries()
+        XCTAssertEqual(summaries.first?.moveCount, 2, "Replay must replace, not double count")
+    }
+
+    func testEnqueueDuringProcessingSurvivesOlderLeaseCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = await ExplorationWorkQueue.forRoot(root)
+        try await queue.enqueue(dayKeys: ["2026-12-03"], lane: .live)
+        let claimed = try await queue.claim()
+        let old = try XCTUnwrap(claimed.first)
+        try await queue.enqueue(dayKeys: [old.dayKey], lane: .live)
+        try await queue.complete(old.id, generation: old.generation ?? 0)
+        let retry = try await queue.claim()
+        XCTAssertEqual(retry.first?.dayKey, old.dayKey)
+        XCTAssertNotEqual(retry.first?.generation, old.generation)
+    }
+
+    func testQueueRecoversDeadProcessBeforeLeaseExpires() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date.now
+        var item = ExplorationWorkItem(dayKey: "2026-12-03", lane: .live, now: now)
+        item.state = .processing
+        item.leaseUntil = now.addingTimeInterval(900)
+        item.ownerSession = UUID()
+        try ExplorationFileStorage.writeAtomically(try JSONEncoder().encode([item.id: item]),
+                                                   to: root.appendingPathComponent("v1/work-queue.json"))
+        let queue = ExplorationWorkQueue(rootURL: root)
+        let claimed = try await queue.claim(now: now)
+        XCTAssertEqual(claimed.first?.dayKey, item.dayKey)
+    }
+
+    func testDatedManualCountryEvidenceNeedsNoRecordedGeometry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        try await ExplorationTravelEvidenceStore(rootURL: root).upsert(
+            ExplorationManualTravelEvidence(countryID: "DE", countryName: "Germany", status: .lived, date: date))
+        let store = ExplorationCountryPresenceIndexStore(rootURL: root)
+        let days = try await store.dayKeys(for: "DE")
+        XCTAssertEqual(days, ["1970-01-01"])
+        let summaries = try await store.countrySummaries()
+        XCTAssertEqual(summaries.first?.statuses, [.lived])
+        XCTAssertEqual(summaries.first?.moveCount, 0)
+        XCTAssertEqual(summaries.first?.matchingDayCount, 1)
+        let presence = try await store.presence(for: "DE", dayKey: "1970-01-01")
+        XCTAssertEqual(presence?.countryProvenance["DE"], [.manual])
+    }
+
+    private func crossingResolver() throws -> ExplorationCountryResolver {
+        let outer = [[-5.0, -5.0], [5, -5], [5, 5], [-5, 5], [-5, -5]]
+        let inner = [[-1.0, -1.0], [1, -1], [1, 1], [-1, 1], [-1, -1]]
+        let dataset: [String: Any] = ["version": 1, "source": "synthetic-enclave", "countries": [
+            ["id": "AA", "name": "A", "polygons": [[outer, inner]]],
+            ["id": "BB", "name": "B", "polygons": [[inner]]]
+        ]]
+        return try ExplorationCountryResolver(data: JSONSerialization.data(withJSONObject: dataset))
+    }
+
     func testFogReferenceVectors() throws {
         let equator = try FogRasterV1.address(for: CLLocationCoordinate2D(latitude: 0, longitude: 0))
         XCTAssertEqual(equator.cell.coordinate, FogRasterCoordinate(x: 2_097_152, y: 2_097_152))
@@ -393,13 +547,20 @@ final class ExplorationTests: XCTestCase {
 
         let first = try ExplorationFileProtectionMigration.migrateBatch(inventory: paths, cursor: 0, root: root, limit: 2)
         XCTAssertEqual(first.cursor, 2)
+#if !targetEnvironment(simulator)
         XCTAssertEqual(first.changedPaths, Array(paths.prefix(2)))
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(paths[0]).path)[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
+#endif
 
         let resumed = try ExplorationFileProtectionMigration.migrateBatch(inventory: paths, cursor: first.cursor, root: root, limit: 2)
         XCTAssertEqual(resumed.cursor, paths.count)
+#if !targetEnvironment(simulator)
         XCTAssertTrue(resumed.changedPaths.isEmpty)
         XCTAssertEqual(resumed.effectiveProtectionClass, String(describing: FileProtectionType.completeUntilFirstUserAuthentication))
+#endif
+        // The simulator cannot verify protection classes, but migration must
+        // still resume at its cursor and leave every source payload intact.
+        for path in paths { XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), Data([1])) }
     }
 #endif
 
@@ -1061,7 +1222,7 @@ final class ExplorationTests: XCTestCase {
         var b = try FogBitmapBlock(); b.set(x: 3, y: 3); b.set(x: 5, y: 5)
         try await cache.mergeShard(ExplorationShard(sourceID: "a", revision: 1, blocks: [ExplorationShardBlock(id: id, layers: [ExplorationLayerBitmap(layer: .ground, bitmap: a)])]))
         try await cache.mergeShard(ExplorationShard(sourceID: "b", revision: 1, blocks: [ExplorationShardBlock(id: id, layers: [ExplorationLayerBitmap(layer: .ground, bitmap: b)])]))
-        let renderHierarchy = ExplorationRenderHierarchy(rootURL: root)
+        let renderHierarchy = ExplorationRenderHierarchy(rootURL: root.appendingPathComponent("cache"))
         let renderTileID = ExplorationRenderTileID(level: 0, x: id.x, y: id.y)
         let renderTileAfterOverlap = try await renderHierarchy.read(renderTileID)
         XCTAssertEqual(renderTileAfterOverlap?.standardCellCount, 3)

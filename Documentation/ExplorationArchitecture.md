@@ -37,6 +37,31 @@ a newer source revision invalidates the checkpoint before publication, so a
 partial source cannot be reported as complete. Antimeridian segments are
 wrapped through the short path and split at the ±180° edge for rendering.
 
+Production preparation persists each day's source revision, route and coordinate
+offset, unfinished line, visit-disk position, and compact country facts alongside
+private staged blocks in `v1/preparation-days`. A slice retains only bounded
+coordinate and bitmap batches; compact imported routes are read directly from
+their existing payload. Block writes precede cursor writes, so interrupted work
+can safely replay cells. The complete canonical shard is streamed to a private
+file before publication; its assembly offset, block index, and checksum share
+the same durable cursor, and a retry truncates uncommitted trailing bytes.
+Reads map complete shard bytes and decode blocks on demand. A
+changed source revision discards only that day's staging. A fresh source context
+rechecks the revision before publication. Source, merged-cache, render, and
+country-index journals make publication retryable; historical progress advances
+only after these stages complete.
+
+SwiftData still exposes each compact route payload as one `Data` value. The
+worker releases it between routes and bounds decoded coordinate batches; it does
+not expand a complete imported route into location objects or coordinate arrays.
+Source fingerprinting still scans the complete day's payloads and sample pages
+before raster work. That scan has cancellation checks but no persisted digest
+cursor, so it does not yet have a hard work/time bound. Issue #163 retains this
+implementation gap: a resumable fingerprint must be guarded by trustworthy source
+generation evidence so interior edits cannot be missed. Do not equate the raster
+and assembly continuation tests with an end-to-end bound for arbitrarily dense
+recorded or Health days.
+
 ## Derived data
 
 The merged block cache is disposable and rebuilt from source shards. It also
@@ -77,13 +102,19 @@ read prepared files/snapshots. Render hierarchy reads pass through a bounded
 actor-owned decoded-tile cache; map presentation does not retain the entire
 hierarchy in memory.
 
-The derived country-presence index stores compact dated country/cell-count
-entries for matching-day navigation. Normal preparation updates only the
-affected dated source-shard entry; full rebuild remains available for schema or
-boundary-dataset changes. It intentionally excludes undated Fog evidence rather
-than inventing dates. The index contract also carries backward-compatible
-Move/Visit/distance/status/provenance fields, which remain unknown until a
-future shard revision supplies those facts.
+The derived country-presence index stores compact dated source facts. The source
+preparation cursor accumulates move/visit counts, distance/duration shares,
+presence dates, and status/provenance without revisiting raw history. Country
+boundary intersections retain crossings even when both route endpoints are in
+one country; bounds and safe interior checks avoid unnecessary polygon work.
+Ground travel supplies transit evidence, supported stays of at least five minutes
+can supply visited evidence, and flight-only crossings do not become visits.
+Unresolved geometry shares remain unassigned. Exact country raster totals remain
+the statistics builder's responsibility; source facts do not fabricate cell
+counts. Per-country reverse indexes and summaries serve queries without scanning
+all day files. A small update journal repairs interrupted writes to both index
+directions. Missing or older geographic/source metadata reports partial facts.
+Undated Fog imports never acquire invented Timeline dates.
 
 The DEBUG reset action removes disposable shards, merged blocks, render data,
 derived snapshots and queue/checkpoint state. It deliberately preserves manual
@@ -104,7 +135,18 @@ measurements.
 
 ## Synchronization boundary
 
-Only source shards are candidates for future transport. The merged cache,
+Authoritative SwiftData/CloudKit changes are sufficient for local convergence;
+this implementation does not require a separate source-shard synchronization
+service. Immediate mutation/import hooks enqueue compact day keys. A rolling,
+bounded background revision sweep in the existing preparation pipeline catches
+saves that outlive their asynchronous enqueue, older inserted days, remote
+edits, and deletions. Its cursor lives in the preparation checkpoint, and its
+completed-revision receipts share the raster staging contract. A completed sweep
+is throttled for an hour; convergence also depends on subsequent worker grants.
+Deleted Timeline days publish empty replacement contributions. Undated imported
+Fog sources are independent inputs and are never deleted by this sweep.
+
+Only source shards are candidates for any future transport. The merged cache,
 render hierarchy, statistics, decoded blocks, and presentation snapshots are
 device-local and disposable. No cell, block, tile, render tile, or statistic is
 stored as a SwiftData or CloudKit record.

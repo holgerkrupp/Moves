@@ -33,12 +33,16 @@ struct ExplorationWorkItem: Codable, Equatable, Hashable, Sendable, Identifiable
     var nextEligibleAt: Date?
     var attempts = 0
     var lastError: String?
+    /// A mutation arriving during a lease must survive that lease's completion.
+    var generation: UInt64?
+    var ownerSession: UUID?
 
     init(dayKey: String, lane: ExplorationWorkLane, now: Date = .now) {
         self.id = "day:\(dayKey)"
         self.dayKey = dayKey
         self.lane = lane
         self.enqueuedAt = now
+        self.generation = 0
     }
 }
 
@@ -53,6 +57,13 @@ struct ExplorationWorkQueueSnapshot: Sendable, Equatable {
 
 actor ExplorationWorkQueue {
     static let shared = ExplorationWorkQueue()
+    private static let processSession = UUID()
+    private static let registry = ExplorationWorkQueueRegistry()
+
+    static func forRoot(_ rootURL: URL) async -> ExplorationWorkQueue {
+        if rootURL.standardizedFileURL == ExplorationStorageLocations.rootURL.standardizedFileURL { return shared }
+        return await registry.queue(rootURL: rootURL)
+    }
 
     private let url: URL
     private let fairnessURL: URL
@@ -71,6 +82,7 @@ actor ExplorationWorkQueue {
         for dayKey in Set(dayKeys).sorted() where !dayKey.isEmpty {
             let id = "day:\(dayKey)"
             if var existing = items[id] {
+                existing.generation = (existing.generation ?? 0) &+ 1
                 // A newly imported/live day may be promoted ahead of old history,
                 // but repeating the same enqueue must not erase retry backoff.
                 // This makes import/live notifications idempotent with respect
@@ -80,8 +92,8 @@ actor ExplorationWorkQueue {
                     existing.enqueuedAt = now
                     existing.lastError = nil
                     existing.nextEligibleAt = nil
-                    items[id] = existing
                 }
+                items[id] = existing
             } else {
                 items[id] = ExplorationWorkItem(dayKey: dayKey, lane: lane, now: now)
             }
@@ -98,7 +110,8 @@ actor ExplorationWorkQueue {
             // publication can leave a processing item without a lease. It is
             // safe to recover it because the process-local single-flight gate
             // prevents a live worker in this process from sharing the queue.
-            if let leaseUntil = item.leaseUntil, leaseUntil > now { continue }
+            if item.ownerSession == Self.processSession,
+               let leaseUntil = item.leaseUntil, leaseUntil > now { continue }
             item.state = .queued
             item.leaseUntil = nil
             items[id] = item
@@ -134,6 +147,7 @@ actor ExplorationWorkQueue {
             guard var item = items[candidate.id] else { continue }
             item.state = .processing
             item.leaseUntil = now.addingTimeInterval(leaseDuration)
+            item.ownerSession = Self.processSession
             item.attempts += 1
             item.lastError = nil
             items[item.id] = item
@@ -143,8 +157,17 @@ actor ExplorationWorkQueue {
         return claimed
     }
 
-    func complete(_ itemID: String) throws {
+    func complete(_ itemID: String, generation: UInt64? = nil) throws {
         try loadIfNeeded()
+        if let generation, var item = items[itemID], (item.generation ?? 0) != generation {
+            item.state = .queued
+            item.leaseUntil = nil
+            item.ownerSession = nil
+            item.nextEligibleAt = nil
+            items[itemID] = item
+            try save()
+            return
+        }
         if let completed = items.removeValue(forKey: itemID) {
             if completed.lane == .historical { consecutivePriorityCompletions = 0 }
             else { consecutivePriorityCompletions = min(4, consecutivePriorityCompletions + 1) }
@@ -197,6 +220,18 @@ actor ExplorationWorkQueue {
         item.leaseUntil = nil
         item.lastError = "Deferred: \(reason)"
         item.nextEligibleAt = now.addingTimeInterval(30 * 60)
+        items[itemID] = item
+        try save()
+    }
+
+    func continueLater(_ itemID: String, now: Date = .now) throws {
+        try loadIfNeeded()
+        guard var item = items[itemID] else { return }
+        item.state = .queued
+        item.leaseUntil = nil
+        item.ownerSession = nil
+        item.nextEligibleAt = nil
+        item.lastError = nil
         items[itemID] = item
         try save()
     }
@@ -289,5 +324,19 @@ enum ExplorationIncrementalHooks {
             await MainActor.run { ExplorationPreparationBackgroundTask.schedule(urgent: true) }
 #endif
         }
+    }
+}
+
+/// Preparation and reconciliation must share one in-memory queue per root.
+/// Production uses `shared`; isolated fixture roots use this small registry.
+private actor ExplorationWorkQueueRegistry {
+    private var queues: [URL: ExplorationWorkQueue] = [:]
+
+    func queue(rootURL: URL) -> ExplorationWorkQueue {
+        let key = rootURL.standardizedFileURL
+        if let existing = queues[key] { return existing }
+        let queue = ExplorationWorkQueue(rootURL: key)
+        queues[key] = queue
+        return queue
     }
 }

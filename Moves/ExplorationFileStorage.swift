@@ -1,7 +1,25 @@
 import Foundation
+import Darwin
 #if canImport(UIKit)
 import UIKit
 #endif
+
+struct ExplorationFileIdentity: Equatable, Sendable {
+    let device: Int64
+    let inode: UInt64
+
+    init(fileDescriptor: Int32) throws {
+        var metadata = Darwin.stat()
+        guard Darwin.fstat(fileDescriptor, &metadata) == 0 else { throw POSIXError(.EIO) }
+        device = Int64(metadata.st_dev); inode = UInt64(metadata.st_ino)
+    }
+
+    static func read(from url: URL) throws -> Self {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        return try Self(fileDescriptor: handle.fileDescriptor)
+    }
+}
 
 enum ExplorationFileStorage {
 #if os(iOS) || os(tvOS) || os(watchOS)
@@ -49,13 +67,35 @@ enum ExplorationFileStorage {
         try applyProtection(to: url.deletingLastPathComponent(), fileManager: fileManager)
     }
 
-    static func readData(from url: URL, attemptedInBackground: Bool = false) throws -> Data {
-        do {
-            let data = try Data(contentsOf: url)
-            resolveProtectedFailure(for: url)
-            return data
+    static func readData(from url: URL, attemptedInBackground: Bool = false, options: Data.ReadingOptions = []) throws -> Data {
+        try protectedRead(from: url, attemptedInBackground: attemptedInBackground) { try Data(contentsOf: url, options: options) }
+    }
+
+    /// Map and identify the same open inode. Capturing identity by path before
+    /// or after a separate read would race an atomic source replacement.
+    static func readMappedSnapshot(from url: URL) throws -> (data: Data, identity: ExplorationFileIdentity) {
+        try protectedRead(from: url) {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let identity = try ExplorationFileIdentity(fileDescriptor: handle.fileDescriptor)
+            let size = try handle.seekToEnd()
+            guard size > 0, size <= UInt64(Int.max) else { throw CocoaError(.fileReadCorruptFile) }
+            let pointer = Darwin.mmap(nil, Int(size), PROT_READ, MAP_PRIVATE, handle.fileDescriptor, 0)
+            guard let pointer, pointer != MAP_FAILED else { throw POSIXError(.EIO) }
+            let data = Data(bytesNoCopy: pointer, count: Int(size), deallocator: .custom { pointer, count in
+                _ = Darwin.munmap(pointer, count)
+            })
+            return (data, identity)
         }
-        catch {
+    }
+
+    private static func protectedRead<T>(from url: URL, attemptedInBackground: Bool = false,
+                                         operation: () throws -> T) throws -> T {
+        do {
+            let value = try operation()
+            resolveProtectedFailure(for: url)
+            return value
+        } catch {
             if isProtectedDataFailure(error) {
                 let nsError = error as NSError
                 let available: Bool

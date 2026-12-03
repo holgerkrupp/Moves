@@ -286,44 +286,24 @@ enum ExplorationStatisticsBuilder {
             }
         }
 
-        // Dates belong to source evidence, not to the merged cache. Attribute
-        // only dated shards here so a replaced/deleted source cannot leave a
-        // stale country date behind.
-        if let resolver = try? ExplorationCountryResolver.bundled() {
-            for shard in shards {
-                guard shard.logicalStart != nil || shard.logicalEnd != nil else { continue }
-                var shardBlocks = [FogBlockID: FogBitmapBlock]()
-                for block in shard.blocks {
-                    var visible = try! FogBitmapBlock()
-                    for layer in block.layers where (includeFlight || layer.layer != .flight) {
-                        visible = visible.union(layer.bitmap)
-                    }
-                    shardBlocks[block.id] = visible
-                }
-                for (id, visible) in shardBlocks {
-                    for row in 0..<FogBitmapBlock.width {
-                        for column in 0..<FogBitmapBlock.width where visible.isSet(x: column, y: row) {
-                            let cell = FogCell(coordinate: FogRasterCoordinate(
-                                x: id.x * FogRasterV1.cellsPerBlock + UInt32(column),
-                                y: id.y * FogRasterV1.cellsPerBlock + UInt32(row)
-                            ))
-                            guard let country = try resolver.country(for: cell, sampleGrid: 3) else { continue }
-                            if let date = shard.logicalStart ?? shard.logicalEnd {
-                                countryFirstEvidenceDates[country.id] = min(countryFirstEvidenceDates[country.id] ?? date, date)
-                            }
-                            if let date = shard.logicalEnd ?? shard.logicalStart {
-                                countryLastEvidenceDates[country.id] = max(countryLastEvidenceDates[country.id] ?? date, date)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // Country dates and travel status come from compact prepared source
+        // facts. Route coverage alone demonstrates transit, not a meaningful
+        // visit. Legacy shards can still supply partial dated raster evidence.
+        let presenceStore = ExplorationCountryPresenceIndexStore(rootURL: rootURL)
+        if try await presenceStore.load() == nil { _ = try await presenceStore.rebuild(includeFlight: includeFlight) }
+        let countrySummaries = try await presenceStore.countrySummaries()
         let manualEvidence = try await ExplorationTravelEvidenceStore(rootURL: rootURL).load()
         var countryTravelStatuses = [String: ExplorationTravelStatus]()
         for (countryID, provenance) in countryProvenance where provenance.contains(.recorded) {
-            countryTravelStatuses[countryID] = .visited
+            countryTravelStatuses[countryID] = .transit
+        }
+        for summary in countrySummaries {
+            countryFirstEvidenceDates[summary.countryID] = summary.firstPresence
+            countryLastEvidenceDates[summary.countryID] = summary.lastPresence
+            countryProvenance[summary.countryID, default: []].formUnion(summary.provenance)
+            if let status = summary.statuses.max(by: { $0.rank < $1.rank }) {
+                countryTravelStatuses[summary.countryID] = status
+            }
         }
         for record in manualEvidence {
             countryNames[record.countryID] = record.countryName

@@ -83,7 +83,7 @@ actor ExplorationMergedCache {
     }
 
     func replaceShard(_ shard: ExplorationShard, updateCountryPresence: Bool = true, deadline: ContinuousClock.Instant? = nil) async throws {
-        if deadline != nil {
+        if deadline != nil || shard.sourceID.hasPrefix("day:") {
             try await replacePreparationShard(shard, updateCountryPresence: updateCountryPresence, deadline: deadline)
             return
         }
@@ -92,7 +92,7 @@ actor ExplorationMergedCache {
 
     func pendingPreparationShard(sourceID: String) throws -> ExplorationShard? {
         guard try loadPending(sourceID: sourceID) != nil else { return nil }
-        return try ExplorationShardCodec.decode(ExplorationFileStorage.readData(from: pendingShardURL(for: sourceID)))
+        return try ExplorationShardCodec.read(from: pendingShardURL(for: sourceID))
     }
 
     func markCountryPresenceComplete(sourceID: String, revision: UInt64) throws {
@@ -119,8 +119,11 @@ actor ExplorationMergedCache {
             pending = existing
         } else {
             let old = try await shardStore.read(sourceID: shard.sourceID)
-            let blockIDs = Set((old?.blocks ?? []).map(\.id) + shard.blocks.map(\.id)).sorted().map(PendingBlockID.init)
-            try ExplorationFileStorage.writeAtomically(try ExplorationShardCodec.encode(shard), to: pendingShardURL(for: shard.sourceID))
+            // A superseded pending replacement may still own dirty old blocks
+            // absent from the already-published source revision.
+            let interrupted = try loadPending(sourceID: shard.sourceID)?.blockIDs.map(\.value) ?? []
+            let blockIDs = Set((old?.blocks ?? []).map(\.id) + shard.blocks.map(\.id) + interrupted).sorted().map(PendingBlockID.init)
+            try ExplorationShardCodec.write(shard, to: pendingShardURL(for: shard.sourceID))
             pending = PendingPreparationMerge(
                 sourceID: shard.sourceID,
                 revision: shard.revision,
@@ -208,6 +211,11 @@ actor ExplorationMergedCache {
             }
         }
         guard !affected.isEmpty else {
+            if updateCountryPresence {
+                let countryIndex = ExplorationCountryPresenceIndexStore(rootURL: rootURL)
+                for shard in accepted { try await countryIndex.update(with: shard, deadline: deadline) }
+            }
+            if !accepted.isEmpty { try await ExplorationStatisticsStore(rootURL: rootURL).remove() }
             try await retryDirtyRenderTiles(deadline: deadline)
             return
         }
@@ -227,13 +235,12 @@ actor ExplorationMergedCache {
     func removeShard(sourceID: String) async throws {
         try await retryDirtyRenderTiles()
         guard let old = try await shardStore.read(sourceID: sourceID) else { return }
-        let hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
-        try await hierarchy.markDirty(old.blocks.map(\.id))
-        guard try await shardStore.remove(sourceID: sourceID) != nil else { return }
-        try await rebuildBlocks(Set(old.blocks.map(\.id)))
-        try? await ExplorationStatisticsStore(rootURL: rootURL).remove()
-        try? await ExplorationCountryPresenceIndexStore(rootURL: rootURL).removeDay(for: old)
-        try await hierarchy.rebuild(affectedBlocks: old.blocks.map(\.id), cache: self)
+        // A replaceable empty contribution is durable and revisioned. A crash
+        // after source publication is repaired by the same merge journal, and
+        // a delayed older revision cannot resurrect deleted coverage.
+        let tombstone = ExplorationShard(sourceID: sourceID, revision: old.revision + 1,
+            logicalStart: old.logicalStart, logicalEnd: old.logicalEnd, blocks: [])
+        try await replacePreparationShard(tombstone, updateCountryPresence: true, deadline: nil)
     }
 
     func invalidateBlocks(_ ids: some Sequence<FogBlockID>) throws {
@@ -253,7 +260,7 @@ actor ExplorationMergedCache {
             for sourceID in sourceIDs {
                 try check(deadline)
                 guard let shard = try await shardStore.read(sourceID: sourceID),
-                      let block = shard.blocks.first(where: { $0.id == id }) else { continue }
+                      let block = shard.block(withID: id) else { continue }
                 for layer in block.layers {
                     if let current = merged[block.id]?[layer.layer] {
                         merged[block.id]?[layer.layer] = current.union(layer.bitmap)

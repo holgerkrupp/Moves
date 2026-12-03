@@ -26,6 +26,37 @@ struct ExplorationShardBlock: Equatable, Sendable {
     }
 }
 
+/// Immutable bitmap collection. File-backed shards retain their mapped canonical
+/// bytes and a compact offset index, decoding only the requested 64×64 block.
+struct ExplorationShardBlocks: RandomAccessCollection, Equatable, Sendable, ExpressibleByArrayLiteral {
+    typealias Index = Int
+    typealias Element = ExplorationShardBlock
+    struct Location: Sendable { let id: FogBlockID; let offset: Int; let mask: UInt8 }
+    private let materialized: [ExplorationShardBlock]?
+    private let encoded: Data?
+    private let locations: [Location]
+    init(_ blocks: [ExplorationShardBlock]) { materialized = blocks; encoded = nil; locations = [] }
+    init(arrayLiteral elements: ExplorationShardBlock...) { self.init(elements) }
+    init(data: Data, locations: [Location]) { materialized = nil; encoded = data; self.locations = locations }
+    var startIndex: Int { 0 }
+    var endIndex: Int { materialized?.count ?? locations.count }
+    func blockID(at index: Int) -> FogBlockID { materialized?[index].id ?? locations[index].id }
+    subscript(index: Int) -> ExplorationShardBlock {
+        if let materialized { return materialized[index] }
+        let location = locations[index]
+        let data = encoded!
+        var offset = location.offset
+        let layers = ExplorationLayer.allCases.compactMap { layer -> ExplorationLayerBitmap? in
+            guard location.mask & (1 << layer.rawValue) != 0 else { return nil }
+            defer { offset += FogBitmapBlock.byteCount }
+            // Bounds were validated once when reading the immutable shard.
+            return ExplorationLayerBitmap(layer: layer, bitmap: try! FogBitmapBlock(data: Data(data[offset..<offset + FogBitmapBlock.byteCount])))
+        }
+        return ExplorationShardBlock(id: location.id, layers: layers)
+    }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.elementsEqual(rhs) }
+}
+
 struct ExplorationShard: Equatable, Sendable {
     static let schemaVersion: UInt16 = 1
     static let rasterVersion = FogRasterVersion.fogRasterV1
@@ -34,7 +65,10 @@ struct ExplorationShard: Equatable, Sendable {
     let revision: UInt64
     let logicalStart: Date?
     let logicalEnd: Date?
-    let blocks: [ExplorationShardBlock]
+    let blocks: ExplorationShardBlocks
+    fileprivate let originalEncoding: Data?
+    fileprivate let backingURL: URL?
+    fileprivate let backingIdentity: ExplorationFileIdentity?
 
     init(
         sourceID: String,
@@ -47,7 +81,32 @@ struct ExplorationShard: Equatable, Sendable {
         self.revision = revision
         self.logicalStart = logicalStart
         self.logicalEnd = logicalEnd
-        self.blocks = blocks.sorted { $0.id < $1.id }
+        self.blocks = ExplorationShardBlocks(blocks.sorted { $0.id < $1.id })
+        self.originalEncoding = nil
+        backingURL = nil; backingIdentity = nil
+    }
+
+    init(sourceID: String, revision: UInt64, logicalStart: Date?, logicalEnd: Date?, blocks: ExplorationShardBlocks, originalEncoding: Data? = nil, backingURL: URL? = nil, backingIdentity: ExplorationFileIdentity? = nil) {
+        self.sourceID = sourceID; self.revision = revision
+        self.logicalStart = logicalStart; self.logicalEnd = logicalEnd; self.blocks = blocks
+        self.originalEncoding = originalEncoding
+        self.backingURL = backingURL; self.backingIdentity = backingIdentity
+    }
+
+    func block(withID id: FogBlockID) -> ExplorationShardBlock? {
+        var lower = 0, upper = blocks.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            let candidate = blocks.blockID(at: middle)
+            if candidate < id { lower = middle + 1 } else { upper = middle }
+        }
+        guard lower < blocks.count, blocks.blockID(at: lower) == id else { return nil }
+        return blocks[lower]
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sourceID == rhs.sourceID && lhs.revision == rhs.revision && lhs.logicalStart == rhs.logicalStart &&
+        lhs.logicalEnd == rhs.logicalEnd && lhs.blocks == rhs.blocks
     }
 }
 
@@ -118,10 +177,14 @@ enum ExplorationShardCodec {
     }
 
     static func decode(_ data: Data) throws -> ExplorationShard {
+        try decode(data, backingURL: nil, backingIdentity: nil)
+    }
+
+    private static func decode(_ data: Data, backingURL: URL?, backingIdentity: ExplorationFileIdentity?) throws -> ExplorationShard {
         guard data.count >= magic.count + 2 + 4 else { throw ExplorationShardError.truncated }
-        let payload = Data(data.dropLast(4))
+        let payload = data
         let expectedChecksum = readUInt32(from: data, at: data.count - 4)
-        guard crc32(payload) == expectedChecksum else { throw ExplorationShardError.invalidChecksum }
+        guard crc32(data.prefix(data.count - 4)) == expectedChecksum else { throw ExplorationShardError.invalidChecksum }
 
         var reader = DataReader(data: payload)
         guard try reader.readData(count: magic.count) == magic else { throw ExplorationShardError.invalidMagic }
@@ -138,8 +201,8 @@ enum ExplorationShardCodec {
         let blockCount = try reader.readUInt32()
         guard blockCount <= maximumBlockCount else { throw ExplorationShardError.invalidBlockCount }
 
-        var blocks: [ExplorationShardBlock] = []
-        blocks.reserveCapacity(Int(blockCount))
+        var locations: [ExplorationShardBlocks.Location] = []
+        locations.reserveCapacity(Int(blockCount))
         var previousID: FogBlockID?
         for _ in 0..<blockCount {
             let id = FogBlockID(x: try reader.readUInt32(), y: try reader.readUInt32())
@@ -147,20 +210,131 @@ enum ExplorationShardCodec {
                   id.y < FogRasterV1.globalCellDimension / FogRasterV1.cellsPerBlock else {
                 throw ExplorationShardError.invalidBlockCoordinate
             }
-            if previousID == id { throw ExplorationShardError.duplicateBlock }
+            if let previousID, id <= previousID { throw ExplorationShardError.duplicateBlock }
             previousID = id
             let layerMask = try reader.readByte()
             guard layerMask & ~UInt8((1 << ExplorationLayer.allCases.count) - 1) == 0 else {
                 throw ExplorationShardError.invalidLayerMask
             }
-            var layers: [ExplorationLayerBitmap] = []
-            for layer in ExplorationLayer.allCases where layerMask & (1 << layer.rawValue) != 0 {
-                layers.append(ExplorationLayerBitmap(layer: layer, bitmap: try FogBitmapBlock(data: reader.readData(count: FogBitmapBlock.byteCount))))
-            }
-            blocks.append(ExplorationShardBlock(id: id, layers: layers))
+            let bytes = layerMask.nonzeroBitCount * FogBitmapBlock.byteCount
+            guard reader.offset <= data.count - 4 - bytes else { throw ExplorationShardError.truncated }
+            locations.append(.init(id: id, offset: reader.offset, mask: layerMask))
+            reader.offset += bytes
         }
-        guard reader.isAtEnd else { throw ExplorationShardError.truncated }
-        return ExplorationShard(sourceID: sourceID, revision: revision, logicalStart: logicalStart, logicalEnd: logicalEnd, blocks: blocks)
+        guard reader.offset == data.count - 4 else { throw ExplorationShardError.truncated }
+        return ExplorationShard(sourceID: sourceID, revision: revision, logicalStart: logicalStart, logicalEnd: logicalEnd,
+                                blocks: ExplorationShardBlocks(data: data, locations: locations), originalEncoding: data,
+                                backingURL: backingURL, backingIdentity: backingIdentity)
+    }
+
+    static func read(from url: URL) throws -> ExplorationShard {
+        let snapshot = try ExplorationFileStorage.readMappedSnapshot(from: url)
+        return try decode(snapshot.data, backingURL: url, backingIdentity: snapshot.identity)
+    }
+
+    /// Writes canonical bytes with constant bitmap scratch space. The temporary
+    /// file is private until the complete checksum has been durably written.
+    static func write(_ shard: ExplorationShard, to destination: URL) throws {
+        if let source = shard.backingURL, let identity = shard.backingIdentity {
+            let manager = FileManager.default
+            try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let temporary = destination.deletingLastPathComponent().appendingPathComponent(".snapshot-\(UUID().uuidString)")
+            defer { try? manager.removeItem(at: temporary) }
+            if (try? manager.linkItem(at: source, to: temporary)) != nil,
+               (try? ExplorationFileIdentity.read(from: temporary)) == identity {
+                // The link is checked after creation, so a replaced source path
+                // can never publish a different revision than the mapped value.
+                if manager.fileExists(atPath: destination.path) { _ = try manager.replaceItemAt(destination, withItemAt: temporary) }
+                else { try manager.moveItem(at: temporary, to: destination) }
+                try ExplorationFileStorage.applyProtection(to: destination)
+                return
+            }
+        }
+        if let data = shard.originalEncoding {
+            // Filesystems that cannot hard-link still copy the immutable mapped
+            // bytes in bounded buffers, never decode and rebuild all bitmaps.
+            let manager = FileManager.default
+            try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let temporary = destination.deletingLastPathComponent().appendingPathComponent(".snapshot-copy-\(UUID().uuidString)")
+            manager.createFile(atPath: temporary.path, contents: nil)
+            defer { try? manager.removeItem(at: temporary) }
+            try ExplorationFileStorage.applyProtection(to: temporary)
+            let handle = try FileHandle(forWritingTo: temporary)
+            defer { try? handle.close() }
+            for offset in stride(from: 0, to: data.count, by: 262_144) {
+                try Task.checkCancellation()
+                try handle.write(contentsOf: data[offset..<min(offset + 262_144, data.count)])
+            }
+            try handle.synchronize(); try handle.close()
+            if manager.fileExists(atPath: destination.path) { _ = try manager.replaceItemAt(destination, withItemAt: temporary) }
+            else { try manager.moveItem(at: temporary, to: destination) }
+            try ExplorationFileStorage.applyProtection(to: destination)
+            return
+        }
+        var iterator = shard.blocks.makeIterator()
+        try write(sourceID: shard.sourceID, revision: shard.revision,
+                  logicalStart: shard.logicalStart, logicalEnd: shard.logicalEnd,
+                  blockCount: shard.blocks.count, next: { iterator.next()! }, to: destination)
+    }
+
+    static func write(sourceID: String, revision: UInt64, logicalStart: Date?, logicalEnd: Date?,
+                      blockCount: Int, next: () throws -> ExplorationShardBlock, to destination: URL) throws {
+        let header = try header(sourceID: sourceID, revision: revision, logicalStart: logicalStart,
+                                logicalEnd: logicalEnd, blockCount: blockCount)
+        let manager = FileManager.default
+        try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let temporary = destination.deletingLastPathComponent().appendingPathComponent(".shard-\(UUID().uuidString)")
+        manager.createFile(atPath: temporary.path, contents: nil)
+        defer { try? manager.removeItem(at: temporary) }
+        try ExplorationFileStorage.applyProtection(to: temporary)
+        let handle = try FileHandle(forWritingTo: temporary)
+        defer { try? handle.close() }
+        var checksum = ExplorationShardChecksum()
+        func emit(_ bytes: Data) throws { try handle.write(contentsOf: bytes); checksum.update(bytes) }
+        try emit(header)
+        var previous: FogBlockID?
+        for _ in 0..<blockCount {
+            let block = try next()
+            if let previous, block.id <= previous { throw ExplorationShardError.duplicateBlock }
+            previous = block.id
+            let bytes = try blockBytes(block)
+            try emit(bytes)
+        }
+        try handle.write(contentsOf: checksumTrailer(checksum)); try handle.synchronize(); try handle.close()
+        if manager.fileExists(atPath: destination.path) { _ = try manager.replaceItemAt(destination, withItemAt: temporary) }
+        else { try manager.moveItem(at: temporary, to: destination) }
+        try ExplorationFileStorage.applyProtection(to: destination)
+    }
+
+    static func header(sourceID: String, revision: UInt64, logicalStart: Date?, logicalEnd: Date?, blockCount: Int) throws -> Data {
+        guard !sourceID.isEmpty, sourceID.utf8.count <= UInt16.max else { throw ExplorationShardError.invalidSourceID }
+        try validateDates(start: logicalStart, end: logicalEnd)
+        guard blockCount >= 0, blockCount <= Int(maximumBlockCount) else { throw ExplorationShardError.invalidBlockCount }
+        var data = magic
+        appendUInt16(ExplorationShard.schemaVersion, to: &data)
+        appendString(FogRasterVersion.fogRasterV1.rawValue, to: &data)
+        appendString(sourceID, to: &data); appendUInt64(revision, to: &data)
+        appendDate(logicalStart, to: &data); appendDate(logicalEnd, to: &data)
+        appendUInt32(UInt32(blockCount), to: &data)
+        return data
+    }
+
+    static func blockBytes(_ block: ExplorationShardBlock) throws -> Data {
+        guard block.id.x < FogRasterV1.globalCellDimension / FogRasterV1.cellsPerBlock,
+              block.id.y < FogRasterV1.globalCellDimension / FogRasterV1.cellsPerBlock else { throw ExplorationShardError.invalidBlockCoordinate }
+        var data = Data(); appendUInt32(block.id.x, to: &data); appendUInt32(block.id.y, to: &data)
+        var mask: UInt8 = 0
+        for layer in block.layers {
+            guard mask & (1 << layer.layer.rawValue) == 0 else { throw ExplorationShardError.duplicateLayer }
+            mask |= 1 << layer.layer.rawValue
+        }
+        data.append(mask)
+        for layer in block.layers { data.append(contentsOf: layer.bitmap.bytes) }
+        return data
+    }
+
+    static func checksumTrailer(_ checksum: ExplorationShardChecksum) -> Data {
+        var data = Data(); appendUInt32(checksum.value, to: &data); return data
     }
 
     private static func appendString(_ value: String, to data: inout Data) {
@@ -258,16 +432,20 @@ private struct DataReader {
     }
 }
 
-private func crc32(_ data: Data) -> UInt32 {
-    var crc: UInt32 = 0xffffffff
-    for byte in data {
-        crc ^= UInt32(byte)
-        for _ in 0..<8 {
-            let mask: UInt32 = (crc & 1) == 0 ? 0 : 0xedb88320
-            crc = (crc >> 1) ^ mask
-        }
+struct ExplorationShardChecksum: Codable, Sendable {
+    private static let table: [UInt32] = (0..<256).map { value in
+        var crc = UInt32(value)
+        for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xedb88320) }
+        return crc
     }
-    return ~crc
+    private var crc: UInt32 = 0xffffffff
+    mutating func update(_ data: Data) {
+        for byte in data { crc = (crc >> 8) ^ Self.table[Int((crc ^ UInt32(byte)) & 0xff)] }
+    }
+    var value: UInt32 { ~crc }
+}
+private func crc32(_ data: Data) -> UInt32 {
+    var checksum = ExplorationShardChecksum(); checksum.update(data); return checksum.value
 }
 
 private func lexicographicallyPrecedes(_ lhs: Data, _ rhs: Data) -> Bool {
@@ -292,7 +470,7 @@ actor ExplorationShardFileStore {
     func read(sourceID: String) throws -> ExplorationShard? {
         let url = try url(for: sourceID)
         guard fileManager.fileExists(atPath: url.path) else { return nil }
-        return try ExplorationShardCodec.decode(ExplorationFileStorage.readData(from: url))
+        return try ExplorationShardCodec.read(from: url)
     }
 
     func allShards() throws -> [ExplorationShard] {
@@ -301,7 +479,7 @@ actor ExplorationShardFileStore {
         let urls = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "exploration" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        return try urls.map { try ExplorationShardCodec.decode(ExplorationFileStorage.readData(from: $0)) }
+        return try urls.map { try ExplorationShardCodec.read(from: $0) }
     }
 
     func sourceIDs(containing blockID: FogBlockID) throws -> [String] {
@@ -323,15 +501,12 @@ actor ExplorationShardFileStore {
 
     func write(_ shard: ExplorationShard, failBeforeReplacement: Bool = false, deadline: ContinuousClock.Instant? = nil) throws {
         try check(deadline)
-        let data = try ExplorationShardCodec.encode(shard)
-        _ = try ExplorationShardCodec.decode(data)
         let old = try read(sourceID: shard.sourceID)
         let destination = try url(for: shard.sourceID)
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try ExplorationFileStorage.applyProtection(to: destination.deletingLastPathComponent())
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).tmp-\(UUID().uuidString)")
         defer { try? fileManager.removeItem(at: temporary) }
-        try data.write(to: temporary, options: ExplorationFileStorage.protectedWriteOptions)
+        try ExplorationShardCodec.write(shard, to: temporary)
         if failBeforeReplacement {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -353,12 +528,11 @@ actor ExplorationShardFileStore {
     @discardableResult
     func writeIfPreferred(_ shard: ExplorationShard, deadline: ContinuousClock.Instant? = nil) throws -> Bool {
         try check(deadline)
-        let incoming = try ExplorationShardCodec.encode(shard)
-        _ = try ExplorationShardCodec.decode(incoming)
         if let existing = try read(sourceID: shard.sourceID) {
             if existing.revision > shard.revision { return false }
             if existing.revision == shard.revision {
-                let current = try ExplorationShardCodec.encode(existing)
+                let incoming = try shard.originalEncoding ?? ExplorationShardCodec.encode(shard)
+                let current = try existing.originalEncoding ?? ExplorationShardCodec.encode(existing)
                 if !lexicographicallyPrecedes(incoming, current) { return false }
             }
         }

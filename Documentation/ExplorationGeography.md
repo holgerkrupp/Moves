@@ -36,9 +36,24 @@ disputed-territory policy and historical boundary changes remain explicit
 dataset-policy questions before release-facing geographic statistics are
 enabled.
 
-The prepared day index stores only dated country presence and compact cell
-counts. It is a derived navigation aid, not a second raster or a source of
-truth; deleting/replacing a dated shard invalidates it for rebuild.
+The prepared day index also stores move/visit counts, observed geometry shares
+of source distance/duration, dated presence, and transit/stay provenance. These
+facts are accumulated with the source raster cursor, using boundary intersections
+only where a segment cannot take a safe interior-country fast path. Flight-only
+crossings remain excluded. Unresolved/ocean portions are not reassigned to the
+nearest country. Visits of at least five minutes can upgrade transit to visited;
+dated manual evidence retains its explicit status and provenance.
+Country presence dates bound the contributing source intervals; they do not
+claim an exact border-crossing timestamp. Distance and duration shares are
+geometric apportionments of the source totals, not new GPS measurements.
+
+Source facts leave country raster-cell totals unknown rather than inventing
+them; the canonical statistics pipeline still owns exact coverage totals.
+Per-country reverse documents and compact summary files support country-day
+queries without a scan of all day entries. A replacement journal recovers either
+index direction after interruption. Source revision and boundary dataset version
+identify stale facts, and summaries expose whether source facts are complete.
+This remains derived data; no additional geographic database is introduced.
 
 ## Country grouping policy
 

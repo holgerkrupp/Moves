@@ -1,5 +1,6 @@
 import BackgroundTasks
 import CoreLocation
+import CryptoKit
 import Foundation
 import OSLog
 import SwiftData
@@ -86,6 +87,16 @@ struct ExplorationPreparationCheckpoint: Codable, Equatable, Sendable {
     var pendingDerivedWork = false
     var activeSourceRevision: UInt64?
     var lastDeferralReason: ExplorationPreparationDeferralReason?
+    var sourceReconciliationAfterDayKey: String?
+    var sourceReconciliationAfterDeletedDayKey: String?
+    var sourceReconciliationDeleting = false
+    var sourceReconciliationCompletedAt: Date?
+    var sourceMovesTotal = 0
+    var sourceMovesProcessed = 0
+    var sampledCoordinateCount = 0
+    var rasterBlocksTouched = 0
+    var continuationIndex = 0
+    var lastYieldReason: String?
     var updatedAt = Date.distantPast
 
     private enum CodingKeys: String, CodingKey {
@@ -108,6 +119,9 @@ struct ExplorationPreparationCheckpoint: Codable, Equatable, Sendable {
         case pendingDerivedWork
         case activeSourceRevision
         case lastDeferralReason
+        case sourceReconciliationAfterDayKey, sourceReconciliationAfterDeletedDayKey
+        case sourceReconciliationDeleting, sourceReconciliationCompletedAt
+        case sourceMovesTotal, sourceMovesProcessed, sampledCoordinateCount, rasterBlocksTouched, continuationIndex, lastYieldReason
         case updatedAt
     }
 
@@ -134,6 +148,16 @@ struct ExplorationPreparationCheckpoint: Codable, Equatable, Sendable {
         pendingDerivedWork = try container.decodeIfPresent(Bool.self, forKey: .pendingDerivedWork) ?? false
         activeSourceRevision = try container.decodeIfPresent(UInt64.self, forKey: .activeSourceRevision)
         lastDeferralReason = try container.decodeIfPresent(ExplorationPreparationDeferralReason.self, forKey: .lastDeferralReason)
+        sourceReconciliationAfterDayKey = try container.decodeIfPresent(String.self, forKey: .sourceReconciliationAfterDayKey)
+        sourceReconciliationAfterDeletedDayKey = try container.decodeIfPresent(String.self, forKey: .sourceReconciliationAfterDeletedDayKey)
+        sourceReconciliationDeleting = try container.decodeIfPresent(Bool.self, forKey: .sourceReconciliationDeleting) ?? false
+        sourceReconciliationCompletedAt = try container.decodeIfPresent(Date.self, forKey: .sourceReconciliationCompletedAt)
+        sourceMovesTotal = try container.decodeIfPresent(Int.self, forKey: .sourceMovesTotal) ?? 0
+        sourceMovesProcessed = try container.decodeIfPresent(Int.self, forKey: .sourceMovesProcessed) ?? 0
+        sampledCoordinateCount = try container.decodeIfPresent(Int.self, forKey: .sampledCoordinateCount) ?? 0
+        rasterBlocksTouched = try container.decodeIfPresent(Int.self, forKey: .rasterBlocksTouched) ?? 0
+        continuationIndex = try container.decodeIfPresent(Int.self, forKey: .continuationIndex) ?? 0
+        lastYieldReason = try container.decodeIfPresent(String.self, forKey: .lastYieldReason)
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
     }
 }
@@ -193,15 +217,27 @@ struct ExplorationPreparationBudget: Sendable {
     var deadline: ContinuousClock.Instant?
     /// Time reserved for unwinding and durable checkpoint publication.
     var deadlineSafetyInterval: TimeInterval
+    var maximumCells = 65_536
+    var maximumCoordinates = 2_048
+    var maximumRoutes = 64
+    var maximumAssemblyBlocks = 128
 
     init(
         maximumDays: Int = 1,
         deadline: ContinuousClock.Instant? = nil,
-        deadlineSafetyInterval: TimeInterval = 2
+        deadlineSafetyInterval: TimeInterval = 2,
+        maximumCells: Int = 65_536,
+        maximumCoordinates: Int = 2_048,
+        maximumRoutes: Int = 64,
+        maximumAssemblyBlocks: Int = 128
     ) {
         self.maximumDays = maximumDays
         self.deadline = deadline
         self.deadlineSafetyInterval = max(0, deadlineSafetyInterval)
+        self.maximumCells = max(1, maximumCells)
+        self.maximumCoordinates = max(1, maximumCoordinates)
+        self.maximumRoutes = max(1, maximumRoutes)
+        self.maximumAssemblyBlocks = max(1, maximumAssemblyBlocks)
     }
 
     func check(minimumRemaining: TimeInterval = 0) throws {
@@ -220,25 +256,40 @@ struct ExplorationPreparationResult: Sendable {
     let checkpoint: ExplorationPreparationCheckpoint
 }
 
-private struct ExplorationCoordinate: Sendable {
+struct ExplorationCoordinate: Codable, Equatable, Sendable {
     let latitude: Double
     let longitude: Double
-
-    var clCoordinate: CLLocationCoordinate2D {
-        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-    }
+    init(latitude: Double, longitude: Double) { self.latitude = latitude; self.longitude = longitude }
+    init(_ coordinate: CLLocationCoordinate2D) { self.init(latitude: coordinate.latitude, longitude: coordinate.longitude) }
+    var clCoordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
 }
 
 private struct ExplorationRouteInput: Sendable {
+    let id: UUID
     let layer: ExplorationLayer
+    let start: Date
+    let end: Date
+    let distance: Double
+    let provenance: ExplorationTravelProvenance
+    let minimumDistance: Double
     let coordinates: [ExplorationCoordinate]
+    let nextOffset: Int
+    let complete: Bool
+}
+
+private struct ExplorationVisitInput: Sendable {
+    let coordinate: ExplorationCoordinate
+    let arrival: Date
+    let departure: Date?
+    let provenance: ExplorationTravelProvenance
 }
 
 private struct ExplorationDayInput: Sendable {
     let dayKey: String
     let dayStart: Date
-    let routes: [ExplorationRouteInput]
-    let visits: [ExplorationCoordinate]
+    let sourceRevision: String
+    let routes: [UUID]
+    let visits: [UUID]
 }
 
 enum ExplorationPreparationExecutionContext: Sendable, Equatable {
@@ -285,6 +336,7 @@ actor ExplorationPreparationCheckpointStore {
             root.appendingPathComponent("v1/source-index.pending"),
             root.appendingPathComponent("v1/blocks", isDirectory: true),
             root.appendingPathComponent("v1/derived", isDirectory: true),
+            root.appendingPathComponent("v1/preparation-days", isDirectory: true),
             root.appendingPathComponent("v1/render", isDirectory: true),
             root.appendingPathComponent("v1/work-queue.json"),
             url
@@ -296,53 +348,416 @@ actor ExplorationPreparationCheckpointStore {
 }
 
 @ModelActor
-private actor ExplorationPreparationSourceWorker {
-    func dayCount() throws -> Int {
-        try modelContext.fetchCount(FetchDescriptor<DayTimeline>())
-    }
+actor ExplorationPreparationSourceWorker {
+    func dayCount() throws -> Int { try modelContext.fetchCount(FetchDescriptor<DayTimeline>()) }
 
-    func nextDay(after dayKey: String?) throws -> ExplorationDayInput? {
+    func dayKeys(after dayKey: String?, limit: Int) throws -> [String] {
         var descriptor = FetchDescriptor<DayTimeline>(sortBy: [SortDescriptor(\DayTimeline.dayKey)])
+        descriptor.fetchLimit = max(1, limit)
+        if let dayKey { descriptor.predicate = #Predicate { $0.dayKey > dayKey } }
+        return try modelContext.fetch(descriptor).map(\.dayKey)
+    }
+
+    fileprivate func nextDay(after dayKey: String?) throws -> ExplorationDayInput? {
+        guard let key = try dayKeys(after: dayKey, limit: 1).first else { return nil }
+        return try day(with: key)
+    }
+
+    fileprivate func day(with dayKey: String) throws -> ExplorationDayInput? {
+        var descriptor = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
         descriptor.fetchLimit = 1
-        if let dayKey {
-            descriptor.predicate = #Predicate<DayTimeline> { day in
-                day.dayKey > dayKey
+        guard let day = try modelContext.fetch(descriptor).first else { return nil }
+        let moves = day.moves.sorted { $0.startDate == $1.startDate ? $0.id.uuidString < $1.id.uuidString : $0.startDate < $1.startDate }
+        let places = day.places.sorted { $0.arrivalDate == $1.arrivalDate ? $0.id.uuidString < $1.id.uuidString : $0.arrivalDate < $1.arrivalDate }
+        return ExplorationDayInput(dayKey: dayKey, dayStart: day.dayStart,
+                                   sourceRevision: try revision(dayKey: dayKey, dayStart: day.dayStart, moves: moves, places: places),
+                                   routes: moves.map(\.id), visits: places.map(\.id))
+    }
+
+    func sourceRevision(dayKey: String) throws -> String? { try day(with: dayKey)?.sourceRevision }
+
+    private func revision(dayKey: String, dayStart: Date, moves: [MoveSegment], places: [VisitPlace]) throws -> String {
+        var hash = SHA256()
+        func add(_ value: String) { hash.update(data: Data(value.utf8)); hash.update(data: Data([0])) }
+        func blob(_ data: Data?) throws {
+            guard let data else { add("nil"); return }
+            add(String(data.count))
+            for offset in stride(from: 0, to: data.count, by: 65_536) {
+                try Task.checkCancellation()
+                hash.update(data: data[offset..<min(offset + 65_536, data.count)])
             }
         }
-        guard let day = try modelContext.fetch(descriptor).first else { return nil }
-
-        return try makeInput(from: day)
-    }
-
-    func day(with dayKey: String) throws -> ExplorationDayInput? {
-        let descriptor = FetchDescriptor<DayTimeline>(
-            predicate: #Predicate { $0.dayKey == dayKey }
-        )
-        guard let day = try modelContext.fetch(descriptor).first else { return nil }
-        return try makeInput(from: day)
-    }
-
-    private func makeInput(from day: DayTimeline) throws -> ExplorationDayInput {
-
-        var routes: [ExplorationRouteInput] = []
-        // A route cap silently discarded source history. Days are bounded by
-        // the worker window and raster resource limits instead.
-        routes.reserveCapacity(day.moves.count)
-        for move in day.moves {
+        add("preparation-v2-country-facts"); add(String((try? ExplorationCountryResolver.bundled().datasetVersion) ?? -1)); add(dayKey); add(String(dayStart.timeIntervalSince1970))
+        for reference in moves {
             try Task.checkCancellation()
-            let coordinates = MoveRouteGeometry.rawCoordinates(for: move).map {
-                ExplorationCoordinate(latitude: $0.latitude, longitude: $0.longitude)
+            // Release decoded SwiftData blob properties after each route, rather
+            // than retaining every imported payload through day.moves' inverse.
+            let context = ModelContext(modelContainer)
+            let id = reference.id
+            var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == id })
+            descriptor.fetchLimit = 1
+            guard let move = try context.fetch(descriptor).first else { throw ExplorationPreparationInputError.sourceChanged }
+            add(move.id.uuidString); add(move.transportMode.rawValue)
+            add(String(move.startDate.timeIntervalSince1970)); add(String(move.endDate.timeIntervalSince1970)); add(String(move.distanceMeters))
+            for point in [move.startPlace, move.endPlace] { add(point.map { "\($0.latitude),\($0.longitude)" } ?? "nil") }
+            try blob(move.importedRouteData); try blob(move.reconstructionAnchorsData)
+            var offset = 0
+            while true {
+                let batch = try samples(moveID: move.id, offset: offset, limit: 512, onlyTracks: false, context: context)
+                for sample in batch { add("\(sample.timestamp.timeIntervalSince1970),\(sample.latitude),\(sample.longitude),\(sample.sourceRawValue)") }
+                offset += batch.count
+                if batch.count < 512 { break }
+                try Task.checkCancellation()
             }
-            guard !coordinates.isEmpty else { continue }
-            let layer: ExplorationLayer = move.transportMode == .plane ? .flight : .ground
-            routes.append(ExplorationRouteInput(layer: layer, coordinates: coordinates))
         }
-
-        let visits = day.places.map {
-            ExplorationCoordinate(latitude: $0.latitude, longitude: $0.longitude)
+        for place in places {
+            add("\(place.id),\(place.latitude),\(place.longitude),\(place.arrivalDate.timeIntervalSince1970),\(place.departureDate?.timeIntervalSince1970 ?? -1),\(place.provenanceRawValue ?? "moves")")
         }
-        return ExplorationDayInput(dayKey: day.dayKey, dayStart: day.dayStart, routes: routes, visits: visits)
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
+
+    private func samples(moveID: UUID, offset: Int, limit: Int, onlyTracks: Bool, context: ModelContext? = nil) throws -> [LocationSample] {
+        var descriptor = FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.moveSegment?.id == moveID },
+            sortBy: [SortDescriptor(\LocationSample.timestamp), SortDescriptor(\LocationSample.dedupeKey)]
+        )
+        if onlyTracks {
+            descriptor.predicate = #Predicate { $0.moveSegment?.id == moveID &&
+                ($0.sourceRawValue == "routeTracking" || $0.sourceRawValue == "watchRouteTracking" ||
+                 $0.sourceRawValue == "healthWorkoutRoute" || $0.sourceRawValue == "fileRouteImport") }
+        }
+        descriptor.fetchOffset = offset; descriptor.fetchLimit = max(1, limit)
+        return try (context ?? modelContext).fetch(descriptor)
+    }
+
+    fileprivate func route(id: UUID, offset: Int, limit: Int) throws -> ExplorationRouteInput? {
+        let context = ModelContext(modelContainer)
+        var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == id }); descriptor.fetchLimit = 1
+        guard let move = try context.fetch(descriptor).first else { return nil }
+        let track = try samples(moveID: id, offset: 0, limit: 1, onlyTracks: true, context: context).first
+        var healthDescriptor = FetchDescriptor<LocationSample>(predicate: #Predicate { $0.moveSegment?.id == id && $0.sourceRawValue == "healthWorkoutRoute" })
+        healthDescriptor.fetchLimit = 1
+        let health = try context.fetch(healthDescriptor).first != nil
+        let provenance: ExplorationTravelProvenance = move.importedRouteData != nil || track?.source == .fileRouteImport ? .imported : .recorded
+        let points: [ExplorationCoordinate], next: Int, complete: Bool
+        let importedReader = try move.importedRouteData.map(ExplorationCompactRouteReader.init(data:))
+        if let reader = importedReader, reader.count > 1 {
+            let end = min(reader.count, offset + limit)
+            points = try (offset..<end).map { try reader.coordinate(at: $0) }
+            next = end; complete = end == reader.count
+        } else if track == nil, let data = move.reconstructionAnchorsData {
+            let chunk = try ExplorationJSONRouteReader.chunk(data: data, offset: offset, maximum: limit)
+            points = chunk.points; next = chunk.next; complete = chunk.complete
+        } else {
+            // Prefix/suffix endpoint observations mirror MoveRouteGeometry. Health
+            // route geometry uses only its recorded track, with no inferred join.
+            let prefix = health ? nil : move.startPlace.map { ExplorationCoordinate($0.coordinate) }
+            let suffix = health ? nil : move.endPlace.map { ExplorationCoordinate($0.coordinate) }
+            let sampleOffset = max(0, offset - (prefix == nil ? 0 : 1))
+            let fetched = try samples(moveID: id, offset: sampleOffset, limit: limit, onlyTracks: track != nil, context: context)
+            var values: [ExplorationCoordinate] = []
+            if offset == 0, let prefix { values.append(prefix) }
+            values.append(contentsOf: fetched.map { ExplorationCoordinate($0.coordinate) })
+            if fetched.count < limit, let suffix { values.append(suffix) }
+            points = values; next = offset + values.count; complete = fetched.count < limit
+        }
+        return ExplorationRouteInput(id: id, layer: move.transportMode == .plane ? .flight : .ground,
+            start: move.startDate, end: move.endDate, distance: move.distanceMeters, provenance: provenance,
+            minimumDistance: health ? 0 : 6, coordinates: points, nextOffset: next, complete: complete)
+    }
+
+    fileprivate func visit(id: UUID) throws -> ExplorationVisitInput? {
+        var descriptor = FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.id == id }); descriptor.fetchLimit = 1
+        guard let place = try modelContext.fetch(descriptor).first else { return nil }
+        return ExplorationVisitInput(coordinate: .init(place.coordinate), arrival: place.arrivalDate, departure: place.departureDate,
+                                     provenance: place.provenance == .applePhotos ? .imported : .recorded)
+    }
+}
+
+/// Random-access reader for the existing binary-plist imported-route envelope.
+/// Only coordinate dictionaries requested by this slice are decoded; the payload
+/// never becomes a second, whole-route array of points or CLLocation objects.
+struct ExplorationCompactRouteReader {
+    let data: Data
+    private(set) var count: Int
+    private let referenceWidth: Int
+    private let offsetWidth: Int
+    private let tableOffset: Int
+    private let objectCount: Int
+    private var pointsOffset: Int
+
+    init(data: Data) throws {
+        guard data.count >= 40, data.prefix(8) == Data("bplist00".utf8) else { throw ExplorationPreparationInputError.invalidGeometry }
+        let trailer = data.count - 32
+        let offsetWidth = Int(data[trailer + 6]), referenceWidth = Int(data[trailer + 7])
+        guard (1...8).contains(offsetWidth), (1...8).contains(referenceWidth) else { throw ExplorationPreparationInputError.invalidGeometry }
+        let objectCount = try Self.integer(data, at: trailer + 8, width: 8)
+        let top = try Self.integer(data, at: trailer + 16, width: 8)
+        let table = try Self.integer(data, at: trailer + 24, width: 8)
+        guard objectCount > 0, top < objectCount, table >= 8,
+              objectCount <= (trailer - table) / offsetWidth else { throw ExplorationPreparationInputError.invalidGeometry }
+        self.data = data; self.offsetWidth = offsetWidth; self.referenceWidth = referenceWidth
+        self.tableOffset = table; self.objectCount = objectCount
+        // Initialize the stored fields before helpers inspect the object table.
+        self.pointsOffset = 0; self.count = 0
+        let root = try objectOffset(top)
+        guard let pointsID = try dictionaryValue(root, key: "points"),
+              let versionID = try dictionaryValue(root, key: "version"),
+              try numeric(try objectOffset(versionID)) == 1 else { throw ExplorationPreparationInputError.invalidGeometry }
+        let array = try objectOffset(pointsID)
+        guard data[array] >> 4 == 0xA else { throw ExplorationPreparationInputError.invalidGeometry }
+        let info = try length(at: array)
+        guard info.count <= (table - info.offset) / referenceWidth else { throw ExplorationPreparationInputError.invalidGeometry }
+        self.pointsOffset = info.offset
+        self.count = info.count
+    }
+
+    private init(data: Data, count: Int, referenceWidth: Int, offsetWidth: Int, tableOffset: Int, objectCount: Int, pointsOffset: Int) {
+        self.data = data; self.count = count; self.referenceWidth = referenceWidth; self.offsetWidth = offsetWidth
+        self.tableOffset = tableOffset; self.objectCount = objectCount; self.pointsOffset = pointsOffset
+    }
+
+    func coordinate(at index: Int) throws -> ExplorationCoordinate {
+        guard (0..<count).contains(index) else { throw ExplorationPreparationInputError.invalidGeometry }
+        let id = try Self.integer(data, at: pointsOffset + index * referenceWidth, width: referenceWidth)
+        let object = try objectOffset(id)
+        guard let latID = try dictionaryValue(object, key: "latitude"),
+              let lonID = try dictionaryValue(object, key: "longitude") else { throw ExplorationPreparationInputError.invalidGeometry }
+        return ExplorationCoordinate(latitude: try numeric(try objectOffset(latID)), longitude: try numeric(try objectOffset(lonID)))
+    }
+
+    private func objectOffset(_ id: Int) throws -> Int {
+        guard (0..<objectCount).contains(id) else { throw ExplorationPreparationInputError.invalidGeometry }
+        let offset = try Self.integer(data, at: tableOffset + id * offsetWidth, width: offsetWidth)
+        guard offset >= 8, offset < tableOffset else { throw ExplorationPreparationInputError.invalidGeometry }
+        return offset
+    }
+
+    private func length(at offset: Int) throws -> (count: Int, offset: Int) {
+        let short = Int(data[offset] & 15)
+        if short < 15 { return (short, offset + 1) }
+        guard offset + 1 < tableOffset, data[offset + 1] >> 4 == 1,
+              data[offset + 1] & 15 <= 3 else { throw ExplorationPreparationInputError.invalidGeometry }
+        let width = 1 << Int(data[offset + 1] & 15)
+        return (try Self.integer(data, at: offset + 2, width: width), offset + 2 + width)
+    }
+
+    private func dictionaryValue(_ offset: Int, key: String) throws -> Int? {
+        guard data[offset] >> 4 == 0xD else { throw ExplorationPreparationInputError.invalidGeometry }
+        let info = try length(at: offset)
+        guard info.count <= (tableOffset - info.offset) / (2 * referenceWidth) else { throw ExplorationPreparationInputError.invalidGeometry }
+        for index in 0..<info.count {
+            let keyID = try Self.integer(data, at: info.offset + index * referenceWidth, width: referenceWidth)
+            if try string(try objectOffset(keyID)) == key {
+                return try Self.integer(data, at: info.offset + (index + info.count) * referenceWidth, width: referenceWidth)
+            }
+        }
+        return nil
+    }
+
+    private func string(_ offset: Int) throws -> String {
+        let marker = data[offset] >> 4
+        guard marker == 5 || marker == 6 else { throw ExplorationPreparationInputError.invalidGeometry }
+        let info = try length(at: offset), width = marker == 5 ? 1 : 2
+        guard info.count <= (tableOffset - info.offset) / width,
+              let result = String(data: Data(data[info.offset..<info.offset + info.count * width]), encoding: marker == 5 ? .ascii : .utf16BigEndian) else {
+            throw ExplorationPreparationInputError.invalidGeometry
+        }
+        return result
+    }
+
+    private func numeric(_ offset: Int) throws -> Double {
+        let marker = data[offset] >> 4, exponent = Int(data[offset] & 15)
+        guard exponent <= 3 else { throw ExplorationPreparationInputError.invalidGeometry }
+        let width = 1 << exponent
+        let bits = try Self.unsigned(data, at: offset + 1, width: width)
+        if marker == 1 { return Double(Int64(bitPattern: bits)) }
+        if marker == 2, width == 8 { return Double(bitPattern: bits) }
+        if marker == 2, width == 4 { return Double(Float(bitPattern: UInt32(bits))) }
+        throw ExplorationPreparationInputError.invalidGeometry
+    }
+
+    private static func unsigned(_ data: Data, at offset: Int, width: Int) throws -> UInt64 {
+        guard offset >= 0, (1...8).contains(width), offset <= data.count - width else { throw ExplorationPreparationInputError.invalidGeometry }
+        var result: UInt64 = 0
+        for index in offset..<offset + width { result = result << 8 | UInt64(data[index]) }
+        return result
+    }
+    private static func integer(_ data: Data, at offset: Int, width: Int) throws -> Int {
+        let value = try unsigned(data, at: offset, width: width)
+        guard value <= Int.max else { throw ExplorationPreparationInputError.invalidGeometry }
+        return Int(value)
+    }
+}
+
+private enum ExplorationJSONRouteReader {
+    static func chunk(data: Data, offset: Int, maximum: Int) throws -> (points: [ExplorationCoordinate], next: Int, complete: Bool) {
+        var index = max(0, offset), points: [ExplorationCoordinate] = []
+        while index < data.count, points.count < maximum {
+            let byte = data[index]
+            if byte == 93 { return (points, index + 1, true) }
+            if byte == 91 || byte == 44 || byte == 32 || byte == 10 || byte == 13 || byte == 9 { index += 1; continue }
+            guard byte == 123 else { throw ExplorationPreparationInputError.invalidGeometry }
+            let start = index
+            while index < data.count, data[index] != 125 { index += 1 }
+            guard index < data.count else { throw ExplorationPreparationInputError.invalidGeometry }
+            index += 1
+            points.append(try JSONDecoder().decode(ExplorationCoordinate.self, from: Data(data[start..<index])))
+        }
+        return (points, index, index == data.count)
+    }
+}
+
+enum ExplorationPreparationInputError: Error { case invalidGeometry, sourceChanged }
+
+private struct ExplorationRasterStagingState: Codable {
+    var cursor: ExplorationRouteDayCursor
+    let shardRevision: UInt64
+    var facts = ExplorationCountrySourceFacts()
+    var coordinateOffset = 0
+    var coordinates: [ExplorationCoordinate] = []
+    var coordinateIndex = 0
+    var nextOffset = 0
+    var chunkComplete = false
+    var routeStarted = false
+    var previous: ExplorationCoordinate?
+    var coordinateCount = 0
+    var continuationIndex = 0
+    var publicationComplete = false
+    var visitRow = 0
+    var visitColumn = 0
+    var assemblyBlockIndex = 0
+    var assemblyByteOffset: UInt64 = 0
+    var assemblyChecksum = ExplorationShardChecksum()
+
+    mutating func finishRoute() {
+        cursor.finishRoute(); coordinateOffset = 0; coordinates = []; coordinateIndex = 0
+        nextOffset = 0; chunkComplete = false; routeStarted = false; previous = nil
+    }
+}
+
+/// Private per-day output owned by the existing preparation cursor. Block writes
+/// precede cursor writes: interruption can replay an OR operation, never skip it.
+private final class ExplorationRasterStaging {
+    let directory: URL
+    private var buffers: [FogBlockID: [ExplorationLayer: FogBitmapBlock]] = [:]
+    init(rootURL: URL, dayKey: String) {
+        directory = rootURL.appendingPathComponent("v1/preparation-days/\(dayKey)", isDirectory: true)
+    }
+    var stateURL: URL { directory.appendingPathComponent("state.json") }
+    var finalURL: URL { directory.appendingPathComponent("complete.exploration") }
+    private var assemblyURL: URL { directory.appendingPathComponent("assembly.partial") }
+    func load(sourceRevision: String, revision: UInt64, dayKey: String) throws -> ExplorationRasterStagingState {
+        if FileManager.default.fileExists(atPath: stateURL.path) {
+            let state = try JSONDecoder().decode(ExplorationRasterStagingState.self, from: ExplorationFileStorage.readData(from: stateURL))
+            if state.cursor.sourceRevision == sourceRevision { return state }
+            try FileManager.default.removeItem(at: directory)
+        }
+        return ExplorationRasterStagingState(cursor: .init(dayKey: dayKey, sourceRevision: sourceRevision), shardRevision: revision)
+    }
+    func save(_ state: ExplorationRasterStagingState) throws {
+        try flush()
+        try ExplorationFileStorage.writeAtomically(try JSONEncoder().encode(state), to: stateURL)
+    }
+    func set(_ cell: FogCell, layer: ExplorationLayer) throws {
+        let address = try FogRasterV1.address(for: cell)
+        if buffers[address.block] == nil {
+            if buffers.count >= 64 { try flush() }
+            let url = blockURL(address.block)
+            if FileManager.default.fileExists(atPath: url.path), let block = try ExplorationShardCodec.read(from: url).blocks.first {
+                buffers[address.block] = Dictionary(uniqueKeysWithValues: block.layers.map { ($0.layer, $0.bitmap) })
+            } else { buffers[address.block] = [:] }
+        }
+        var bitmap = try buffers[address.block]?[layer] ?? FogBitmapBlock()
+        bitmap.set(x: Int(address.localCellX), y: Int(address.localCellY))
+        buffers[address.block, default: [:]][layer] = bitmap
+    }
+    func flush() throws {
+        for (id, layers) in buffers {
+            let block = ExplorationShardBlock(id: id, layers: layers.map { .init(layer: $0.key, bitmap: $0.value) })
+            try ExplorationShardCodec.write(.init(sourceID: "private-staging", revision: 0, blocks: [block]), to: blockURL(id))
+        }
+        buffers.removeAll(keepingCapacity: true)
+    }
+    func blockIDs() throws -> [FogBlockID] {
+        let path = directory.appendingPathComponent("blocks", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: path.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: path, includingPropertiesForKeys: nil).compactMap { file in
+            let parts = file.lastPathComponent.split(separator: "-")
+            guard parts.count == 2, let x = UInt32(parts[0]), let y = UInt32(parts[1]) else { return nil }
+            return FogBlockID(x: x, y: y)
+        }.sorted()
+    }
+    /// The final canonical file is assembled through the same day cursor. Bytes
+    /// written after its committed offset are discarded on resume, making a
+    /// crash between file synchronization and cursor replacement replayable.
+    func shard(input: ExplorationDayInput, state: inout ExplorationRasterStagingState,
+               budget: ExplorationPreparationBudget) throws -> ExplorationShard? {
+        if FileManager.default.fileExists(atPath: finalURL.path) { return try ExplorationShardCodec.read(from: finalURL) }
+        let ids = try blockIDs()
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        if !manager.fileExists(atPath: assemblyURL.path) {
+            manager.createFile(atPath: assemblyURL.path, contents: nil)
+            try ExplorationFileStorage.applyProtection(to: assemblyURL)
+            state.assemblyBlockIndex = 0; state.assemblyByteOffset = 0; state.assemblyChecksum = .init()
+        }
+        let handle = try FileHandle(forUpdating: assemblyURL)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        if size < state.assemblyByteOffset || state.assemblyBlockIndex > ids.count {
+            // Corrupt/truncated disposable assembly does not discard the already
+            // completed raster; rebuild only the final file from private blocks.
+            state.assemblyBlockIndex = 0; state.assemblyByteOffset = 0; state.assemblyChecksum = .init()
+        }
+        try handle.truncate(atOffset: state.assemblyByteOffset)
+        try handle.seek(toOffset: state.assemblyByteOffset)
+        func append(_ bytes: Data, state: inout ExplorationRasterStagingState) throws {
+            try handle.write(contentsOf: bytes)
+            state.assemblyChecksum.update(bytes)
+            state.assemblyByteOffset += UInt64(bytes.count)
+        }
+        do {
+            if state.assemblyByteOffset == 0 {
+                try append(ExplorationShardCodec.header(sourceID: "day:\(input.dayKey)", revision: state.shardRevision,
+                    logicalStart: input.dayStart, logicalEnd: Calendar.current.date(byAdding: .day, value: 1, to: input.dayStart),
+                    blockCount: ids.count), state: &state)
+            }
+            let stopIndex = min(ids.count, state.assemblyBlockIndex + budget.maximumAssemblyBlocks)
+            let stopTime = ContinuousClock.now.advanced(by: .seconds(5))
+            while state.assemblyBlockIndex < stopIndex, ContinuousClock.now < stopTime {
+                try budget.check()
+                guard let block = try ExplorationShardCodec.read(from: blockURL(ids[state.assemblyBlockIndex])).blocks.first else {
+                    throw ExplorationShardError.truncated
+                }
+                try append(ExplorationShardCodec.blockBytes(block), state: &state)
+                state.assemblyBlockIndex += 1
+            }
+            try handle.synchronize()
+            try save(state)
+            guard state.assemblyBlockIndex == ids.count else { return nil }
+            try budget.check()
+            try handle.write(contentsOf: ExplorationShardCodec.checksumTrailer(state.assemblyChecksum))
+            try handle.synchronize(); try handle.close()
+            try manager.moveItem(at: assemblyURL, to: finalURL)
+            try ExplorationFileStorage.applyProtection(to: finalURL)
+            return try ExplorationShardCodec.read(from: finalURL)
+        } catch {
+            // Committed offsets include only complete records. A short failed
+            // write is truncated when this exact cursor is opened again.
+            try? handle.synchronize()
+            try save(state)
+            throw error
+        }
+    }
+    func removeOutput() throws {
+        for path in [directory.appendingPathComponent("blocks", isDirectory: true), finalURL, assemblyURL]
+            where FileManager.default.fileExists(atPath: path.path) {
+            try FileManager.default.removeItem(at: path)
+        }
+        buffers.removeAll()
+    }
+    private func blockURL(_ id: FogBlockID) -> URL { directory.appendingPathComponent("blocks/\(id.x)-\(id.y)") }
 }
 
 enum ExplorationPreparation {
@@ -401,20 +816,21 @@ enum ExplorationPreparation {
             await coordinator.release()
             return result
         } catch {
+            let errorQueue = await ExplorationWorkQueue.forRoot(rootURL)
             let failureContext = await diagnostics.failureContext()
             await diagnostics.fail(error.localizedDescription)
             if let itemID = failureContext.itemID {
                 if let deferral = error as? ExplorationPreparationDeferralError {
-                    try? await ExplorationWorkQueue.shared.deferForResource(
+                    try? await errorQueue.deferForResource(
                         itemID,
                         reason: deferral.reason.rawValue
                     )
                 } else if error is CancellationError {
-                    try? await ExplorationWorkQueue.shared.deferAfterCancellation(itemID)
+                    try? await errorQueue.deferAfterCancellation(itemID)
                 } else if error is ProtectedDataUnavailableError {
-                    try? await ExplorationWorkQueue.shared.deferForProtectedData(itemID, error: "Protected Exploration file unavailable")
+                    try? await errorQueue.deferForProtectedData(itemID, error: "Protected Exploration file unavailable")
                 } else {
-                    try? await ExplorationWorkQueue.shared.retry(itemID, error: error.localizedDescription)
+                    try? await errorQueue.retry(itemID, error: error.localizedDescription)
                 }
             }
             if let deferral = error as? ExplorationPreparationDeferralError {
@@ -429,12 +845,9 @@ enum ExplorationPreparation {
             } else if failureContext.itemID == nil,
                let dayKey = failureContext.dayKey,
                failureContext.lane == ExplorationWorkLane.historical.title {
-                try? await ExplorationWorkQueue.shared.enqueue(dayKeys: [dayKey], lane: .historical)
+                try? await errorQueue.enqueue(dayKeys: [dayKey], lane: .historical)
                 var checkpoint = (try? await ExplorationPreparationCheckpointStore(rootURL: rootURL).load())
                     ?? ExplorationPreparationCheckpoint()
-                if checkpoint.nextDayKey == nil || checkpoint.nextDayKey! < dayKey {
-                    checkpoint.nextDayKey = dayKey
-                }
                 checkpoint.readiness = .partiallyReady
                 checkpoint.lastDeferralReason = nil
                 checkpoint.isProcessing = false
@@ -499,7 +912,7 @@ enum ExplorationPreparation {
         await diagnostics.finish(stage: "source-fetch")
         checkpoint.completedStageUnits = 1
         checkpoint.updatedAt = .now
-        checkpoint.totalDayCount = max(checkpoint.totalDayCount ?? 0, currentDayCount)
+        checkpoint.totalDayCount = currentDayCount
         checkpoint.processedDayCount = max(checkpoint.processedDayCount, checkpoint.preparedShardCount)
         UserDefaults.standard.set(
             max(0, currentDayCount - checkpoint.processedDayCount),
@@ -514,7 +927,11 @@ enum ExplorationPreparation {
         checkpoint.updatedAt = now
         try await checkpointStore.save(checkpoint)
 
-        let workQueue = ExplorationWorkQueue.shared
+        let reconciliationPending = try await ExplorationSourceReconciliation.reconcileSlice(
+            worker: sourceWorker, rootURL: rootURL, checkpoint: &checkpoint, maximumDays: 1, deadline: budget.deadline
+        )
+        try await checkpointStore.save(checkpoint)
+        let workQueue = await ExplorationWorkQueue.forRoot(rootURL)
         await diagnostics.start(stage: "route-input")
         try budget.check(minimumRemaining: 1)
         let shouldAdvanceHistorical = try await workQueue.shouldAdvanceHistoricalCursor()
@@ -525,75 +942,31 @@ enum ExplorationPreparation {
         }
 
         let input: ExplorationDayInput
-        let isQueuedWork: Bool
+        let isQueuedWork = !claimedWork.isEmpty
         if let queued = claimedWork.first {
-            try budget.check(minimumRemaining: 1)
-            if let queuedInput = try await sourceWorker.day(with: queued.dayKey) {
-                try budget.check(minimumRemaining: 1)
-                input = queuedInput
-                isQueuedWork = true
+            if let value = try await sourceWorker.day(with: queued.dayKey) {
+                input = value
             } else {
-                try await workQueue.complete(queued.id)
-                claimedWorkID = nil
-                await diagnostics.clearWork()
-                try budget.check(minimumRemaining: 1)
-                guard let historicalInput = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) else {
-                    let outstanding = try await workQueue.snapshot()
-                    try await workQueue.recordHistoricalCursorProgress()
-                    let hasOutstandingWork = outstanding.queuedCount + outstanding.delayedCount + outstanding.processingCount > 0
-                    checkpoint.readiness = hasOutstandingWork
-                        ? .partiallyReady
-                        : (checkpoint.processedDayCount == 0 ? .notStarted : .ready)
-                    checkpoint.activeStage = .checkpointCommit
-                    checkpoint.completedStageUnits = 0
-                    checkpoint.totalStageUnits = 1
-                    checkpoint.isProcessing = false
-                    checkpoint.processingLeaseUntil = nil
-                    checkpoint.updatedAt = .now
-                    try await checkpointStore.save(checkpoint)
-                    checkpoint.activeStage = .idle
-                    checkpoint.activeDayKey = nil
-                    checkpoint.activeLane = nil
-                    checkpoint.completedStageUnits = 0
-                    checkpoint.totalStageUnits = nil
-                    checkpoint.pendingDerivedWork = false
-                    checkpoint.activeSourceRevision = nil
-                    checkpoint.updatedAt = .now
-                    try await checkpointStore.save(checkpoint)
-                    return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
-                }
-                input = historicalInput
-                isQueuedWork = false
+                // A deleted final day is still a replaceable contribution. Publish
+                // its empty tombstone so stale explored cells and country facts go.
+                let old = try await ExplorationShardFileStore(rootURL: rootURL).read(sourceID: "day:\(queued.dayKey)")
+                input = ExplorationDayInput(dayKey: queued.dayKey, dayStart: old?.logicalStart ?? .distantPast,
+                                            sourceRevision: "deleted", routes: [], visits: [])
             }
+        } else if let value = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) {
+            input = value
         } else {
-            try budget.check(minimumRemaining: 1)
-            guard let historicalInput = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) else {
-                let outstanding = try await workQueue.snapshot()
-                try await workQueue.recordHistoricalCursorProgress()
-                let hasOutstandingWork = outstanding.queuedCount + outstanding.delayedCount + outstanding.processingCount > 0
-                checkpoint.readiness = hasOutstandingWork
-                    ? .partiallyReady
-                    : (checkpoint.processedDayCount == 0 ? .notStarted : .ready)
-                checkpoint.activeStage = .checkpointCommit
-                checkpoint.completedStageUnits = 0
-                checkpoint.totalStageUnits = 1
-                checkpoint.isProcessing = false
-                checkpoint.processingLeaseUntil = nil
-                checkpoint.updatedAt = .now
-                try await checkpointStore.save(checkpoint)
-                checkpoint.activeStage = .idle
-                checkpoint.activeDayKey = nil
-                checkpoint.activeLane = nil
-                checkpoint.completedStageUnits = 0
-                checkpoint.totalStageUnits = nil
-                checkpoint.pendingDerivedWork = false
-                checkpoint.activeSourceRevision = nil
-                checkpoint.updatedAt = .now
-                try await checkpointStore.save(checkpoint)
-                return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
-            }
-            input = historicalInput
-            isQueuedWork = false
+            let outstanding = try await workQueue.snapshot()
+            try await workQueue.recordHistoricalCursorProgress()
+            let hasOutstanding = outstanding.queuedCount + outstanding.delayedCount + outstanding.processingCount > 0
+            checkpoint.readiness = hasOutstanding || reconciliationPending ? .partiallyReady :
+                (checkpoint.processedDayCount == 0 ? .notStarted : .ready)
+            checkpoint.isProcessing = false; checkpoint.processingLeaseUntil = nil
+            checkpoint.activeStage = .idle; checkpoint.activeDayKey = nil; checkpoint.activeLane = nil
+            checkpoint.pendingDerivedWork = reconciliationPending
+            checkpoint.updatedAt = .now
+            try await checkpointStore.save(checkpoint)
+            return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
         }
 
         try budget.check(minimumRemaining: 1)
@@ -611,37 +984,6 @@ enum ExplorationPreparation {
             lane: isQueuedWork ? claimedWork.first?.lane.title : ExplorationWorkLane.historical.title
         )
 
-        if input.routes.isEmpty && input.visits.isEmpty && !isQueuedWork {
-            // Quiet days still advance the durable cursor. Otherwise the first
-            // empty DayTimeline would stop historical preparation permanently.
-            checkpoint.nextDayKey = input.dayKey
-            checkpoint.processedThroughDayKey = input.dayKey
-            if checkpoint.processedHistoricalDayKeys.insert(input.dayKey).inserted {
-                checkpoint.processedDayCount += 1
-                UserDefaults.standard.set(Date.now, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceAt")
-                UserDefaults.standard.set(input.dayKey, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceDay")
-            }
-            try await workQueue.recordHistoricalCursorProgress()
-            checkpoint.successfulRuntime += max(0, Date.now.timeIntervalSince(startedWorkAt))
-            checkpoint.activeStage = .checkpointCommit
-            checkpoint.completedStageUnits = 0
-            checkpoint.totalStageUnits = 1
-            checkpoint.updatedAt = .now
-            checkpoint.readiness = .partiallyReady
-            checkpoint.isProcessing = false
-            checkpoint.processingLeaseUntil = nil
-            checkpoint.updatedAt = .now
-            try await checkpointStore.save(checkpoint)
-            checkpoint.activeStage = .idle
-            checkpoint.activeDayKey = nil
-            checkpoint.activeLane = nil
-            checkpoint.completedStageUnits = 1
-            checkpoint.pendingDerivedWork = false
-            checkpoint.lastDeferralReason = nil
-            checkpoint.updatedAt = .now
-            try await checkpointStore.save(checkpoint)
-            return ExplorationPreparationResult(daysProcessed: 1, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
-        }
         try budget.check(minimumRemaining: 1)
         try ExplorationPreparationResourceGate.check(context: executionContext)
         let sources = ExplorationShardFileStore(rootURL: rootURL)
@@ -649,40 +991,56 @@ enum ExplorationPreparation {
         let cache = ExplorationMergedCache(rootURL: rootURL, shardStore: sources)
         try budget.check(minimumRemaining: 1)
         let pendingShard = try await cache.pendingPreparationShard(sourceID: sourceID)
-        checkpoint.activeStage = pendingShard == nil ? .raster : .mergedCache
-        checkpoint.completedStageUnits = 0
-        checkpoint.totalStageUnits = pendingShard == nil ? 1 : nil
+        let publishedShard = try await sources.read(sourceID: sourceID)
+        let previousRevision = publishedShard?.revision ?? 0
+        let staging = ExplorationRasterStaging(rootURL: rootURL, dayKey: input.dayKey)
+        var state = try staging.load(sourceRevision: input.sourceRevision,
+                                     revision: max(previousRevision, pendingShard?.revision ?? 0) + 1, dayKey: input.dayKey)
+        if state.publicationComplete, publishedShard?.revision != state.shardRevision {
+            try staging.removeOutput()
+            state = ExplorationRasterStagingState(cursor: .init(dayKey: input.dayKey, sourceRevision: input.sourceRevision),
+                                                  shardRevision: max(previousRevision, pendingShard?.revision ?? 0) + 1)
+        }
+        checkpoint.activeStage = .raster
         checkpoint.pendingDerivedWork = true
-        checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
+        checkpoint.sourceMovesTotal = input.routes.count
+        checkpoint.sourceMovesProcessed = state.cursor.routeIndex
         checkpoint.updatedAt = .now
         try await checkpointStore.save(checkpoint)
-        await diagnostics.start(
-            stage: pendingShard == nil ? "raster" : "merged-cache",
-            dayKey: input.dayKey,
-            routeCount: input.routes.count
-        )
+        await diagnostics.start(stage: "raster", dayKey: input.dayKey, routeCount: input.routes.count)
+        let complete = try await prepareRaster(input: input, worker: sourceWorker, staging: staging, state: &state, budget: budget)
+        checkpoint.sourceMovesProcessed = state.cursor.routeIndex
+        checkpoint.sampledCoordinateCount = state.coordinateCount
+        checkpoint.rasterBlocksTouched = state.publicationComplete ? (publishedShard?.blocks.count ?? 0) : try staging.blockIDs().count
+        checkpoint.continuationIndex = state.continuationIndex
+        if !complete {
+            checkpoint.lastYieldReason = "slice budget"
+            checkpoint.readiness = .partiallyReady
+            checkpoint.isProcessing = false; checkpoint.processingLeaseUntil = nil
+            checkpoint.updatedAt = .now
+            if let claimedWorkID { try await workQueue.continueLater(claimedWorkID) }
+            try await checkpointStore.save(checkpoint)
+            return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
+        }
         let shard: ExplorationShard
-        if let pendingShard {
-            shard = pendingShard
-        } else {
-            try budget.check(minimumRemaining: 1)
-            let previousRevision = try await sources.read(sourceID: sourceID)?.revision ?? 0
-            try budget.check(minimumRemaining: 1)
-            let rasterTask = Task.detached(priority: .utility) {
-                try ExplorationPerformance.measure("shard generation") {
-                    try makeShard(from: input, revision: previousRevision + 1, budget: budget)
-                }
-            }
-            shard = try await withTaskCancellationHandler {
-                try await rasterTask.value
-            } onCancel: {
-                rasterTask.cancel()
-            }
+        if state.publicationComplete, let publishedShard { shard = publishedShard }
+        else if let assembled = try staging.shard(input: input, state: &state, budget: budget) { shard = assembled }
+        else {
+            checkpoint.lastYieldReason = "shard assembly"
+            checkpoint.readiness = .partiallyReady
+            checkpoint.isProcessing = false; checkpoint.processingLeaseUntil = nil
+            checkpoint.continuationIndex = state.continuationIndex
+            checkpoint.updatedAt = .now
+            if let claimedWorkID { try await workQueue.continueLater(claimedWorkID) }
+            try await checkpointStore.save(checkpoint)
+            return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
         }
-        try budget.check(minimumRemaining: 1)
-        if pendingShard == nil {
-            await diagnostics.finish(stage: "raster", dayKey: input.dayKey, routeCount: input.routes.count)
-        }
+        // Never combine staged geometry from one source revision with a newer
+        // authoritative save. Use a fresh context after final assembly too.
+        let revisionWorker = ExplorationPreparationSourceWorker(modelContainer: modelContainer)
+        let currentRevision = try await revisionWorker.sourceRevision(dayKey: input.dayKey) ?? "deleted"
+        guard currentRevision == input.sourceRevision else { throw ExplorationPreparationInputError.sourceChanged }
+        await diagnostics.finish(stage: "raster", dayKey: input.dayKey, routeCount: input.routes.count)
         checkpoint.activeSourceRevision = shard.revision
         checkpoint.activeStage = .mergedCache
         checkpoint.completedStageUnits = 0
@@ -690,10 +1048,10 @@ enum ExplorationPreparation {
         checkpoint.processingLeaseUntil = Date.now.addingTimeInterval(15 * 60)
         checkpoint.updatedAt = .now
         try await checkpointStore.save(checkpoint)
-        if pendingShard == nil {
-            await diagnostics.start(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
-        }
-        try await cache.replaceShard(shard, updateCountryPresence: false, deadline: budget.deadline)
+        await diagnostics.start(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
+        // Always use the cache's durable publication journal, including foreground slices.
+        let publicationDeadline = budget.deadline ?? ContinuousClock.now.advanced(by: .seconds(30))
+        try await cache.replaceShard(shard, updateCountryPresence: false, deadline: publicationDeadline)
         try budget.check(minimumRemaining: 1)
         await diagnostics.finish(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
         checkpoint.completedStageUnits = 1
@@ -706,12 +1064,14 @@ enum ExplorationPreparation {
         // source unit. This is deliberately one-shard work and does not scan
         // the rest of the history from the preparation slice.
         await diagnostics.start(stage: "country-day-index", dayKey: input.dayKey, routeCount: input.routes.count)
-        try await ExplorationCountryPresenceIndexStore(rootURL: rootURL).update(with: shard, deadline: budget.deadline)
+        try await ExplorationCountryPresenceIndexStore(rootURL: rootURL).update(with: shard, sourceFacts: state.facts, deadline: budget.deadline)
         try budget.check(minimumRemaining: 1)
-        if budget.deadline != nil {
-            try await cache.markCountryPresenceComplete(sourceID: sourceID, revision: shard.revision)
-            try await cache.finalizePreparationMerge(sourceID: sourceID, revision: shard.revision)
-        }
+        try await cache.markCountryPresenceComplete(sourceID: sourceID, revision: shard.revision)
+        try await cache.finalizePreparationMerge(sourceID: sourceID, revision: shard.revision)
+        state.publicationComplete = true
+        try staging.save(state)
+        // The small completion receipt survives; duplicate raster output does not.
+        try staging.removeOutput()
         checkpoint.pendingDerivedWork = false
         checkpoint.completedStageUnits = 1
         checkpoint.totalStageUnits = 1
@@ -724,7 +1084,12 @@ enum ExplorationPreparation {
         checkpoint.updatedAt = .now
         try await checkpointStore.save(checkpoint)
         var advancedHistoricalCursor = false
-        if !isQueuedWork {
+        if input.sourceRevision == "deleted" {
+            if checkpoint.processedHistoricalDayKeys.remove(input.dayKey) != nil {
+                checkpoint.processedDayCount = max(0, checkpoint.processedDayCount - 1)
+                checkpoint.preparedShardCount = max(0, checkpoint.preparedShardCount - 1)
+            }
+        } else if !isQueuedWork {
             checkpoint.nextDayKey = input.dayKey
             checkpoint.processedThroughDayKey = input.dayKey
             if checkpoint.processedHistoricalDayKeys.insert(input.dayKey).inserted {
@@ -734,7 +1099,7 @@ enum ExplorationPreparation {
                 UserDefaults.standard.set(Date.now, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceAt")
                 UserDefaults.standard.set(input.dayKey, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceDay")
             }
-        } else if claimedWork.first?.lane == .historical {
+        } else if claimedWork.first?.lane == .historical || (checkpoint.nextDayKey.map { input.dayKey <= $0 } ?? false) {
             if checkpoint.processedHistoricalDayKeys.insert(input.dayKey).inserted {
                 checkpoint.preparedShardCount += 1
                 checkpoint.processedDayCount += 1
@@ -758,7 +1123,7 @@ enum ExplorationPreparation {
         try await checkpointStore.save(checkpoint)
         await diagnostics.finish(stage: "checkpoint-commit", dayKey: input.dayKey, routeCount: input.routes.count)
         if let claimedWorkID {
-            try await workQueue.complete(claimedWorkID)
+            try await workQueue.complete(claimedWorkID, generation: claimedWork.first?.generation ?? 0)
         } else if !isQueuedWork {
             try await workQueue.recordHistoricalCursorProgress()
         }
@@ -818,7 +1183,11 @@ enum ExplorationPreparation {
             let boundedBudget = ExplorationPreparationBudget(
                 maximumDays: 1,
                 deadline: deadline,
-                deadlineSafetyInterval: sliceBudget.deadlineSafetyInterval
+                deadlineSafetyInterval: sliceBudget.deadlineSafetyInterval,
+                maximumCells: sliceBudget.maximumCells,
+                maximumCoordinates: sliceBudget.maximumCoordinates,
+                maximumRoutes: sliceBudget.maximumRoutes,
+                maximumAssemblyBlocks: sliceBudget.maximumAssemblyBlocks
             )
             let result = try await runSlice(
                 in: modelContainer,
@@ -829,80 +1198,134 @@ enum ExplorationPreparation {
             results.append(result)
 
             // A zero-day result means there is no next DayTimeline work unit.
-            if result.daysProcessed == 0 { break }
+            if result.daysProcessed == 0 && !result.checkpoint.pendingDerivedWork { break }
             await Task.yield()
         }
 
         return results
     }
 
-    private static func makeShard(
-        from input: ExplorationDayInput,
-        revision: UInt64,
-        budget: ExplorationPreparationBudget
-    ) throws -> ExplorationShard {
-        var bitmaps = [FogBlockID: [ExplorationLayer: FogBitmapBlock]]()
+    static func completedSourceRevision(dayKey: String, rootURL: URL) throws -> String? {
+        let staging = ExplorationRasterStaging(rootURL: rootURL, dayKey: dayKey)
+        guard FileManager.default.fileExists(atPath: staging.stateURL.path) else { return nil }
+        let state = try JSONDecoder().decode(ExplorationRasterStagingState.self, from: ExplorationFileStorage.readData(from: staging.stateURL))
+        return state.publicationComplete ? state.cursor.sourceRevision : nil
+    }
 
-        func set(_ cell: FogCell, layer: ExplorationLayer) throws {
-            let address = try FogRasterV1.address(for: cell)
-            var bitmap: FogBitmapBlock
-            if let existing = bitmaps[address.block]?[layer] {
-                bitmap = existing
-            } else {
-                bitmap = try FogBitmapBlock()
-            }
-            bitmap.set(x: Int(address.localCellX), y: Int(address.localCellY))
-            bitmaps[address.block, default: [:]][layer] = bitmap
-            // Do not turn a valid but large day into a permanent historical
-            // cursor stop. The caller still checks cancellation between route
-            // segments and commits the completed day as one atomic shard.
+    private static func prepareRaster(input: ExplorationDayInput, worker: ExplorationPreparationSourceWorker,
+                                      staging: ExplorationRasterStaging, state: inout ExplorationRasterStagingState,
+                                      budget: ExplorationPreparationBudget) async throws -> Bool {
+        let resolver = try? ExplorationCountryResolver.bundled()
+        if let resolver { state.facts.datasetVersion = resolver.datasetVersion }
+        let firstRoute = state.cursor.routeIndex
+        let firstCoordinates = state.coordinateCount
+        let started = ContinuousClock.now
+        var cells = 0
+        func shouldYield(_ value: ExplorationRasterStagingState) -> Bool {
+            cells >= budget.maximumCells || value.coordinateCount - firstCoordinates >= budget.maximumCoordinates ||
+            value.cursor.routeIndex - firstRoute >= budget.maximumRoutes ||
+            ContinuousClock.now >= started.advanced(by: .seconds(20))
         }
-
-        for route in input.routes {
-            try budget.check()
-            guard let first = route.coordinates.first,
-                  let firstAddress = try? FogRasterV1.address(for: first.clCoordinate) else { continue }
-            var previous = firstAddress.cell
-            for coordinate in route.coordinates.dropFirst() {
+        do {
+            while state.cursor.stage == .routes {
                 try budget.check()
-                guard let currentAddress = try? FogRasterV1.address(for: coordinate.clCoordinate) else { continue }
-                var traversed = 0
-                try FogRasterV1.forEachCellAlongLine(from: previous, to: currentAddress.cell) { cell in
-                    traversed += 1
-                    if traversed.isMultiple(of: 4_096) { try budget.check() }
-                    try set(cell, layer: route.layer)
+                if shouldYield(state) { break }
+                guard state.cursor.routeIndex < input.routes.count else { state.cursor.beginVisits(); break }
+                guard let route = try await worker.route(id: input.routes[state.cursor.routeIndex], offset: state.coordinateOffset, limit: 256) else {
+                    throw ExplorationPreparationInputError.sourceChanged
                 }
-                previous = currentAddress.cell
+                if !state.routeStarted {
+                    state.facts.beginMove(id: route.id, start: route.start, end: route.end, distance: route.distance,
+                                          provenance: route.provenance, isFlight: route.layer == .flight)
+                    state.routeStarted = true
+                }
+                if state.coordinates.isEmpty {
+                    state.coordinates = route.coordinates; state.coordinateIndex = 0
+                    state.nextOffset = route.nextOffset; state.chunkComplete = route.complete
+                }
+                while state.coordinateIndex < state.coordinates.count {
+                    try budget.check()
+                    if shouldYield(state) { break }
+                    let coordinate = state.coordinates[state.coordinateIndex]
+                    guard let address = try? FogRasterV1.address(for: coordinate.clCoordinate) else {
+                        state.coordinateIndex += 1; state.coordinateCount += 1; continue
+                    }
+                    if let previous = state.previous, state.cursor.lineCursor == nil {
+                        let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
+                            .distance(from: CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude))
+                        if distance < route.minimumDistance {
+                            state.coordinateIndex += 1; state.coordinateCount += 1; continue
+                        }
+                    }
+                    if state.cursor.lineCursor == nil {
+                        let previous = state.previous ?? coordinate
+                        guard let from = try? FogRasterV1.address(for: previous.clCoordinate) else { throw ExplorationPreparationInputError.invalidGeometry }
+                        state.cursor.beginSegment(routeIndex: state.cursor.routeIndex, segmentIndex: state.cursor.segmentIndex,
+                                                  from: from.cell, to: address.cell)
+                        if let resolver { state.facts.addSegment(from: previous.clCoordinate, to: coordinate.clCoordinate, resolver: resolver) }
+                    }
+                    var line = state.cursor.lineCursor!
+                    do {
+                        let batch = try line.advance(maximumElements: min(4_096, budget.maximumCells - cells)) { cell in
+                            if cells.isMultiple(of: 512) { try budget.check() }
+                            try staging.set(cell, layer: route.layer); cells += 1
+                        }
+                        state.cursor.lineCursor = line
+                        if batch.isComplete {
+                            state.cursor.finishSegment(); state.previous = coordinate
+                            state.coordinateIndex += 1; state.coordinateCount += 1
+                        }
+                    } catch { state.cursor.lineCursor = line; throw error }
+                    if cells.isMultiple(of: 4_096) { try staging.save(state) }
+                }
+                if state.coordinateIndex == state.coordinates.count {
+                    state.coordinates = []; state.coordinateOffset = state.nextOffset
+                    if state.chunkComplete { state.facts.finishMove(); state.finishRoute() }
+                }
             }
-            try set(previous, layer: route.layer)
-        }
-
-        for visit in input.visits {
-            try budget.check()
-            guard let address = try? FogRasterV1.address(for: visit.clCoordinate) else { continue }
-            // A visit contributes a small, deterministic disk in the same raster.
-            // The radius is intentionally conservative until the Phase B product
-            // semantics settle; it never creates a second geographic grid.
-            let radius = 50.0
-            let latitudeScale = max(cos(visit.latitude * .pi / 180), 0.05)
-            let cells = max(1, Int(ceil(radius / (9.5546 * latitudeScale))))
-            for y in -cells...cells {
+            while state.cursor.stage == .visits, !shouldYield(state) {
                 try budget.check()
-                for x in -cells...cells where Double(x * x + y * y).squareRoot() * 9.5546 * latitudeScale <= radius {
-                    let globalX = Int(address.cell.coordinate.x) + x
-                    let globalY = Int(address.cell.coordinate.y) + y
-                    guard globalX >= 0, globalY >= 0,
-                          globalX < Int(FogRasterV1.globalCellDimension),
-                          globalY < Int(FogRasterV1.globalCellDimension) else { continue }
-                    try set(FogCell(coordinate: FogRasterCoordinate(x: UInt32(globalX), y: UInt32(globalY))), layer: .visits)
+                guard state.cursor.visitIndex < input.visits.count else { state.cursor.finish(); break }
+                guard let visit = try await worker.visit(id: input.visits[state.cursor.visitIndex]) else { throw ExplorationPreparationInputError.sourceChanged }
+                guard let address = try? FogRasterV1.address(for: visit.coordinate.clCoordinate) else { state.cursor.finishVisit(); continue }
+                let latitudeScale = max(cos(visit.coordinate.latitude * .pi / 180), 0.05)
+                let radius = max(1, Int(ceil(50 / (9.5546 * latitudeScale))))
+                let width = radius * 2 + 1
+                // Store row/column progress too: even visits near the projection's
+                // latitude limit can yield without restarting their entire disk.
+                while state.visitRow < width, !shouldYield(state) {
+                    try budget.check()
+                    let y = state.visitRow - radius
+                    while state.visitColumn < width, !shouldYield(state) {
+                        let x = state.visitColumn - radius
+                        if Double(x * x + y * y).squareRoot() * 9.5546 * latitudeScale <= 50 {
+                            let world = Int(FogRasterV1.globalCellDimension)
+                            let globalX = ((Int(address.cell.coordinate.x) + x) % world + world) % world
+                            let globalY = Int(address.cell.coordinate.y) + y
+                            if (0..<world).contains(globalY) {
+                                try staging.set(.init(coordinate: .init(x: UInt32(globalX), y: UInt32(globalY))), layer: .visits)
+                                cells += 1
+                            }
+                        }
+                        state.visitColumn += 1
+                    }
+                    if state.visitColumn == width { state.visitRow += 1; state.visitColumn = 0 }
+                }
+                if state.visitRow == width {
+                    if let resolver { state.facts.addVisit(coordinate: visit.coordinate.clCoordinate, arrival: visit.arrival,
+                                                           departure: visit.departure, provenance: visit.provenance, resolver: resolver) }
+                    state.cursor.finishVisit(); state.visitRow = 0; state.visitColumn = 0
                 }
             }
+            state.continuationIndex += 1
+            try staging.save(state)
+            return state.cursor.isComplete
+        } catch {
+            // File output may be ahead of the persisted cursor, which is safe:
+            // replay is an idempotent OR and facts commit with the same cursor.
+            try staging.save(state)
+            throw error
         }
-
-        let blocks = bitmaps.map { id, layerMap in
-            ExplorationShardBlock(id: id, layers: layerMap.map { ExplorationLayerBitmap(layer: $0.key, bitmap: $0.value) })
-        }
-        return ExplorationShard(sourceID: "day:\(input.dayKey)", revision: revision, logicalStart: input.dayStart, logicalEnd: input.dayStart.addingTimeInterval(86_400), blocks: blocks)
     }
 
     private enum PreparationError: Error {
