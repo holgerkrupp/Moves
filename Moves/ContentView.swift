@@ -1905,6 +1905,7 @@ enum TimelineExportFormat: CaseIterable, Hashable {
     case gpx
     case geoJSON
     case csv
+    case rawFixesCSV
 
     var contentType: UTType {
         switch self {
@@ -1912,7 +1913,7 @@ enum TimelineExportFormat: CaseIterable, Hashable {
             return .xml
         case .geoJSON:
             return .json
-        case .csv:
+        case .csv, .rawFixesCSV:
             return .commaSeparatedText
         }
     }
@@ -1923,7 +1924,7 @@ enum TimelineExportFormat: CaseIterable, Hashable {
             return "gpx"
         case .geoJSON:
             return "geojson"
-        case .csv:
+        case .csv, .rawFixesCSV:
             return "csv"
         }
     }
@@ -1933,6 +1934,7 @@ enum TimelineExportFormat: CaseIterable, Hashable {
         case .gpx: "GPX"
         case .geoJSON: "GeoJSON"
         case .csv: "CSV"
+        case .rawFixesCSV: "Raw Location Fixes (.csv)"
         }
     }
 }
@@ -2028,12 +2030,14 @@ enum TimelineExporter {
             exportData = geoJSONData(for: orderedDays)
         case .csv:
             exportData = csvData(for: orderedDays)
+        case .rawFixesCSV:
+            exportData = RawLocationFixExporter.csvData(days: orderedDays)
         }
 
         guard let exportData else { return nil }
         return TimelineExportPayload(
             data: exportData,
-            filename: "\(fileStem).\(format.fileExtension)",
+            filename: "\(fileStem)\(format == .rawFixesCSV ? "-raw-fixes" : "").\(format.fileExtension)",
             contentType: format.contentType
         )
     }
@@ -2188,10 +2192,14 @@ enum TimelineExporter {
         fileStem: String
     ) -> TimelineExportPayload? {
         let title = "\(move.startPlace?.displayTitle ?? "Unknown start") to \(move.endPlace?.displayTitle ?? "Unknown destination")"
-        let points = routePoints(for: move)
+        let points = format == .rawFixesCSV ? [] : routePoints(for: move)
         let data: Data?
 
         switch format {
+        case .rawFixesCSV:
+            return RawLocationFixExporter.csvData(samples: move.samples).map {
+                TimelineExportPayload(data: $0, filename: "\(fileStem)-raw-fixes.csv", contentType: .commaSeparatedText)
+            }
         case .gpx:
             guard points.count > 1 else { return nil }
             var xml = """
@@ -2242,6 +2250,8 @@ enum TimelineExporter {
     ) -> TimelineExportPayload? {
         let data: Data?
         switch format {
+        case .rawFixesCSV:
+            return nil
         case .gpx:
             let xml = """
             <?xml version="1.0" encoding="UTF-8"?>

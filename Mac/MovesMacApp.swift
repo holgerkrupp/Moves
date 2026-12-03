@@ -459,12 +459,14 @@ private enum MacTimelineExportFormat: CaseIterable, Hashable {
     case gpx
     case geoJSON
     case csv
+    case rawFixesCSV
 
     var title: String {
         switch self {
         case .gpx: "GPX"
         case .geoJSON: "GeoJSON"
         case .csv: "CSV"
+        case .rawFixesCSV: "Raw Location Fixes (.csv)"
         }
     }
 }
@@ -520,6 +522,7 @@ private struct MovesMacCommands: Commands {
             Menu("Export Selected Day") {
                 Button("GPX…") { actions?.exportTimeline(.gpx, .selectedDay) }
                 Button("GeoJSON…") { actions?.exportTimeline(.geoJSON, .selectedDay) }
+                Button("Raw Location Fixes (.csv)…") { actions?.exportTimeline(.rawFixesCSV, .selectedDay) }
             }
             .disabled(actions?.canExportSelectedDay != true)
 
@@ -527,6 +530,7 @@ private struct MovesMacCommands: Commands {
                 Button("GPX…") { actions?.exportTimeline(.gpx, .allDays) }
                 Button("GeoJSON…") { actions?.exportTimeline(.geoJSON, .allDays) }
                 Button("CSV…") { actions?.exportTimeline(.csv, .allDays) }
+                Button("Raw Location Fixes (.csv)…") { actions?.exportTimeline(.rawFixesCSV, .allDays) }
             }
             .disabled(actions?.canExportAllDays != true)
         }
@@ -1290,6 +1294,7 @@ private enum MovesMacHelpTopic: CaseIterable, Identifiable, Hashable {
                     bullets: [
                         "Export Selected Day creates a GPX or GeoJSON file for the selected day.",
                         "Export All History creates GPX, GeoJSON, or CSV for all recorded days.",
+                        "Choose Raw Location Fixes (.csv) in either export menu for captured OS coordinates, original timestamps, accuracy, altitude, speed, source, and device identifiers. This excludes imported geometry and interpolated routes.",
                         "You can also export an individual place or move from its context menu."
                     ]
                 ),
@@ -1896,7 +1901,9 @@ private struct MovesMacBrowser: View {
             includesPlaces: exportIncludesPlaces,
             includesComments: exportIncludesComments
         ) else {
-            exportMessage = "There is no timeline data available for this export."
+            exportMessage = format == .rawFixesCSV
+                ? "No captured OS location fixes are available for this export."
+                : "There is no timeline data available for this export."
             isShowingExportMessage = true
             return
         }
@@ -2969,22 +2976,28 @@ private enum MacTimelineExporter {
             data = csvData(for: orderedDays, includesPlaces: includesPlaces, includesComments: includesComments)
             contentType = .commaSeparatedText
             fileExtension = "csv"
+        case .rawFixesCSV:
+            data = RawLocationFixExporter.csvData(days: orderedDays)
+            contentType = .commaSeparatedText
+            fileExtension = "csv"
         }
 
         guard let data else { return nil }
         return MacTimelineExportPayload(
             data: data,
-            filename: "\(fileStem).\(fileExtension)",
+            filename: "\(fileStem)\(format == .rawFixesCSV ? "-raw-fixes" : "").\(fileExtension)",
             contentType: contentType
         )
     }
 
     static func makePayload(move: MoveSegment, format: MacTimelineExportFormat, fileStem: String) -> MacTimelineExportPayload? {
         let title = "\(move.startPlace?.displayTitle ?? "Unknown start") to \(move.endPlace?.displayTitle ?? "Unknown destination")"
-        let points = routePoints(for: move)
+        let points = format == .rawFixesCSV ? [] : routePoints(for: move)
         let data: Data?
 
         switch format {
+        case .rawFixesCSV:
+            return singlePayload(RawLocationFixExporter.csvData(samples: move.samples), format: format, fileStem: fileStem + "-raw-fixes")
         case .gpx:
             guard points.count > 1 else { return nil }
             var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><gpx version=\"1.1\" creator=\"Moves\" xmlns=\"http://www.topografix.com/GPX/1/1\"><trk><name>\(xmlEscaped(title))</name><type>\(xmlEscaped(move.transportMode.title))</type><trkseg>"
@@ -3011,6 +3024,8 @@ private enum MacTimelineExporter {
     static func makePayload(place: VisitPlace, format: MacTimelineExportFormat, fileStem: String) -> MacTimelineExportPayload? {
         let data: Data?
         switch format {
+        case .rawFixesCSV:
+            return nil
         case .gpx:
             data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><gpx version=\"1.1\" creator=\"Moves\" xmlns=\"http://www.topografix.com/GPX/1/1\"><wpt lat=\"\(coordinateString(place.latitude))\" lon=\"\(coordinateString(place.longitude))\"><name>\(xmlEscaped(place.displayTitle))</name><time>\(iso8601.string(from: place.arrivalDate))</time></wpt></gpx>".data(using: .utf8)
         case .geoJSON:
@@ -3028,7 +3043,7 @@ private enum MacTimelineExporter {
         let extensionAndType: (String, UTType) = switch format {
         case .gpx: ("gpx", .xml)
         case .geoJSON: ("geojson", .json)
-        case .csv: ("csv", .commaSeparatedText)
+        case .csv, .rawFixesCSV: ("csv", .commaSeparatedText)
         }
         return MacTimelineExportPayload(data: data, filename: "\(fileStem).\(extensionAndType.0)", contentType: extensionAndType.1)
     }

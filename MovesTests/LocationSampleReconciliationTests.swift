@@ -147,6 +147,131 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(moves.first?.samples.count, 3)
     }
 
+    func testRecoversSampleOnlyDayWithoutVisitsAndIsIdempotent() throws {
+        let fixture = try makeFixture()
+        fixture.context.delete(fixture.origin)
+        try fixture.context.save()
+        let start = Calendar.current.startOfDay(for: fixture.start)
+        let samples = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.48027, longitude: 9.68775, timestamp: start.addingTimeInterval(37 * 60)),
+            location(latitude: 53.47657, longitude: 9.70001, timestamp: start.addingTimeInterval(9 * 3600)),
+            location(latitude: 53.47827, longitude: 9.69303, timestamp: start.addingTimeInterval(10 * 3600)),
+            location(latitude: 53.48031, longitude: 9.68776, timestamp: start.addingTimeInterval(14 * 3600)),
+        ], source: .authorizationGrant)
+        let key = DayTimeline.makeDayKey(for: start)
+        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 1)
+        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 0)
+        let move = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<MoveSegment>()).first)
+        XCTAssertEqual(move.samples.count, 4)
+        XCTAssertEqual(MoveRouteGeometry.rawCoordinates(for: move).count, 4)
+        XCTAssertEqual(move.transportMode, .unknown)
+        XCTAssertNil(move.startPlace)
+        XCTAssertNil(move.endPlace)
+        XCTAssertGreaterThan(move.distanceMeters, 1_000)
+        XCTAssertTrue(samples.allSatisfy { $0.moveSegment?.id == move.id })
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), 0)
+    }
+
+    func testRecoveryGrowsWithNewFixesButPreservesManualEdits() throws {
+        let fixture = try makeFixture()
+        let start = Calendar.current.startOfDay(for: fixture.start)
+        let key = DayTimeline.makeDayKey(for: start)
+        _ = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.48, longitude: 9.68, timestamp: start.addingTimeInterval(3600)),
+            location(latitude: 53.47, longitude: 9.70, timestamp: start.addingTimeInterval(7200)),
+        ], source: .significantChange)
+        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 1)
+        let move = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<MoveSegment>()).first)
+        _ = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.48, longitude: 9.68, timestamp: start.addingTimeInterval(10800)),
+        ], source: .significantChange)
+        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 1)
+        XCTAssertEqual(move.samples.count, 3)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
+        move.setTransportMode(.walking, provenance: .manual)
+        try fixture.context.save()
+        _ = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.46, longitude: 9.71, timestamp: start.addingTimeInterval(14400)),
+        ], source: .significantChange)
+        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 0)
+        XCTAssertEqual(move.samples.count, 3)
+        XCTAssertEqual(move.transportMode, .walking)
+    }
+
+    func testRecoveryNeverJoinsDifferentDevices() throws {
+        let fixture = try makeFixture()
+        let start = Calendar.current.startOfDay(for: fixture.start)
+        let samples = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.48, longitude: 9.68, timestamp: start.addingTimeInterval(3600)),
+            location(latitude: 53.47, longitude: 9.70, timestamp: start.addingTimeInterval(7200)),
+        ], source: .significantChange)
+        samples[0].deviceIdentifier = "phone-a"
+        samples[1].deviceIdentifier = "phone-b"
+        try fixture.context.save()
+        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(
+            onDayWithKey: DayTimeline.makeDayKey(for: start)), 0)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+    }
+
+    func testRecoveryRejectsStationaryFixes() throws {
+        let fixture = try makeFixture()
+        let start = Calendar.current.startOfDay(for: fixture.start)
+        _ = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.48027, longitude: 9.68775, timestamp: start.addingTimeInterval(3600)),
+            location(latitude: 53.48031, longitude: 9.68776, timestamp: start.addingTimeInterval(7200)),
+        ], source: .significantChange)
+        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(
+            onDayWithKey: DayTimeline.makeDayKey(for: start)), 0)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+    }
+
+    func testRawFixExportIncludesUnassignedFixesAndExcludesGeometry() throws {
+        let fixture = try makeFixture()
+        let start = Calendar.current.startOfDay(for: fixture.start)
+        let retained = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.480271234567, longitude: 9.687751234567,
+                     timestamp: start.addingTimeInterval(3600.123456)),
+        ], source: .authorizationGrant)
+        let second = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.47657, longitude: 9.70001, timestamp: start.addingTimeInterval(7200)),
+        ], source: .significantChange)
+        _ = try fixture.repository.appendSamples(from: [
+            location(latitude: 12.345, longitude: 67.89, timestamp: start.addingTimeInterval(10800)),
+        ], source: .fileRouteImport)
+        _ = try fixture.repository.appendSamples(from: [
+            location(latitude: 23.456, longitude: 78.90, timestamp: start.addingTimeInterval(14400)),
+        ], source: .healthWorkoutRoute)
+        retained[0].deviceIdentifier = "phone,\"one\""
+        retained[0].horizontalAccuracy = -1
+        retained[0].speed = -1
+        try fixture.context.save()
+        let day = try XCTUnwrap(retained[0].dayTimeline)
+        let csv = try XCTUnwrap(RawLocationFixExporter.csvData(days: [day]))
+        let text = try XCTUnwrap(String(data: csv, encoding: .utf8))
+        let lines = text.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+        XCTAssertEqual(lines.count, 3, "Only the two retained OS fixes should be exported")
+        XCTAssertTrue(lines[1].contains(String(retained[0].latitude)), "Do not round stored coordinates")
+        XCTAssertTrue(lines[1].contains(String(retained[0].timestamp.timeIntervalSince1970)))
+        XCTAssertTrue(lines[1].contains("\"phone,\"\"one\"\"\""), "Escape CSV metadata")
+        XCTAssertTrue(lines[1].contains("\"-1.0\""), "Preserve unavailable measurements")
+        XCTAssertTrue(lines[2].contains(String(second[0].latitude)))
+        XCTAssertFalse(text.contains("fileRouteImport"))
+        XCTAssertFalse(text.contains("healthWorkoutRoute"))
+        XCTAssertNil(retained[0].moveSegment)
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+        XCTAssertEqual(RawLocationFixExporter.csvData(samples: retained + retained),
+                       RawLocationFixExporter.csvData(samples: retained))
+    }
+
+    func testRawFixExportReturnsNoFileWhenThereAreNoOSFixes() throws {
+        let fixture = try makeFixture()
+        let imported = try fixture.repository.appendSamples(from: [
+            location(latitude: 53.48, longitude: 9.68, timestamp: fixture.start),
+        ], source: .fileRouteImport)
+        XCTAssertNil(RawLocationFixExporter.csvData(samples: imported))
+        XCTAssertNil(RawLocationFixExporter.csvData(samples: []))
+    }
+
     func testMultimodalJourneySegmentsStaysAndEachTransportLeg() async {
         let samples = MultimodalJourneyFixture.locations().enumerated().map {
             LocationSample(location: $0.element, source: .significantChange,

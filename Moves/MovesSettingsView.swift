@@ -414,7 +414,9 @@ struct MovesSettingsView: View {
             format: format,
             fileStem: "moves-\(scopeName)"
         ) else {
-            exportMessage = "Could not build export file."
+            exportMessage = format == .rawFixesCSV
+                ? "No captured OS location fixes are available for this export."
+                : "Could not build export file."
             isShowingExportMessage = true
             return
         }
@@ -893,6 +895,18 @@ private struct SettingsExportDetailView: View {
                     }
                     SettingsActionRow(title: "All Days (.gpx)", systemImage: "calendar.badge.clock", isDisabled: dayTimelines.isEmpty) {
                         export(.gpx, .allDays)
+                    }
+                }
+
+                SettingsCard(title: "Raw Location Fixes") {
+                    Text("Export captured OS fixes with their original timestamps and accuracy. No interpolated routes or imported geometry. Negative accuracy or speed values mean unavailable.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    SettingsActionRow(title: "Selected Day Raw Fixes (.csv)", systemImage: "calendar", isDisabled: dayTimelines.isEmpty) {
+                        export(.rawFixesCSV, .selectedDay)
+                    }
+                    SettingsActionRow(title: "All Days Raw Fixes (.csv)", systemImage: "tablecells", isDisabled: dayTimelines.isEmpty) {
+                        export(.rawFixesCSV, .allDays)
                     }
                 }
 

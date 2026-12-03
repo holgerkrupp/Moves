@@ -1501,6 +1501,42 @@ enum ImportedRoutePayloadCodec {
     }
 }
 
+/// Serializes persisted OS observations only. Never reads move geometry, route
+/// caches, endpoint places, or imported payloads, and never synthesizes timestamps.
+enum RawLocationFixExporter {
+    static func csvData(days: [DayTimeline]) -> Data? {
+        csvData(samples: days.flatMap(\.samples))
+    }
+
+    static func csvData(samples: [LocationSample]) -> Data? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var seen = Set<PersistentIdentifier>()
+        let fixes = samples.filter {
+            LocationSampleSource(rawValue: $0.sourceRawValue)?.isOSLocationFix == true
+                && seen.insert($0.persistentModelID).inserted
+        }.sorted {
+            if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+            if $0.deviceIdentifier != $1.deviceIdentifier { return $0.deviceIdentifier < $1.deviceIdentifier }
+            return $0.dedupeKey < $1.dedupeKey
+        }
+        guard !fixes.isEmpty else { return nil }
+        var rows = ["timestamp,timestamp_unix_seconds,latitude,longitude,altitude_meters,horizontal_accuracy_meters,speed_meters_per_second,source,device_identifier,day_key"]
+        for fix in fixes {
+            let fields = [
+                formatter.string(from: fix.timestamp), String(fix.timestamp.timeIntervalSince1970),
+                String(fix.latitude), String(fix.longitude),
+                String(fix.altitude), String(fix.horizontalAccuracy), String(fix.speed),
+                fix.sourceRawValue, fix.deviceIdentifier, fix.dayTimeline?.dayKey ?? ""
+            ]
+            rows.append(fields.map { value in
+                "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            }.joined(separator: ","))
+        }
+        return (rows.joined(separator: "\r\n") + "\r\n").data(using: .utf8)
+    }
+}
+
 @Model
 final class LocationSample {
     var dedupeKey: String = ""
@@ -1585,6 +1621,7 @@ protocol TimelineRepository {
     ) throws -> [LocationSample]
     func latestPlace(before date: Date, excluding placeID: UUID?) throws -> VisitPlace?
     func placesForGapFilling(onDayWithKey dayKey: String) throws -> [VisitPlace]
+    func recoverRouteFromLocationFixes(onDayWithKey dayKey: String) throws -> Int
     func journeyEvidence(onDayWithKey dayKey: String) throws -> JourneyReconstructionEvidence
     func reconcileJourney(windows: [ReconstructedJourneyWindow], onDayWithKey dayKey: String, replacingExisting: Bool) throws -> [MoveSegment]
     func samples(from startDate: Date, to endDate: Date) throws -> [LocationSample]
@@ -2763,6 +2800,76 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             }
             return lhs.horizontalAccuracy < rhs.horizontalAccuracy
         }
+    }
+
+    /// Recovers sample-only days without inventing visits, departure times, or GPS points.
+    /// Only our own untouched recovery move may grow when later fixes arrive.
+    func recoverRouteFromLocationFixes(onDayWithKey dayKey: String) throws -> Int {
+        var dayDescriptor = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
+        dayDescriptor.fetchLimit = 1
+        guard let day = try modelContext.fetch(dayDescriptor).first,
+              let end = Calendar.current.date(byAdding: .day, value: 1, to: day.dayStart) else { return 0 }
+        let start = day.dayStart
+        var descriptor = FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end },
+            sortBy: [SortDescriptor(\.timestamp)]
+        )
+        descriptor.fetchLimit = 4_001
+        let fetched = try modelContext.fetch(descriptor)
+        guard fetched.count <= 4_000 else { return 0 }
+        let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>(
+            predicate: #Predicate { $0.startDate < end && $0.endDate >= start }
+        ))
+        var recovered = 0
+        // Never join observations from different installations.
+        for (device, observations) in Dictionary(grouping: fetched, by: \.deviceIdentifier) {
+            let key = "sample-recovery|\(dayKey)|\(device)"
+            let existing = moves.first { $0.dedupeKey == key }
+            guard !moves.contains(where: { $0.deviceIdentifier == device && $0.id != existing?.id }) else { continue }
+            if let existing {
+                guard existing.transportModeProvenance == .automatic,
+                      existing.transportMode == .unknown,
+                      existing.manualRouteCoordinatesData == nil,
+                      existing.importedRouteData == nil,
+                      existing.comment == nil,
+                      !existing.isExcludedFromConnectionStatistics else { continue }
+            }
+            let samples = observations.filter { sample in
+                guard CLLocationCoordinate2DIsValid(sample.coordinate),
+                      sample.horizontalAccuracy >= 0, sample.horizontalAccuracy <= 250,
+                      sample.moveSegment == nil || sample.moveSegment?.id == existing?.id else { return false }
+                switch sample.source {
+                case .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture: return false
+                default: return true
+                }
+            }
+            guard let first = samples.first, let last = samples.last,
+                  last.timestamp > first.timestamp,
+                  samples.contains(where: {
+                      first.asLocation.distance(from: $0.asLocation) > max(100, first.horizontalAccuracy + $0.horizontalAccuracy)
+                  }) else { continue }
+            if let existing, existing.samples.count == samples.count,
+               existing.startDate == first.timestamp, existing.endDate == last.timestamp { continue }
+            let distance = zip(samples, samples.dropFirst()).reduce(0.0) {
+                $0 + $1.0.asLocation.distance(from: $1.1.asLocation)
+            }
+            let move = existing ?? MoveSegment(
+                dedupeKey: key, startDate: first.timestamp, endDate: last.timestamp,
+                transportMode: .unknown, distanceMeters: distance, stepCount: nil
+            )
+            if existing == nil { modelContext.insert(move) }
+            move.deviceIdentifier = device
+            move.dayTimeline = day
+            move.startDate = first.timestamp
+            move.endDate = last.timestamp
+            move.distanceMeters = distance
+            move.routeCacheSignature = nil
+            move.routeCacheCoordinatesData = nil
+            for sample in samples { sample.moveSegment = move }
+            recovered += 1
+        }
+        if recovered > 0 { try modelContext.save() }
+        return recovered
     }
 
     func hasAutomaticMoveContaining(

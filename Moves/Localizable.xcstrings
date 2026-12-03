@@ -136,6 +136,16 @@
         }
       }
     },
+    "%lf, %lf" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lf, %2$lf"
+          }
+        }
+      }
+    },
     "%lld" : {
 
     },
@@ -255,6 +265,9 @@
 
     },
     "%lld." : {
+
+    },
+    "© OpenStreetMap contributors · ODbL" : {
 
     },
     "+%@ more" : {
@@ -448,16 +461,6 @@
     },
     "Appearance" : {
 
-    },
-    "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations and are not joined into a recorded route." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations and are not joined into a recorded route."
-          }
-        }
-      }
     },
     "Apple Health could not be opened from this device." : {
 
@@ -1077,6 +1080,9 @@
     "Duration" : {
 
     },
+    "Duration: %lld min" : {
+
+    },
     "Earliest" : {
 
     },
@@ -1153,6 +1159,9 @@
     "Export All History" : {
 
     },
+    "Export captured OS fixes with their original timestamps and accuracy. No interpolated routes or imported geometry. Negative accuracy or speed values mean unavailable." : {
+
+    },
     "Export Format" : {
 
     },
@@ -1219,17 +1228,7 @@
     "Fill Missing Moves" : {
 
     },
-    "Fill missing moves from the timeline when the available visit data supports an estimate." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Fill missing moves from the timeline when the available visit data supports an estimate."
-          }
-        }
-      }
-    },
-    "Fill missing moves on the selected day" : {
+    "Fill missing moves or reconstruct the selected day from saved fixes" : {
 
     },
     "Filter by date" : {
@@ -2474,6 +2473,9 @@
     "Raw location fixes unavailable" : {
 
     },
+    "Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown. Railway matching can send rounded map areas to OpenStreetMap via Overpass; individual fixes, timestamps, and device identifiers are not sent." : {
+
+    },
     "Real route tracking" : {
 
     },
@@ -2490,6 +2492,15 @@
 
     },
     "Recent failed-file reports" : {
+
+    },
+    "Reconstruct Day" : {
+
+    },
+    "Reconstruct Day?" : {
+
+    },
+    "Reconstruct from Recorded Fixes…" : {
 
     },
     "Record" : {
@@ -2520,6 +2531,9 @@
 
     },
     "Refresh Diagnostics" : {
+
+    },
+    "Refreshing latest recorded data…" : {
 
     },
     "Regular Place: %@" : {
@@ -2564,6 +2578,9 @@
           }
         }
       }
+    },
+    "Repair Timeline" : {
+
     },
     "Repeated visits without a name will appear here." : {
 
@@ -3398,16 +3415,6 @@
         }
       }
     },
-    "Try public-transit directions only; driving routes are rejected. If no suitable transit geometry is returned, keep the recorded fixes. Transit data does not guarantee a rail-only line." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Try public-transit directions only; driving routes are rejected. If no suitable transit geometry is returned, keep the recorded fixes. Transit data does not guarantee a rail-only line."
-          }
-        }
-      }
-    },
     "Turn off" : {
 
     },
@@ -3559,6 +3566,9 @@
 
     },
     "View or edit the saved place for this visit" : {
+
+    },
+    "Visit Details" : {
 
     },
     "Visit labels" : {

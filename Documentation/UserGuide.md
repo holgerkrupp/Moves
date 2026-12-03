@@ -44,6 +44,21 @@ and source locations rather than duplicating the guide text.
 - Keep the separate Mac help topics for the sidebar, inspector, route import
   queue, Quick Look, and keyboard shortcuts when those workflows change.
 
+## Raw location fix export
+
+**Raw Location Fixes (.csv)** exports retained OS `LocationSample` observations,
+including fixes not assigned to a move. iPhone/iPad: **Settings → Export & Backup**
+(selected day or all days), or a day's export context menu. Mac: **File → Export
+Selected Day / Export All History → Raw Location Fixes (.csv)**.
+
+CSV rows preserve stored coordinates, altitude, horizontal accuracy, speed, source,
+installation identifier, and UTC timestamps (with Unix seconds for full stored
+precision). Negative accuracy/speed values retain the system's unavailable sentinel.
+Imports, Health geometry, route matching, interpolation, and flight connectors do
+not contribute rows. Export does not reconstruct discarded observations and is
+independent of Route appearance. Files contain precise location history; choose
+the intended save or share destination.
+
 ## Multimodal reconstruction and selected-day repair
 
 On iPhone and iPad, **Repair Timeline → Reconstruct from Recorded Fixes…**

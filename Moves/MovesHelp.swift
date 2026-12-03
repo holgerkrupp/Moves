@@ -195,6 +195,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
             [
                 .init("Export timeline data", bullets: [
                     "From Export & Backup, export the selected day or all history in a supported format such as GPX, GeoJSON, or CSV.",
+                    "Choose Raw Location Fixes (.csv) for captured OS observations, including fixes without moves. On iPhone and iPad use Settings → Export & Backup; on Mac use File → Export Selected Day or Export All History. The file includes original coordinates, UTC and Unix timestamps, accuracy, altitude, speed, source, and installation identifiers. Imported geometry, matched routes, and inferred connectors are excluded. Negative accuracy or speed means unavailable. This exports the fixes retained by Moves, not an unfiltered iOS location log.",
                     "Individual places and moves may also offer export or sharing actions in their detail or context menus.",
                     "Available fields vary by format. Exported files can contain precise location and time data; choose a private destination and share them deliberately."
                 ]),
