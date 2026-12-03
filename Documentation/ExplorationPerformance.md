@@ -16,6 +16,12 @@ Current bounds:
 - final shard assembly also continues across slices, with at most 128 block
   records or five seconds per assembly batch and a durable file offset/checksum;
 - one durable queue claim at a time;
+- a source manifest of at most 64 route/visit records per source batch (five
+  seconds maximum, also respecting the grant deadline), with geometry payloads
+  excluded from the metadata projection;
+- native source-generation validation of at most eight transactions and 256
+  changes per call, with durable transaction/change positions; unrelated
+  recording does not restart the source;
 - 16 Fog tile shards per cache merge batch;
 - dated country-presence entries are generated as derived data and updated or
   removed per source day;
@@ -44,13 +50,13 @@ Current bounds:
   termination, and transient failures retryable without monopolizing a window;
 - no Exploration fetch is launched from SwiftUI body evaluation.
 
-Remaining implementation limit (#163): the source revision digest scans a whole
-day before raster work and has no persisted scan cursor. Decoded geometry,
-rasterization, assembly, and downstream publication are resumable, but a very
-dense recorded/Health day may still exhaust a grant while fingerprinting. A
-trustworthy source-generation contract is needed before making the digest scan
-resumable; counts or endpoint-only signatures would miss interior edits. This is
-an implementation blocker, separate from the pending physical-device gate.
+The former whole-day source fingerprint scan (#163) has been removed. Native
+SwiftData history provides a stable source generation and detects interior edits,
+reassignment, deletion, and expired bookmarks; compact membership is paged before
+geometry streaming. Native SDK calls still expose one transaction's complete
+change array or one encoded SwiftData payload at a time. These framework atomic
+allocations must be included in device peak-memory measurements; the app does
+not expand a whole day into decoded geometry or bitmap arrays.
 
 Exploration shards, checkpoints, queues, caches, and indexes use
 `NSFileProtectionCompleteUntilFirstUserAuthentication`. This keeps derived
@@ -75,6 +81,11 @@ Verification executed on 3 December 2026 with Xcode 27.2 (27B52):
 - iPhone 18 Pro / iOS 27.2 Simulator, serial testing: the final integrated set
   passed 126 tests; nine endpoint/presentation-cache tests then passed through
   `test-without-building` (135 distinct passing tests);
+- the native-generation follow-up passed 92 tests, including dense Health data
+  during continuous unrelated recording, expired work budgets, interior edits
+  and reassignment, pruned history, authoritative/local-cache store selection,
+  cleanup after a partial day's remote deletion, and a source change after
+  publication that must produce a strictly newer shard revision;
 - generic macOS Debug build passed;
 - coverage includes exact final cells for 1/64/65/200 distinct routes, a
   1,025-point compact route across cancellation and assembly replay, 10,000-point
@@ -88,8 +99,10 @@ Verification executed on 3 December 2026 with Xcode 27.2 (27B52):
   13 older TimelineAssembler methods. Source comparison did not identify these
   as Regular Place regressions, but baseline execution was not performed. The
   full suite is not established green; detailed failures remain in #199;
-- #163's unbounded source fingerprint stage remains an implementation blocker.
-  No signed-device tracking/background or rollout gate is claimed passed.
+- the first native-generation run exposed validator catch-up starvation (two
+  assertions in one test); bounded multi-transaction catch-up fixed it. The
+  passing follow-up also includes the publication revision-race regression;
+- no signed-device tracking/background or rollout gate is claimed passed.
 
 The MapKit tile rendering change still needs device measurements for frame
 time, cold time-to-first-fog-frame, CPU, peak memory, and cache hit rate. The

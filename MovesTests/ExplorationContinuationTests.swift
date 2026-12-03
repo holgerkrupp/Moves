@@ -81,7 +81,7 @@ final class ExplorationContinuationTests: XCTestCase {
             let fixture = try makeFixture(routeCount: count)
             defer { try? FileManager.default.removeItem(at: fixture.root) }
             var results: [ExplorationPreparationResult] = []
-            for _ in 0..<40 {
+            for _ in 0..<120 {
                 let result = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root,
                     budget: .init(maximumCells: 2_048, maximumCoordinates: 128, maximumRoutes: 8))
                 results.append(result)
@@ -222,6 +222,165 @@ final class ExplorationContinuationTests: XCTestCase {
         let tombstone = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: "day:\(key)")
         XCTAssertEqual(tombstone?.blocks.count, 0)
         XCTAssertEqual(try ExplorationPreparation.completedSourceRevision(dayKey: key, rootURL: fixture.root), "deleted")
+    }
+
+    @MainActor
+    func testDenseHealthPreparationResumesAcrossExpiryAndUnrelatedRecording() async throws {
+        let fixture = try makeHealthFixture(pointCount: 1_025)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let tiny = ExplorationPreparationBudget(maximumCoordinates: 100, maximumSourceRecords: 1)
+        let first = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root, budget: tiny)
+        XCTAssertEqual(first.daysProcessed, 0)
+        XCTAssertEqual(first.checkpoint.lastYieldReason, "source manifest")
+        let stateURL = fixture.root.appending(path: "v1/preparation-days/\(fixture.day.dayKey)/state.json")
+        let beforeExpiry = try Data(contentsOf: stateURL)
+        do {
+            _ = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root,
+                budget: .init(deadline: ContinuousClock.now.advanced(by: .seconds(-1)), maximumSourceRecords: 1))
+            XCTFail("Expired source scan must stop")
+        } catch is CancellationError { }
+        XCTAssertEqual(try Data(contentsOf: stateURL), beforeExpiry)
+        let otherDay = DayTimeline(dayStart: fixture.day.dayStart.addingTimeInterval(86_400))
+        fixture.container.mainContext.insert(otherDay)
+        try fixture.container.mainContext.save()
+        var priorCoordinates = try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey)
+        let initialGeneration = try stateSourceGeneration(root: fixture.root, dayKey: fixture.day.dayKey)
+        var finished = false
+        for index in 0..<40 {
+            // Native history must ignore ordinary recording outside this source.
+            let sample = LocationSample(location: CLLocation(latitude: 40 + Double(index) * 0.0001, longitude: 8),
+                                        source: .significantChange, dedupeKey: "other-recording-\(index)")
+            fixture.container.mainContext.insert(sample); sample.dayTimeline = otherDay
+            try fixture.container.mainContext.save()
+            let result = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root, budget: tiny)
+            let coordinates = try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey)
+            XCTAssertGreaterThanOrEqual(coordinates, priorCoordinates, "Unrelated saves must not restart this source")
+            priorCoordinates = coordinates
+            XCTAssertEqual(try stateSourceGeneration(root: fixture.root, dayKey: fixture.day.dayKey), initialGeneration,
+                           "Native validation advances independently of the stable work generation")
+            if result.daysProcessed == 1 { finished = true; break }
+            let unpublished = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: "day:\(fixture.day.dayKey)")
+            XCTAssertNil(unpublished)
+            XCTAssertEqual(result.checkpoint.processedDayCount, 0)
+        }
+        XCTAssertTrue(finished)
+        let secondRoot = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: secondRoot) }
+        let generous = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: secondRoot,
+            budget: .init(maximumSourceRecords: 1_000))
+        XCTAssertEqual(generous.daysProcessed, 1)
+        let small = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: "day:\(fixture.day.dayKey)")
+        let large = try await ExplorationShardFileStore(rootURL: secondRoot).read(sourceID: "day:\(fixture.day.dayKey)")
+        XCTAssertEqual(small, large)
+    }
+
+    @MainActor
+    func testPreparationRejectsInteriorEditAndSampleReassignmentAway() async throws {
+        let fixture = try makeHealthFixture(pointCount: 1_025)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let tiny = ExplorationPreparationBudget(maximumCoordinates: 100, maximumSourceRecords: 1)
+        for _ in 0..<12 {
+            _ = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root, budget: tiny)
+            if try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey) >= 256 { break }
+        }
+        let beforeEdit = try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey)
+        fixture.samples[10].latitude += 0.0005
+        try fixture.container.mainContext.save()
+        _ = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root, budget: tiny)
+        XCTAssertLessThan(try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey), beforeEdit)
+        for _ in 0..<12 {
+            _ = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root, budget: tiny)
+            if try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey) >= 256 { break }
+        }
+        let beforeMove = try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey)
+        let otherDay = DayTimeline(dayStart: fixture.day.dayStart.addingTimeInterval(86_400))
+        let otherMove = MoveSegment(dedupeKey: "reassigned-away", startDate: otherDay.dayStart,
+            endDate: otherDay.dayStart.addingTimeInterval(600), transportMode: .walking, distanceMeters: 100, stepCount: nil)
+        fixture.container.mainContext.insert(otherDay); fixture.container.mainContext.insert(otherMove)
+        otherMove.dayTimeline = otherDay
+        fixture.samples[20].moveSegment = otherMove
+        fixture.samples[20].dayTimeline = otherDay
+        try fixture.container.mainContext.save()
+        _ = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root, budget: tiny)
+        XCTAssertLessThan(try stateInteger("coordinateCount", root: fixture.root, dayKey: fixture.day.dayKey), beforeMove)
+        var completed = false
+        for _ in 0..<40 {
+            let result = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root, budget: tiny)
+            if result.daysProcessed == 1 { completed = true; break }
+        }
+        XCTAssertTrue(completed)
+        let freshRoot = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: freshRoot) }
+        _ = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: freshRoot,
+            budget: .init(maximumSourceRecords: 1_000))
+        let resumed = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: "day:\(fixture.day.dayKey)")
+        let fresh = try await ExplorationShardFileStore(rootURL: freshRoot).read(sourceID: "day:\(fixture.day.dayKey)")
+        XCTAssertEqual(resumed, fresh)
+    }
+
+    @MainActor
+    func testSourceChangeAfterPublicationRestartsWithNewerRevision() async throws {
+        let fixture = try makeFixture(routeCount: 1)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let container = fixture.container
+        let moveID = try XCTUnwrap(fixture.day.moves.first?.id)
+        let budget = ExplorationPreparationBudget(afterSourcePublication: { @MainActor in
+            let context = ModelContext(container)
+            var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == moveID })
+            descriptor.fetchLimit = 1
+            guard let move = try context.fetch(descriptor).first, move.transportMode != .plane else { return }
+            // Deliberately change authoritative evidence AFTER the old source
+            // revision reached cache publication, before completion is accepted.
+            move.setTransportMode(.plane, provenance: .manual)
+            try context.save()
+        })
+        let first = try await ExplorationPreparation.runSlice(in: container, rootURL: fixture.root, budget: budget)
+        XCTAssertEqual(first.daysProcessed, 0)
+        XCTAssertEqual(first.checkpoint.lastYieldReason, "source changed")
+        XCTAssertEqual(first.checkpoint.processedDayCount, 0)
+        let sourceID = "day:\(fixture.day.dayKey)"
+        let publishedBeforeRestart = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: sourceID)
+        XCTAssertEqual(publishedBeforeRestart?.revision, 1)
+        let finished = try await ExplorationPreparation.runSlice(in: container, rootURL: fixture.root, budget: budget)
+        XCTAssertEqual(finished.daysProcessed, 1)
+        XCTAssertEqual(finished.checkpoint.processedDayCount, 1)
+        let corrected = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: sourceID)
+        let shard = try XCTUnwrap(corrected)
+        XCTAssertEqual(shard.revision, 2, "Current evidence must supersede the source already published by the preceding attempt")
+        XCTAssertTrue(cells(in: shard, layer: .ground).isEmpty)
+        XCTAssertFalse(cells(in: shard, layer: .flight).isEmpty)
+    }
+
+    private func stateInteger(_ name: String, root: URL, dayKey: String) throws -> Int {
+        let data = try Data(contentsOf: root.appending(path: "v1/preparation-days/\(dayKey)/state.json"))
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try XCTUnwrap(object[name] as? Int)
+    }
+
+    private func stateSourceGeneration(root: URL, dayKey: String) throws -> String {
+        let data = try Data(contentsOf: root.appending(path: "v1/preparation-days/\(dayKey)/state.json"))
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let cursor = try XCTUnwrap(object["cursor"] as? [String: Any])
+        return try XCTUnwrap(cursor["sourceRevision"] as? String)
+    }
+
+    @MainActor
+    private func makeHealthFixture(pointCount: Int) throws
+        -> (container: ModelContainer, day: DayTimeline, root: URL, samples: [LocationSample]) {
+        let fixture = try makeFixture(routeCount: 1)
+        let move = try XCTUnwrap(fixture.day.moves.first)
+        move.importedRouteData = nil
+        var samples: [LocationSample] = []
+        for index in 0..<pointCount {
+            let location = CLLocation(coordinate: .init(latitude: 48.1374 + Double(index) * 0.000001, longitude: 11.5755),
+                altitude: 0, horizontalAccuracy: 5, verticalAccuracy: -1,
+                timestamp: fixture.day.dayStart.addingTimeInterval(Double(index)))
+            let sample = LocationSample(location: location, source: .healthWorkoutRoute, dedupeKey: "guarded-health-\(index)")
+            fixture.container.mainContext.insert(sample); sample.moveSegment = move; sample.dayTimeline = fixture.day
+            samples.append(sample)
+        }
+        try fixture.container.mainContext.save()
+        return (fixture.container, fixture.day, fixture.root, samples)
     }
 
     private func cells(in shard: ExplorationShard, layer: ExplorationLayer) -> Set<FogCell> {

@@ -54,13 +54,26 @@ only after these stages complete.
 SwiftData still exposes each compact route payload as one `Data` value. The
 worker releases it between routes and bounds decoded coordinate batches; it does
 not expand a complete imported route into location objects or coordinate arrays.
-Source fingerprinting still scans the complete day's payloads and sample pages
-before raster work. That scan has cancellation checks but no persisted digest
-cursor, so it does not yet have a hard work/time bound. Issue #163 retains this
-implementation gap: a resumable fingerprint must be guarded by trustworthy source
-generation evidence so interior edits cannot be missed. Do not equate the raster
-and assembly continuation tests with an end-to-end bound for arbitrarily dense
-recorded or Health days.
+Source preparation no longer hashes a whole day's raw history before doing work.
+An initial native SwiftData history token supplies a stable per-job generation;
+a paged UUID/PersistentIdentifier manifest records routes, visits, and endpoint
+membership without fetching their geometry payloads. Native history guards the
+manifest and streamed work before resuming, accepting, and publishing. Interior
+edits, relationship reassignment, relevant deletion, and pruned bookmarks restart
+only private work. Unknown deletion provenance is handled conservatively.
+Unrelated recording advances the validation bookmark without restarting progress.
+Each guard processes at most eight transactions and 256 changes, with a durable
+position inside a transaction. Native transactions are selected from the correct
+authoritative store rather than the independent map-cache store. Exploration
+does not prune native history or add synced generation fields. See
+[Apple's SwiftData history guidance](https://developer.apple.com/documentation/swiftdata/fetching-and-filtering-time-based-model-changes).
+
+New dirty queue generations capture a fresh baseline; retry leases and ordinary
+continuation retain their cursor. Ready queue work takes priority over the
+background reconciliation sweep. The native SDK still materializes one fetched
+transaction's change array and one accessed encoded route payload; application
+processing, decoded coordinates, bitmaps, and persisted continuation are bounded.
+Physical-device peak-memory and background-grant validation remain required.
 
 ## Derived data
 

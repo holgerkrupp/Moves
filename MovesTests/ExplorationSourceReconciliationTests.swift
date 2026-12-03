@@ -6,6 +6,101 @@ import XCTest
 
 @MainActor
 final class ExplorationSourceReconciliationTests: XCTestCase {
+    func testNativeHistoryGuardResumesUnrelatedTransactionWithoutRestartingSource() async throws {
+        let container = try MovesTimelineStore.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let day = DayTimeline(dayStart: Date(timeIntervalSince1970: 1_700_000_000))
+        let other = DayTimeline(dayStart: day.dayStart.addingTimeInterval(86_400))
+        context.insert(day); context.insert(other)
+        try context.save()
+        let worker = ExplorationPreparationSourceWorker(modelContainer: container)
+        var guardState = try await worker.beginSourceHistory(dayKey: day.dayKey)
+        for index in 0..<8 {
+            let sample = LocationSample(location: CLLocation(latitude: 48, longitude: 11), source: .significantChange,
+                                        dedupeKey: "history-unrelated-\(index)", deviceIdentifier: "history")
+            context.insert(sample); sample.dayTimeline = other
+        }
+        try context.save()
+        var pending = 0
+        var valid = false
+        for _ in 0..<32 {
+            let result = try await worker.advanceSourceHistory(&guardState, dayKey: day.dayKey,
+                memberIDs: [day.persistentModelID], routeIDs: [], maximumChanges: 1)
+            if case .valid = result { valid = true; break }
+            guard case .pending = result else { return XCTFail("Unrelated recording must not restart this day's scan") }
+            pending += 1
+            guardState = try JSONDecoder().decode(ExplorationSourceHistoryGuard.self, from: JSONEncoder().encode(guardState))
+        }
+        XCTAssertTrue(valid)
+        XCTAssertGreaterThan(pending, 0)
+    }
+
+    func testNativeHistoryGuardDetectsInteriorEditAndSampleReassignment() async throws {
+        let container = try MovesTimelineStore.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let day = DayTimeline(dayStart: Date(timeIntervalSince1970: 1_700_000_000))
+        let other = DayTimeline(dayStart: day.dayStart.addingTimeInterval(86_400))
+        context.insert(day); context.insert(other)
+        let sample = LocationSample(location: CLLocation(latitude: 48, longitude: 11), source: .significantChange,
+                                    dedupeKey: "history-interior", deviceIdentifier: "history")
+        context.insert(sample); sample.dayTimeline = day
+        try context.save()
+        let worker = ExplorationPreparationSourceWorker(modelContainer: container)
+        var guardState = try await worker.beginSourceHistory(dayKey: day.dayKey)
+        sample.latitude += 0.001
+        try context.save()
+        let edit = try await worker.advanceSourceHistory(&guardState, dayKey: day.dayKey,
+            memberIDs: [day.persistentModelID], routeIDs: [])
+        guard case .changed = edit else { return XCTFail("An interior coordinate edit must invalidate the fingerprint") }
+        guardState = try await worker.beginSourceHistory(dayKey: day.dayKey)
+        sample.dayTimeline = other
+        try context.save()
+        let reassignment = try await worker.advanceSourceHistory(&guardState, dayKey: day.dayKey,
+            memberIDs: [day.persistentModelID], routeIDs: [])
+        guard case .changed = reassignment else { return XCTFail("Moving evidence away must invalidate its former day") }
+    }
+
+    func testPrunedNativeHistoryRestartsSourceWithoutDeletingAuthoritativeRecords() async throws {
+        let container = try MovesTimelineStore.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let day = DayTimeline(dayStart: Date(timeIntervalSince1970: 1_700_000_000))
+        context.insert(day); try context.save()
+        let worker = ExplorationPreparationSourceWorker(modelContainer: container)
+        var guardState = try await worker.beginSourceHistory(dayKey: day.dayKey)
+        let bookmark = try XCTUnwrap(guardState.validatedTransactionID)
+        // This isolated test simulates another consumer pruning old history.
+        // Production Exploration never deletes native store transactions.
+        let descriptor = HistoryDescriptor<DefaultHistoryTransaction>(predicate: #Predicate { $0.transactionIdentifier <= bookmark })
+        try context.deleteHistory(descriptor)
+        context.insert(DayTimeline(dayStart: day.dayStart.addingTimeInterval(86_400)))
+        try context.save()
+        let result = try await worker.advanceSourceHistory(&guardState, dayKey: day.dayKey,
+            memberIDs: [day.persistentModelID], routeIDs: [])
+        guard case .changed = result else { return XCTFail("A pruned bookmark cannot certify an old source snapshot") }
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<DayTimeline>()), 2)
+    }
+
+    func testHistoryGuardSelectsAuthoritativeStoreDespiteNewerLocalCacheTransactions() async throws {
+        let container = try MovesTimelineStore.makeApplicationContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let day = DayTimeline(dayStart: Date(timeIntervalSince1970: 1_700_000_000))
+        context.insert(day); try context.save()
+        for index in 0..<4 {
+            context.insert(ShareMapAggregate(periodKey: "cache-\(index)", period: .day, periodStart: day.dayStart,
+                                            sourceSignature: "cache", tracksData: Data()))
+            try context.save()
+        }
+        let worker = ExplorationPreparationSourceWorker(modelContainer: container)
+        var guardState = try await worker.beginSourceHistory(dayKey: day.dayKey)
+        XCTAssertEqual(guardState.storeIdentifier, day.persistentModelID.storeIdentifier)
+        context.insert(ShareMapAggregate(periodKey: "cache-later", period: .day, periodStart: day.dayStart,
+                                        sourceSignature: "later", tracksData: Data()))
+        try context.save()
+        let result = try await worker.advanceSourceHistory(&guardState, dayKey: day.dayKey,
+            memberIDs: [day.persistentModelID], routeIDs: [])
+        guard case .valid = result else { return XCTFail("Disposable cache writes must not invalidate authoritative source work") }
+    }
+
     func testOlderInsertedDayIsDurablyQueuedWithoutMutationHook() async throws {
         let container = try MovesTimelineStore.makeContainer(isStoredInMemoryOnly: true)
         let context = ModelContext(container)
@@ -152,6 +247,27 @@ final class ExplorationSourceReconciliationTests: XCTestCase {
         XCTAssertTrue(tombstone.blocks.isEmpty)
         let checkpoint = try await ExplorationPreparationCheckpointStore(rootURL: root).load()
         XCTAssertEqual(checkpoint.processedDayCount, 0)
+
+        // A deleted partial day has no authoritative source file to inventory.
+        // Its private cursor must still be found and cleaned after remote save.
+        let partialDay = DayTimeline(dayStart: start.addingTimeInterval(86_400))
+        remote.insert(partialDay)
+        let partialMove = MoveSegment(dedupeKey: "remote-partial", startDate: partialDay.dayStart,
+            endDate: partialDay.dayStart.addingTimeInterval(600), transportMode: .walking,
+            distanceMeters: 100, stepCount: nil)
+        remote.insert(partialMove); partialMove.dayTimeline = partialDay
+        partialMove.importedRouteData = ImportedRoutePayloadCodec.encode([
+            CLLocation(latitude: 48.14, longitude: 11.58), CLLocation(latitude: 48.15, longitude: 11.59)
+        ])
+        try remote.save()
+        let partialKey = partialDay.dayKey
+        let partial = try await ExplorationPreparation.runSlice(in: container, rootURL: root, budget: .init(maximumCells: 1))
+        XCTAssertEqual(partial.daysProcessed, 0)
+        remote.delete(partialDay); try remote.save()
+        try await makeSweepDue(root: root)
+        for _ in 0..<8 { _ = try await ExplorationPreparation.runSlice(in: container, rootURL: root) }
+        XCTAssertEqual(try ExplorationPreparation.completedSourceRevision(dayKey: partialKey, rootURL: root), "deleted")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(path: "v1/preparation-days/\(partialKey)/blocks").path))
     }
 
     private func makeSweepDue(root: URL) async throws {

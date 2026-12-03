@@ -221,6 +221,9 @@ struct ExplorationPreparationBudget: Sendable {
     var maximumCoordinates = 2_048
     var maximumRoutes = 64
     var maximumAssemblyBlocks = 128
+    var maximumSourceRecords = 64
+    /// Optional observation seam for deterministic source-publication races.
+    var afterSourcePublication: (@Sendable () async throws -> Void)?
 
     init(
         maximumDays: Int = 1,
@@ -229,7 +232,9 @@ struct ExplorationPreparationBudget: Sendable {
         maximumCells: Int = 65_536,
         maximumCoordinates: Int = 2_048,
         maximumRoutes: Int = 64,
-        maximumAssemblyBlocks: Int = 128
+        maximumAssemblyBlocks: Int = 128,
+        maximumSourceRecords: Int = 64,
+        afterSourcePublication: (@Sendable () async throws -> Void)? = nil
     ) {
         self.maximumDays = maximumDays
         self.deadline = deadline
@@ -238,6 +243,8 @@ struct ExplorationPreparationBudget: Sendable {
         self.maximumCoordinates = max(1, maximumCoordinates)
         self.maximumRoutes = max(1, maximumRoutes)
         self.maximumAssemblyBlocks = max(1, maximumAssemblyBlocks)
+        self.maximumSourceRecords = max(1, maximumSourceRecords)
+        self.afterSourcePublication = afterSourcePublication
     }
 
     func check(minimumRemaining: TimeInterval = 0) throws {
@@ -287,9 +294,25 @@ private struct ExplorationVisitInput: Sendable {
 private struct ExplorationDayInput: Sendable {
     let dayKey: String
     let dayStart: Date
-    let sourceRevision: String
-    let routes: [UUID]
-    let visits: [UUID]
+    let identity: String
+    let dayID: PersistentIdentifier?
+    let history: ExplorationSourceHistoryGuard
+    let routeCount: Int
+    var sourceRevision: String
+    var routes: [UUID] = []
+    var visits: [UUID] = []
+}
+
+/// Compact source membership is paged before route work. Native store history,
+/// rather than another raw-history traversal, guards this manifest and its
+/// streamed geometry through a stable per-job source generation.
+private struct ExplorationSourceManifest: Codable, Sendable {
+    enum Phase: String, Codable { case routes, visits, complete }
+    var phase: Phase = .routes
+    var routes: [UUID] = []
+    var visits: [UUID] = []
+    var memberIDs: Set<PersistentIdentifier> = []
+    var units = 0
 }
 
 enum ExplorationPreparationExecutionContext: Sendable, Equatable {
@@ -364,62 +387,73 @@ actor ExplorationPreparationSourceWorker {
     }
 
     fileprivate func day(with dayKey: String) throws -> ExplorationDayInput? {
+        // The native baseline precedes the fresh snapshot. Registered models in
+        // this actor's older context must never hide another context's save.
+        let history = try beginSourceHistory(dayKey: dayKey)
+        let context = ModelContext(modelContainer)
         var descriptor = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
         descriptor.fetchLimit = 1
-        guard let day = try modelContext.fetch(descriptor).first else { return nil }
-        let moves = day.moves.sorted { $0.startDate == $1.startDate ? $0.id.uuidString < $1.id.uuidString : $0.startDate < $1.startDate }
-        let places = day.places.sorted { $0.arrivalDate == $1.arrivalDate ? $0.id.uuidString < $1.id.uuidString : $0.arrivalDate < $1.arrivalDate }
-        return ExplorationDayInput(dayKey: dayKey, dayStart: day.dayStart,
-                                   sourceRevision: try revision(dayKey: dayKey, dayStart: day.dayStart, moves: moves, places: places),
-                                   routes: moves.map(\.id), visits: places.map(\.id))
+        guard let day = try context.fetch(descriptor).first else { return nil }
+        let version = (try? ExplorationCountryResolver.bundled().datasetVersion) ?? -1
+        let identity = "preparation-v4-native-manifest|\(version)|\(dayKey)|\(day.dayStart.timeIntervalSince1970)"
+        let routes = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey })
+        var generation = SHA256()
+        generation.update(data: Data(identity.utf8))
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        generation.update(data: try encoder.encode(history.validatedToken))
+        let revision = generation.finalize().map { String(format: "%02x", $0) }.joined()
+        return ExplorationDayInput(dayKey: dayKey, dayStart: day.dayStart, identity: identity,
+            dayID: day.persistentModelID, history: history, routeCount: try context.fetchCount(routes), sourceRevision: revision)
     }
 
+    /// Native generation diagnostic; content-addressing is unnecessary for
+    /// these device-local, replaceable source contributions.
     func sourceRevision(dayKey: String) throws -> String? { try day(with: dayKey)?.sourceRevision }
 
-    private func revision(dayKey: String, dayStart: Date, moves: [MoveSegment], places: [VisitPlace]) throws -> String {
-        var hash = SHA256()
-        func add(_ value: String) { hash.update(data: Data(value.utf8)); hash.update(data: Data([0])) }
-        func blob(_ data: Data?) throws {
-            guard let data else { add("nil"); return }
-            add(String(data.count))
-            for offset in stride(from: 0, to: data.count, by: 65_536) {
-                try Task.checkCancellation()
-                hash.update(data: data[offset..<min(offset + 65_536, data.count)])
-            }
-        }
-        add("preparation-v2-country-facts"); add(String((try? ExplorationCountryResolver.bundled().datasetVersion) ?? -1)); add(dayKey); add(String(dayStart.timeIntervalSince1970))
-        for reference in moves {
-            try Task.checkCancellation()
-            // Release decoded SwiftData blob properties after each route, rather
-            // than retaining every imported payload through day.moves' inverse.
+    fileprivate func advanceManifest(_ state: inout ExplorationSourceManifest, dayKey: String,
+                                      budget: ExplorationPreparationBudget) throws -> Bool {
+        let began = ContinuousClock.now, initialUnits = state.units
+        while state.phase != .complete,
+              state.units - initialUnits < budget.maximumSourceRecords,
+              ContinuousClock.now < began.advanced(by: .seconds(5)) {
+            try budget.check()
+            let limit = min(64, budget.maximumSourceRecords - (state.units - initialUnits))
             let context = ModelContext(modelContainer)
-            let id = reference.id
-            var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == id })
-            descriptor.fetchLimit = 1
-            guard let move = try context.fetch(descriptor).first else { throw ExplorationPreparationInputError.sourceChanged }
-            add(move.id.uuidString); add(move.transportMode.rawValue)
-            add(String(move.startDate.timeIntervalSince1970)); add(String(move.endDate.timeIntervalSince1970)); add(String(move.distanceMeters))
-            for point in [move.startPlace, move.endPlace] { add(point.map { "\($0.latitude),\($0.longitude)" } ?? "nil") }
-            try blob(move.importedRouteData); try blob(move.reconstructionAnchorsData)
-            var offset = 0
-            while true {
-                let batch = try samples(moveID: move.id, offset: offset, limit: 512, onlyTracks: false, context: context)
-                for sample in batch { add("\(sample.timestamp.timeIntervalSince1970),\(sample.latitude),\(sample.longitude),\(sample.sourceRawValue)") }
-                offset += batch.count
-                if batch.count < 512 { break }
-                try Task.checkCancellation()
+            switch state.phase {
+            case .routes:
+                var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey },
+                    sortBy: [SortDescriptor(\MoveSegment.startDate), SortDescriptor(\MoveSegment.id)])
+                descriptor.fetchOffset = state.routes.count; descriptor.fetchLimit = limit
+                descriptor.propertiesToFetch = [\.id, \.startDate, \.startPlace, \.endPlace]
+                let batch = try context.fetch(descriptor)
+                for move in batch {
+                    state.routes.append(move.id); state.memberIDs.insert(move.persistentModelID)
+                    // Track foreign-day endpoint visits before any of their
+                    // coordinates can be read by the streamed route adapter.
+                    for place in [move.startPlace, move.endPlace].compactMap({ $0 }) { state.memberIDs.insert(place.persistentModelID) }
+                    state.units += 1
+                }
+                if batch.count < limit { state.phase = .visits }
+            case .visits:
+                var descriptor = FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey },
+                    sortBy: [SortDescriptor(\VisitPlace.arrivalDate), SortDescriptor(\VisitPlace.id)])
+                descriptor.fetchOffset = state.visits.count; descriptor.fetchLimit = limit
+                descriptor.propertiesToFetch = [\.id, \.arrivalDate]
+                let batch = try context.fetch(descriptor)
+                for place in batch {
+                    state.visits.append(place.id); state.memberIDs.insert(place.persistentModelID); state.units += 1
+                }
+                if batch.count < limit { state.phase = .complete }
+            case .complete: break
             }
         }
-        for place in places {
-            add("\(place.id),\(place.latitude),\(place.longitude),\(place.arrivalDate.timeIntervalSince1970),\(place.departureDate?.timeIntervalSince1970 ?? -1),\(place.provenanceRawValue ?? "moves")")
-        }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return state.phase == .complete
     }
 
     private func samples(moveID: UUID, offset: Int, limit: Int, onlyTracks: Bool, context: ModelContext? = nil) throws -> [LocationSample] {
         var descriptor = FetchDescriptor<LocationSample>(
             predicate: #Predicate { $0.moveSegment?.id == moveID },
-            sortBy: [SortDescriptor(\LocationSample.timestamp), SortDescriptor(\LocationSample.dedupeKey)]
+            sortBy: [SortDescriptor(\LocationSample.timestamp), SortDescriptor(\LocationSample.dedupeKey), SortDescriptor(\LocationSample.deviceIdentifier)]
         )
         if onlyTracks {
             descriptor.predicate = #Predicate { $0.moveSegment?.id == moveID &&
@@ -608,11 +642,23 @@ private enum ExplorationJSONRouteReader {
     }
 }
 
-enum ExplorationPreparationInputError: Error { case invalidGeometry, sourceChanged }
+enum ExplorationPreparationInputError: LocalizedError {
+    case invalidGeometry, sourceChanged
+    var errorDescription: String? {
+        switch self {
+        case .invalidGeometry: "Recorded route geometry is invalid. The source history has been preserved; repair or reimport the affected route."
+        case .sourceChanged: "Source evidence changed during preparation. This day will restart from its current saved evidence."
+        }
+    }
+}
 
 private struct ExplorationRasterStagingState: Codable {
+    let sourceIdentity: String
+    let jobIdentity: String?
+    var history: ExplorationSourceHistoryGuard
+    var manifest = ExplorationSourceManifest()
     var cursor: ExplorationRouteDayCursor
-    let shardRevision: UInt64
+    var shardRevision: UInt64
     var facts = ExplorationCountrySourceFacts()
     var coordinateOffset = 0
     var coordinates: [ExplorationCoordinate] = []
@@ -630,6 +676,14 @@ private struct ExplorationRasterStagingState: Codable {
     var assemblyByteOffset: UInt64 = 0
     var assemblyChecksum = ExplorationShardChecksum()
 
+    init(input: ExplorationDayInput, revision: UInt64, jobIdentity: String?) {
+        sourceIdentity = input.identity; self.jobIdentity = jobIdentity; history = input.history
+        cursor = .init(dayKey: input.dayKey, sourceRevision: input.sourceRevision)
+        shardRevision = revision
+        if let dayID = input.dayID { manifest.memberIDs.insert(dayID) }
+        if input.sourceRevision == "deleted" { manifest.phase = .complete }
+    }
+
     mutating func finishRoute() {
         cursor.finishRoute(); coordinateOffset = 0; coordinates = []; coordinateIndex = 0
         nextOffset = 0; chunkComplete = false; routeStarted = false; previous = nil
@@ -639,21 +693,31 @@ private struct ExplorationRasterStagingState: Codable {
 /// Private per-day output owned by the existing preparation cursor. Block writes
 /// precede cursor writes: interruption can replay an OR operation, never skip it.
 private final class ExplorationRasterStaging {
+    let rootURL: URL
     let directory: URL
     private var buffers: [FogBlockID: [ExplorationLayer: FogBitmapBlock]] = [:]
     init(rootURL: URL, dayKey: String) {
+        self.rootURL = rootURL
         directory = rootURL.appendingPathComponent("v1/preparation-days/\(dayKey)", isDirectory: true)
     }
     var stateURL: URL { directory.appendingPathComponent("state.json") }
     var finalURL: URL { directory.appendingPathComponent("complete.exploration") }
     private var assemblyURL: URL { directory.appendingPathComponent("assembly.partial") }
-    func load(sourceRevision: String, revision: UInt64, dayKey: String) throws -> ExplorationRasterStagingState {
+    func load(input: ExplorationDayInput, revision: UInt64, jobIdentity: String?) throws -> ExplorationRasterStagingState {
         if FileManager.default.fileExists(atPath: stateURL.path) {
-            let state = try JSONDecoder().decode(ExplorationRasterStagingState.self, from: ExplorationFileStorage.readData(from: stateURL))
-            if state.cursor.sourceRevision == sourceRevision { return state }
+            let data = try ExplorationFileStorage.readData(from: stateURL)
+            let previous = try? JSONDecoder().decode(ExplorationRasterStagingState.self, from: data)
+            if let previous, previous.sourceIdentity == input.identity, previous.jobIdentity == jobIdentity { return previous }
+            // Legacy/changed recipe or a new dirty generation starts only this
+            // private source again; its old published shard stays authoritative.
             try FileManager.default.removeItem(at: directory)
+            return ExplorationRasterStagingState(input: input, revision: revision, jobIdentity: jobIdentity)
         }
-        return ExplorationRasterStagingState(cursor: .init(dayKey: dayKey, sourceRevision: sourceRevision), shardRevision: revision)
+        return ExplorationRasterStagingState(input: input, revision: revision, jobIdentity: jobIdentity)
+    }
+    func reset(input: ExplorationDayInput, revision: UInt64, jobIdentity: String?) throws -> ExplorationRasterStagingState {
+        if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+        return ExplorationRasterStagingState(input: input, revision: revision, jobIdentity: jobIdentity)
     }
     func save(_ state: ExplorationRasterStagingState) throws {
         try flush()
@@ -927,11 +991,19 @@ enum ExplorationPreparation {
         checkpoint.updatedAt = now
         try await checkpointStore.save(checkpoint)
 
-        let reconciliationPending = try await ExplorationSourceReconciliation.reconcileSlice(
-            worker: sourceWorker, rootURL: rootURL, checkpoint: &checkpoint, maximumDays: 1, deadline: budget.deadline
-        )
-        try await checkpointStore.save(checkpoint)
         let workQueue = await ExplorationWorkQueue.forRoot(rootURL)
+        let queuedSnapshot = try await workQueue.snapshot()
+        let reconciliationPending: Bool
+        if queuedSnapshot.queuedCount + queuedSnapshot.processingCount > 0 {
+            // Old completed receipts may need several metadata-history pages.
+            // They must not delay a ready live/import/edit work item.
+            reconciliationPending = true
+        } else {
+            reconciliationPending = try await ExplorationSourceReconciliation.reconcileSlice(
+                worker: sourceWorker, rootURL: rootURL, checkpoint: &checkpoint, maximumDays: 1, deadline: budget.deadline
+            )
+        }
+        try await checkpointStore.save(checkpoint)
         await diagnostics.start(stage: "route-input")
         try budget.check(minimumRemaining: 1)
         let shouldAdvanceHistorical = try await workQueue.shouldAdvanceHistoricalCursor()
@@ -941,7 +1013,7 @@ enum ExplorationPreparation {
             await diagnostics.setWork(itemID: claimed.id, dayKey: claimed.dayKey, lane: claimed.lane.title)
         }
 
-        let input: ExplorationDayInput
+        var input: ExplorationDayInput
         let isQueuedWork = !claimedWork.isEmpty
         if let queued = claimedWork.first {
             if let value = try await sourceWorker.day(with: queued.dayKey) {
@@ -951,7 +1023,8 @@ enum ExplorationPreparation {
                 // its empty tombstone so stale explored cells and country facts go.
                 let old = try await ExplorationShardFileStore(rootURL: rootURL).read(sourceID: "day:\(queued.dayKey)")
                 input = ExplorationDayInput(dayKey: queued.dayKey, dayStart: old?.logicalStart ?? .distantPast,
-                                            sourceRevision: "deleted", routes: [], visits: [])
+                    identity: "deleted-v4", dayID: nil, history: try await sourceWorker.beginSourceHistory(dayKey: queued.dayKey),
+                    routeCount: 0, sourceRevision: "deleted")
             }
         } else if let value = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) {
             input = value
@@ -980,7 +1053,7 @@ enum ExplorationPreparation {
         await diagnostics.finish(
             stage: "route-input",
             dayKey: input.dayKey,
-            routeCount: input.routes.count,
+            routeCount: input.routeCount,
             lane: isQueuedWork ? claimedWork.first?.lane.title : ExplorationWorkLane.historical.title
         )
 
@@ -994,12 +1067,61 @@ enum ExplorationPreparation {
         let publishedShard = try await sources.read(sourceID: sourceID)
         let previousRevision = publishedShard?.revision ?? 0
         let staging = ExplorationRasterStaging(rootURL: rootURL, dayKey: input.dayKey)
-        var state = try staging.load(sourceRevision: input.sourceRevision,
-                                     revision: max(previousRevision, pendingShard?.revision ?? 0) + 1, dayKey: input.dayKey)
+        let jobIdentity = claimedWork.first.flatMap { item -> String? in
+            // Historical retry leases continue the same private work after
+            // expiration; explicit live/import/edit generations start fresh.
+            guard item.lane != .historical else { return nil }
+            return "\(item.enqueuedAt.timeIntervalSince1970)|\(item.generation ?? 0)"
+        }
+        let nextRevision = max(previousRevision, pendingShard?.revision ?? 0) + 1
+        var state = try staging.load(input: input, revision: nextRevision, jobIdentity: jobIdentity)
         if state.publicationComplete, publishedShard?.revision != state.shardRevision {
-            try staging.removeOutput()
-            state = ExplorationRasterStagingState(cursor: .init(dayKey: input.dayKey, sourceRevision: input.sourceRevision),
-                                                  shardRevision: max(previousRevision, pendingShard?.revision ?? 0) + 1)
+            state = try staging.reset(input: input, revision: nextRevision, jobIdentity: jobIdentity)
+        }
+        var historyResult = try await sourceWorker.advanceSourceHistory(&state.history, dayKey: input.dayKey,
+            memberIDs: state.manifest.memberIDs, routeIDs: Set(state.manifest.routes), deadline: budget.deadline)
+        if case .changed = historyResult {
+            // This descriptor's baseline was captured before its fresh source
+            // metadata. A second change during the restart is caught at accept.
+            if let fresh = try await sourceWorker.day(with: input.dayKey) { input = fresh }
+            else {
+                input = ExplorationDayInput(dayKey: input.dayKey, dayStart: input.dayStart,
+                    identity: "deleted-v4", dayID: nil, history: try await sourceWorker.beginSourceHistory(dayKey: input.dayKey),
+                    routeCount: 0, sourceRevision: "deleted")
+            }
+            state = try staging.reset(input: input, revision: nextRevision, jobIdentity: jobIdentity)
+            historyResult = .valid
+        }
+        checkpoint.pendingDerivedWork = true
+        checkpoint.sourceMovesTotal = input.routeCount
+        if case .pending = historyResult {
+            return try await yieldSource(reason: "source history", state: state, staging: staging,
+                checkpoint: &checkpoint, checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+        }
+        do {
+            let manifestComplete = try await sourceWorker.advanceManifest(&state.manifest, dayKey: input.dayKey, budget: budget)
+            state.continuationIndex += 1
+            try staging.save(state)
+            if !manifestComplete {
+                return try await yieldSource(reason: "source manifest", state: state, staging: staging,
+                    checkpoint: &checkpoint, checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+            }
+        } catch { try staging.save(state); throw error }
+        // A per-job generation stays stable while the native guard advances
+        // across unrelated store saves. It is intentionally not a content hash.
+        input.sourceRevision = state.cursor.sourceRevision
+        input.routes = state.manifest.routes; input.visits = state.manifest.visits
+        historyResult = try await sourceWorker.advanceSourceHistory(&state.history, dayKey: input.dayKey,
+            memberIDs: state.manifest.memberIDs, routeIDs: Set(input.routes), deadline: budget.deadline)
+        switch historyResult {
+        case .changed:
+            return try await restartChangedSource(from: input, worker: sourceWorker, staging: staging,
+                revision: nextRevision, jobIdentity: jobIdentity, checkpoint: &checkpoint,
+                checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+        case .pending:
+            return try await yieldSource(reason: "source history", state: state, staging: staging,
+                checkpoint: &checkpoint, checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+        case .valid: break
         }
         checkpoint.activeStage = .raster
         checkpoint.pendingDerivedWork = true
@@ -1037,9 +1159,18 @@ enum ExplorationPreparation {
         }
         // Never combine staged geometry from one source revision with a newer
         // authoritative save. Use a fresh context after final assembly too.
-        let revisionWorker = ExplorationPreparationSourceWorker(modelContainer: modelContainer)
-        let currentRevision = try await revisionWorker.sourceRevision(dayKey: input.dayKey) ?? "deleted"
-        guard currentRevision == input.sourceRevision else { throw ExplorationPreparationInputError.sourceChanged }
+        historyResult = try await sourceWorker.advanceSourceHistory(&state.history, dayKey: input.dayKey,
+            memberIDs: state.manifest.memberIDs, routeIDs: Set(input.routes), deadline: budget.deadline)
+        switch historyResult {
+        case .changed:
+            return try await restartChangedSource(from: input, worker: sourceWorker, staging: staging,
+                revision: nextRevision, jobIdentity: jobIdentity, checkpoint: &checkpoint,
+                checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+        case .pending:
+            return try await yieldSource(reason: "source history", state: state, staging: staging,
+                checkpoint: &checkpoint, checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+        case .valid: break
+        }
         await diagnostics.finish(stage: "raster", dayKey: input.dayKey, routeCount: input.routes.count)
         checkpoint.activeSourceRevision = shard.revision
         checkpoint.activeStage = .mergedCache
@@ -1052,6 +1183,7 @@ enum ExplorationPreparation {
         // Always use the cache's durable publication journal, including foreground slices.
         let publicationDeadline = budget.deadline ?? ContinuousClock.now.advanced(by: .seconds(30))
         try await cache.replaceShard(shard, updateCountryPresence: false, deadline: publicationDeadline)
+        try await budget.afterSourcePublication?()
         try budget.check(minimumRemaining: 1)
         await diagnostics.finish(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
         checkpoint.completedStageUnits = 1
@@ -1068,6 +1200,20 @@ enum ExplorationPreparation {
         try budget.check(minimumRemaining: 1)
         try await cache.markCountryPresenceComplete(sourceID: sourceID, revision: shard.revision)
         try await cache.finalizePreparationMerge(sourceID: sourceID, revision: shard.revision)
+        // A source save during cache/geography work must remain unfinished and
+        // retryable rather than being accepted as the current complete day.
+        historyResult = try await sourceWorker.advanceSourceHistory(&state.history, dayKey: input.dayKey,
+            memberIDs: state.manifest.memberIDs, routeIDs: Set(input.routes), deadline: budget.deadline)
+        switch historyResult {
+        case .changed:
+            return try await restartChangedSource(from: input, worker: sourceWorker, staging: staging,
+                revision: nextRevision, jobIdentity: jobIdentity, checkpoint: &checkpoint,
+                checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+        case .pending:
+            return try await yieldSource(reason: "source history", state: state, staging: staging,
+                checkpoint: &checkpoint, checkpointStore: checkpointStore, queue: workQueue, claimedWorkID: claimedWorkID)
+        case .valid: break
+        }
         state.publicationComplete = true
         try staging.save(state)
         // The small completion receipt survives; duplicate raster output does not.
@@ -1187,7 +1333,9 @@ enum ExplorationPreparation {
                 maximumCells: sliceBudget.maximumCells,
                 maximumCoordinates: sliceBudget.maximumCoordinates,
                 maximumRoutes: sliceBudget.maximumRoutes,
-                maximumAssemblyBlocks: sliceBudget.maximumAssemblyBlocks
+                maximumAssemblyBlocks: sliceBudget.maximumAssemblyBlocks,
+                maximumSourceRecords: sliceBudget.maximumSourceRecords,
+                afterSourcePublication: sliceBudget.afterSourcePublication
             )
             let result = try await runSlice(
                 in: modelContainer,
@@ -1208,8 +1356,69 @@ enum ExplorationPreparation {
     static func completedSourceRevision(dayKey: String, rootURL: URL) throws -> String? {
         let staging = ExplorationRasterStaging(rootURL: rootURL, dayKey: dayKey)
         guard FileManager.default.fileExists(atPath: staging.stateURL.path) else { return nil }
-        let state = try JSONDecoder().decode(ExplorationRasterStagingState.self, from: ExplorationFileStorage.readData(from: staging.stateURL))
+        let data = try ExplorationFileStorage.readData(from: staging.stateURL)
+        guard let state = try? JSONDecoder().decode(ExplorationRasterStagingState.self, from: data) else { return nil }
         return state.publicationComplete ? state.cursor.sourceRevision : nil
+    }
+
+    static func reconcileCompletedSource(dayKey: String, rootURL: URL, worker: ExplorationPreparationSourceWorker,
+                                         deadline: ContinuousClock.Instant? = nil) async throws -> ExplorationSourceHistoryResult {
+        let staging = ExplorationRasterStaging(rootURL: rootURL, dayKey: dayKey)
+        guard FileManager.default.fileExists(atPath: staging.stateURL.path) else { return .changed }
+        let data = try ExplorationFileStorage.readData(from: staging.stateURL)
+        guard var state = try? JSONDecoder().decode(ExplorationRasterStagingState.self, from: data),
+              state.publicationComplete else { return .changed }
+        if let input = try await worker.day(with: dayKey) {
+            guard input.identity == state.sourceIdentity else { return .changed }
+        } else { return state.cursor.sourceRevision == "deleted" ? .valid : .changed }
+        let result = try await worker.advanceSourceHistory(&state.history, dayKey: dayKey,
+            memberIDs: state.manifest.memberIDs, routeIDs: Set(state.manifest.routes), deadline: deadline)
+        switch result {
+        case .valid, .pending: try staging.save(state)
+        case .changed: break
+        }
+        return result
+    }
+
+    private static func restartChangedSource(from input: ExplorationDayInput,
+                                             worker: ExplorationPreparationSourceWorker,
+                                             staging: ExplorationRasterStaging, revision: UInt64, jobIdentity: String?,
+                                             checkpoint: inout ExplorationPreparationCheckpoint,
+                                             checkpointStore: ExplorationPreparationCheckpointStore,
+                                             queue: ExplorationWorkQueue, claimedWorkID: String?) async throws -> ExplorationPreparationResult {
+        let fresh: ExplorationDayInput
+        if let descriptor = try await worker.day(with: input.dayKey) { fresh = descriptor }
+        else {
+            fresh = ExplorationDayInput(dayKey: input.dayKey, dayStart: input.dayStart, identity: "deleted-v4",
+                dayID: nil, history: try await worker.beginSourceHistory(dayKey: input.dayKey), routeCount: 0, sourceRevision: "deleted")
+        }
+        // This same slice may already have published its planned revision.
+        // Fresh evidence must supersede both authoritative and pending output;
+        // reusing an equal revision could lose the codec's content tie-break.
+        let sourceID = "day:\(input.dayKey)"
+        let sources = ExplorationShardFileStore(rootURL: staging.rootURL)
+        let published = try await sources.read(sourceID: sourceID)?.revision ?? 0
+        let cache = ExplorationMergedCache(rootURL: staging.rootURL, shardStore: sources)
+        let pending = try await cache.pendingPreparationShard(sourceID: sourceID)?.revision ?? 0
+        let restartRevision = max(revision, max(published, pending) + 1)
+        let state = try staging.reset(input: fresh, revision: restartRevision, jobIdentity: jobIdentity)
+        return try await yieldSource(reason: "source changed", state: state, staging: staging, checkpoint: &checkpoint,
+            checkpointStore: checkpointStore, queue: queue, claimedWorkID: claimedWorkID)
+    }
+
+    private static func yieldSource(reason: String, state: ExplorationRasterStagingState,
+                                     staging: ExplorationRasterStaging,
+                                     checkpoint: inout ExplorationPreparationCheckpoint,
+                                     checkpointStore: ExplorationPreparationCheckpointStore,
+                                     queue: ExplorationWorkQueue, claimedWorkID: String?) async throws -> ExplorationPreparationResult {
+        try staging.save(state)
+        checkpoint.lastYieldReason = reason; checkpoint.activeStage = .sourceFetch
+        checkpoint.pendingDerivedWork = true; checkpoint.readiness = .partiallyReady
+        checkpoint.isProcessing = false; checkpoint.processingLeaseUntil = nil
+        checkpoint.continuationIndex = state.continuationIndex; checkpoint.updatedAt = .now
+        if let claimedWorkID { try await queue.continueLater(claimedWorkID) }
+        try await checkpointStore.save(checkpoint)
+        return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
     }
 
     private static func prepareRaster(input: ExplorationDayInput, worker: ExplorationPreparationSourceWorker,

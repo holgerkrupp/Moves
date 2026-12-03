@@ -166,6 +166,7 @@
 		F6A300014000000100000005 /* ExplorationContinuationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6A300014000000100000006 /* ExplorationContinuationTests.swift */; };
 		F60000014000000100000007 /* ExplorationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000014000000100000008 /* ExplorationTests.swift */; };
 		F6A300014000000100000001 /* ExplorationSourceReconciliation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6A300014000000100000002 /* ExplorationSourceReconciliation.swift */; };
+		F6A300014000000100000007 /* ExplorationSourceHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6A300014000000100000008 /* ExplorationSourceHistory.swift */; };
 		F60000014000000100000009 /* ExplorationPreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6000001400000010000000A /* ExplorationPreparation.swift */; };
 		F6000001400000010000000B /* ExplorationPreparationDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6000001400000010000000C /* ExplorationPreparationDebugView.swift */; };
 		F6000001400000010000000D /* FogOfWorldDebugImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6000001400000010000000E /* FogOfWorldDebugImporter.swift */; };
@@ -435,6 +436,7 @@
 		F6A300014000000100000006 /* ExplorationContinuationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorationContinuationTests.swift; sourceTree = "<group>"; };
 		F60000014000000100000008 /* ExplorationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorationTests.swift; sourceTree = "<group>"; };
 		F6A300014000000100000002 /* ExplorationSourceReconciliation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorationSourceReconciliation.swift; sourceTree = "<group>"; };
+		F6A300014000000100000008 /* ExplorationSourceHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorationSourceHistory.swift; sourceTree = "<group>"; };
 		F6000001400000010000000A /* ExplorationPreparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorationPreparation.swift; sourceTree = "<group>"; };
 		F6000001400000010000000C /* ExplorationPreparationDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorationPreparationDebugView.swift; sourceTree = "<group>"; };
 		F6000001400000010000000E /* FogOfWorldDebugImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FogOfWorldDebugImporter.swift; sourceTree = "<group>"; };
@@ -606,6 +608,7 @@
 				F60000014000000100000005 /* ExplorationShards.swift */,
 				F60000014000000100000006 /* ExplorationCache.swift */,
 				F6000001400000010000000A /* ExplorationPreparation.swift */,
+				F6A300014000000100000008 /* ExplorationSourceHistory.swift */,
 				F6A300014000000100000002 /* ExplorationSourceReconciliation.swift */,
 				F6000001400000010000000C /* ExplorationPreparationDebugView.swift */,
 				F6000001400000010000000E /* FogOfWorldDebugImporter.swift */,
@@ -1190,6 +1193,7 @@
 				F60000014000000100000002 /* ExplorationShards.swift in Sources */,
 				F60000014000000100000003 /* ExplorationCache.swift in Sources */,
 				F60000014000000100000009 /* ExplorationPreparation.swift in Sources */,
+				F6A300014000000100000007 /* ExplorationSourceHistory.swift in Sources */,
 				F6A300014000000100000001 /* ExplorationSourceReconciliation.swift in Sources */,
 				F6000001400000010000000B /* ExplorationPreparationDebugView.swift in Sources */,
 				F6000001400000010000000D /* FogOfWorldDebugImporter.swift in Sources */,

@@ -22,12 +22,15 @@ enum ExplorationSourceReconciliation {
             let keys = try await worker.dayKeys(after: checkpoint.sourceReconciliationAfterDayKey, limit: limit)
             for key in keys {
                 try check(deadline)
-                let revision = try await worker.sourceRevision(dayKey: key)
                 let completed = try ExplorationPreparation.completedSourceRevision(dayKey: key, rootURL: rootURL)
+                let history = try await ExplorationPreparation.reconcileCompletedSource(
+                    dayKey: key, rootURL: rootURL, worker: worker, deadline: deadline
+                )
+                if case .pending = history { return true }
                 // Unprepared future days already belong to the historical
                 // cursor. Older inserted days and prepared revisions need repair.
                 let alreadyTraversed = checkpoint.nextDayKey.map { key <= $0 } ?? false
-                if revision != completed, completed != nil || alreadyTraversed {
+                if case .changed = history, completed != nil || alreadyTraversed {
                     try await workQueue.enqueue(dayKeys: [key], lane: .synchronizedShard)
                 }
                 checkpoint.sourceReconciliationAfterDayKey = key
@@ -61,8 +64,9 @@ enum ExplorationSourceReconciliation {
     /// Fog evidence remains independent of SwiftData and is never removed here.
     static func preparedDayKeys(rootURL: URL) throws -> [String] {
         let directory = rootURL.appending(path: "v1/sources", directoryHint: .isDirectory)
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let files = FileManager.default.fileExists(atPath: directory.path)
+            ? try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) : []
+        let published: [String] = files
             .filter { $0.pathExtension == "exploration" }
             .compactMap { file in
                 var name = file.deletingPathExtension().lastPathComponent.replacing("_", with: "/").replacing("-", with: "+")
@@ -70,7 +74,16 @@ enum ExplorationSourceReconciliation {
                 guard let data = Data(base64Encoded: name), let sourceID = String(data: data, encoding: .utf8),
                       sourceID.hasPrefix("day:") else { return nil }
                 return String(sourceID.dropFirst(4))
-            }.sorted()
+            }
+        // A remote deletion can arrive before a partial source has ever been
+        // published. Include private cursor owners so their staged coordinates
+        // and bitmaps are removed by the same queued tombstone path.
+        let staging = rootURL.appending(path: "v1/preparation-days", directoryHint: .isDirectory)
+        let staged = FileManager.default.fileExists(atPath: staging.path)
+            ? try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
+                .filter { FileManager.default.fileExists(atPath: $0.appending(path: "state.json").path) }
+                .map(\.lastPathComponent) : []
+        return Set(published + staged).sorted()
     }
 
     private static func check(_ deadline: ContinuousClock.Instant?) throws {
