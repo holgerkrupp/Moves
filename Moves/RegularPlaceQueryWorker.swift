@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import os
 import SwiftData
 
 /// A visit row safe to move between the SwiftData worker and presentation actors.
@@ -122,6 +123,15 @@ actor RegularPlaceQueryWorker {
         cachedSettingsSnapshot = nil
     }
 
+    func localName(for sample: TimelineSampleSnapshot) throws -> String? {
+        let definitions = try modelContext.fetch(FetchDescriptor<KnownLocation>()).map(RegularPlaceDefinitionDTO.init)
+        var diagnostics = RegularPlaceRecognitionDiagnostics(definitions: definitions, source: "provisional")
+        diagnostics.record(coordinate: sample.coordinate, accuracy: sample.horizontalAccuracy)
+        diagnostics.log()
+        return RegularPlaceMatcher.automaticMatch(coordinate: sample.coordinate,
+                                                 accuracy: sample.horizontalAccuracy, among: definitions)?.name
+    }
+
     func visits(regularPlaceID: UUID, offset: Int = 0, limit: Int = 50) throws -> RegularPlacePage {
         let predicate = #Predicate<VisitPlace> { $0.regularPlaceID == regularPlaceID }
         var descriptor = FetchDescriptor<VisitPlace>(
@@ -140,9 +150,11 @@ actor RegularPlaceQueryWorker {
         guard let visit = try modelContext.fetch(descriptor).first,
               contains(visit, in: definition) else { return false }
         let changed = visit.regularPlaceID != definition.id || visit.regularPlaceName != definition.name
+            || visit.regularPlaceAssignmentIsManual != true
         guard changed else { return true }
         visit.regularPlaceID = definition.id
         visit.regularPlaceName = definition.name
+        visit.regularPlaceAssignmentIsManual = true
         let dayKey = Self.dayKey(for: visit)
         try modelContext.save()
         Self.postVisitChanges(dayKeys: [dayKey], objectID: visit.id)
@@ -495,21 +507,17 @@ actor RegularPlaceQueryWorker {
                     let previousID = visit.regularPlaceID
                     let previousName = visit.regularPlaceName
                     let hasManualLabel = visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                    if hasManualLabel {
+                    if hasManualLabel || visit.regularPlaceAssignmentIsManual == true {
                         if visit.regularPlaceID == location.id, visit.regularPlaceName != location.name {
                             visit.regularPlaceName = location.name
                         }
                     } else {
-                        if previousID == location.id || previousID == replacedID {
-                            visit.regularPlaceID = nil
-                            visit.regularPlaceName = nil
+                        // An intentional merge redirects the old identity before matching.
+                        if let replacedID, replacedID != location.id, previousID == replacedID {
+                            visit.regularPlaceID = location.id
+                            visit.regularPlaceName = location.name
                         }
-                        if let match = RegularPlaceMatcher.match(coordinate: visit.coordinate,
-                                                                accuracy: visit.horizontalAccuracy,
-                                                                among: definitionsToUse) {
-                            visit.regularPlaceID = match.id
-                            visit.regularPlaceName = match.name
-                        }
+                        RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: definitionsToUse)
                     }
                     if previousID != visit.regularPlaceID || previousName != visit.regularPlaceName {
                         batchChangedCount += 1
@@ -568,6 +576,7 @@ actor RegularPlaceQueryWorker {
                     batchChangedDayKeys.insert(Self.dayKey(for: visit))
                     visit.regularPlaceID = nil
                     visit.regularPlaceName = nil
+                    visit.regularPlaceAssignmentIsManual = nil
                     if visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                        let match = RegularPlaceMatcher.match(coordinate: visit.coordinate,
                                                              accuracy: visit.horizontalAccuracy,
@@ -698,13 +707,14 @@ actor RegularPlaceQueryWorker {
 }
 
 extension RegularPlaceMatcher {
-    static func match(
+    static func matchingDefinitions(
         coordinate: CLLocationCoordinate2D,
         accuracy: CLLocationAccuracy,
         among definitions: [RegularPlaceDefinitionDTO]
-    ) -> RegularPlaceDefinitionDTO? {
-        guard CLLocationCoordinate2DIsValid(coordinate), accuracy.isFinite, accuracy >= 0 else { return nil }
+    ) -> [RegularPlaceDefinitionDTO] {
+        guard CLLocationCoordinate2DIsValid(coordinate), accuracy.isFinite, accuracy >= 0 else { return [] }
         return definitions.compactMap { definition -> (RegularPlaceDefinitionDTO, CLLocationDistance)? in
+            guard CLLocationCoordinate2DIsValid(definition.coordinate), definition.radiusMeters.isFinite else { return nil }
             let distance = CLLocation(latitude: definition.latitude, longitude: definition.longitude)
                 .distance(from: CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude))
             guard distance + accuracy <= max(definition.radiusMeters, 0) else { return nil }
@@ -712,6 +722,134 @@ extension RegularPlaceMatcher {
         }.sorted {
             if $0.1 != $1.1 { return $0.1 < $1.1 }
             return $0.0.id.uuidString < $1.0.id.uuidString
-        }.first?.0
+        }.map(\.0)
+    }
+
+    static func match(coordinate: CLLocationCoordinate2D, accuracy: CLLocationAccuracy,
+                      among definitions: [RegularPlaceDefinitionDTO]) -> RegularPlaceDefinitionDTO? {
+        matchingDefinitions(coordinate: coordinate, accuracy: accuracy, among: definitions).first
+    }
+
+    /// Automatic recognition cannot choose confidently between overlapping saved places.
+    /// Explicit assignment keeps the existing strict containment and nearest-place policy.
+    static func automaticMatch(coordinate: CLLocationCoordinate2D, accuracy: CLLocationAccuracy,
+                               among definitions: [RegularPlaceDefinitionDTO]) -> RegularPlaceDefinitionDTO? {
+        let matches = matchingDefinitions(coordinate: coordinate, accuracy: accuracy, among: definitions)
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    /// One snapshot is shared by the caller's reconciliation batch. Weak observations
+    /// cannot erase an established identity; disjoint accurate evidence can correct it.
+    @discardableResult
+    static func refreshAutomaticAssociation(of visit: VisitPlace,
+                                           coordinate: CLLocationCoordinate2D? = nil,
+                                           accuracy: CLLocationAccuracy? = nil,
+                                           definitions: [RegularPlaceDefinitionDTO]) -> Bool {
+        guard visit.regularPlaceAssignmentIsManual != true,
+              visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+              visit.provenance == .moves || visit.provenance == .inferredLocationSamples,
+              !(visit.incomingMoves + visit.outgoingMoves).contains(where: {
+                  $0.usesImportedRoute || $0.usesHealthWorkoutRoute || $0.transportModeProvenance != .automatic
+              }) else { return false }
+        let oldID = visit.regularPlaceID
+        let oldName = visit.regularPlaceName
+        let coordinate = coordinate ?? visit.coordinate
+        let accuracy = accuracy ?? visit.horizontalAccuracy
+        if let match = automaticMatch(coordinate: coordinate, accuracy: accuracy, among: definitions) {
+            visit.regularPlaceID = match.id
+            visit.regularPlaceName = match.name
+        } else if let id = visit.regularPlaceID {
+            if let definition = definitions.first(where: { $0.id == id }) {
+                let distance = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                    .distance(from: CLLocation(latitude: definition.latitude, longitude: definition.longitude))
+                // Accuracy disks which overlap the region remain inconclusive.
+                if accuracy.isFinite, accuracy >= 0, CLLocationCoordinate2DIsValid(coordinate),
+                   distance > max(definition.radiusMeters, 0) + accuracy {
+                    visit.regularPlaceID = nil
+                    visit.regularPlaceName = nil
+                } else {
+                    visit.regularPlaceName = definition.name
+                }
+            } else {
+                visit.regularPlaceID = nil
+                visit.regularPlaceName = nil
+            }
+        }
+        return oldID != visit.regularPlaceID || oldName != visit.regularPlaceName
+    }
+
+    /// A duplicate may carry supported identity which its coarser canonical fix
+    /// cannot independently establish. Never copy a name contradicted by that fix.
+    @discardableResult
+    static func mergeAssociation(from source: VisitPlace, into destination: VisitPlace,
+                                 definitions: [RegularPlaceDefinitionDTO]) -> Bool {
+        guard destination.provenance == .moves || destination.provenance == .inferredLocationSamples,
+              !(destination.incomingMoves + destination.outgoingMoves).contains(where: {
+                  $0.usesImportedRoute || $0.usesHealthWorkoutRoute || $0.transportModeProvenance != .automatic
+              }) else { return false }
+        let oldID = destination.regularPlaceID
+        let oldName = destination.regularPlaceName
+        if source.regularPlaceAssignmentIsManual == true,
+           destination.regularPlaceAssignmentIsManual != true,
+           (destination.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+            || destination.userLabel == source.userLabel),
+           let definition = definitions.first(where: { $0.id == source.regularPlaceID }),
+           destination.horizontalAccuracy >= 0,
+           CLLocation(latitude: destination.latitude, longitude: destination.longitude)
+            .distance(from: CLLocation(latitude: definition.latitude, longitude: definition.longitude))
+                <= definition.radiusMeters + destination.horizontalAccuracy {
+            destination.regularPlaceID = definition.id
+            destination.regularPlaceName = definition.name
+            destination.regularPlaceAssignmentIsManual = true
+            return oldID != destination.regularPlaceID || oldName != destination.regularPlaceName
+        }
+        refreshAutomaticAssociation(of: destination, definitions: definitions)
+        guard destination.regularPlaceAssignmentIsManual != true,
+              destination.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+              destination.regularPlaceID == nil,
+              let sourceID = source.regularPlaceID,
+              let definition = definitions.first(where: { $0.id == sourceID }) else {
+            return oldID != destination.regularPlaceID || oldName != destination.regularPlaceName
+        }
+        let distance = CLLocation(latitude: destination.latitude, longitude: destination.longitude)
+            .distance(from: CLLocation(latitude: definition.latitude, longitude: definition.longitude))
+        let sourceDistance = CLLocation(latitude: source.latitude, longitude: source.longitude)
+            .distance(from: CLLocation(latitude: definition.latitude, longitude: definition.longitude))
+        if destination.horizontalAccuracy >= 0,
+           distance <= max(definition.radiusMeters, 0) + destination.horizontalAccuracy,
+           source.regularPlaceAssignmentIsManual == true || sourceDistance <= max(definition.radiusMeters, 0) {
+            destination.regularPlaceID = definition.id
+            destination.regularPlaceName = definition.name
+            destination.regularPlaceAssignmentIsManual = source.regularPlaceAssignmentIsManual
+        }
+        return oldID != destination.regularPlaceID || oldName != destination.regularPlaceName
+    }
+}
+
+struct RegularPlaceRecognitionDiagnostics {
+    private let definitions: [RegularPlaceDefinitionDTO]
+    private let source: String
+    private var attempts = 0
+    private var successes = 0
+    private var ambiguous = 0
+    private var noFit = 0
+    private var accurate = 0
+
+    init(definitions: [RegularPlaceDefinitionDTO], source: String) {
+        self.definitions = definitions
+        self.source = source
+    }
+
+    mutating func record(coordinate: CLLocationCoordinate2D, accuracy: Double) {
+        attempts += 1
+        if accuracy >= 0 && accuracy <= 50 { accurate += 1 }
+        let count = RegularPlaceMatcher.matchingDefinitions(coordinate: coordinate, accuracy: accuracy, among: definitions).count
+        if count == 1 { successes += 1 } else if count > 1 { ambiguous += 1 } else { noFit += 1 }
+    }
+
+    func log() {
+        let smallRadii = definitions.filter { $0.radiusMeters <= 100 }.count
+        Logger(subsystem: Bundle.main.bundleIdentifier ?? "Moves", category: "RegularPlaces")
+            .debug("Recognition source=\(source, privacy: .public) definitions=\(definitions.count) radiusUpTo100m=\(smallRadii) attempts=\(attempts) fit=\(successes) noFit=\(noFit) ambiguous=\(ambiguous) accuracyUpTo50m=\(accurate)")
     }
 }

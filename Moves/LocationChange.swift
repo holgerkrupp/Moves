@@ -1278,7 +1278,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         let hasUserLabel = !(place.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasAutoLabel = !(place.autoLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
-        guard !hasUserLabel, !hasAutoLabel else { return }
+        guard !hasUserLabel, !hasAutoLabel, place.regularPlaceName?.isEmpty != false else { return }
         guard place.horizontalAccuracy <= 180 else { return }
 
         if let resolvedName = await placeNameResolver.resolveName(for: place.coordinate) {

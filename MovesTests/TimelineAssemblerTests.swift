@@ -3794,6 +3794,46 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == fixture.loop.id })
     }
 
+    func testRepairRecognizesExistingInferredStayAndLateVisitWithoutChangingEvidence() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 5, 0], duration: 600, existingNoise: false)
+        let snapshots = fixture.samples.map(TimelineSampleSnapshot.init)
+        let window = ReconstructedJourneyWindow(kind: .stationary, samples: snapshots,
+            startDate: fixture.window.startDate, endDate: fixture.window.endDate,
+            transportMode: .stationary, confidence: .weak)
+        _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        let original = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<VisitPlace>()).first)
+        XCTAssertNil(original.regularPlaceID)
+        let home = KnownLocation(name: "Home", latitude: snapshots[0].latitude, longitude: snapshots[0].longitude, radiusMeters: 50)
+        fixture.context.insert(home)
+        try fixture.context.save()
+        _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: false)
+        XCTAssertEqual(original.regularPlaceID, home.id)
+        XCTAssertEqual(original.regularPlaceName, "Home")
+        let confirmed = try fixture.repository.addOrUpdateVisit(from: MockVisit(coordinate: original.coordinate,
+            horizontalAccuracy: 10, arrivalDate: original.arrivalDate.addingTimeInterval(30),
+            departureDate: try XCTUnwrap(original.departureDate)))
+        XCTAssertEqual(confirmed.id, original.id)
+        XCTAssertEqual(confirmed.regularPlaceID, home.id)
+        XCTAssertNil(confirmed.autoLabel, "A real visit must drop the Possible stay placeholder")
+        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), 1)
+        XCTAssertEqual(fixture.samples.map(TimelineSampleSnapshot.init), snapshots)
+    }
+
+    func testWeakStayDoesNotNameBroadAreaFromOnePreciseAnchor() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 500], duration: 600, existingNoise: false)
+        let first = fixture.samples[0]
+        let home = KnownLocation(name: "Home", latitude: first.latitude, longitude: first.longitude, radiusMeters: 50)
+        fixture.context.insert(home)
+        try fixture.context.save()
+        let window = ReconstructedJourneyWindow(kind: .stationary, samples: fixture.samples.map(TimelineSampleSnapshot.init),
+            startDate: fixture.window.startDate, endDate: fixture.window.endDate,
+            transportMode: .stationary, confidence: .weak)
+        _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        let stay = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<VisitPlace>()).first)
+        XCTAssertNil(stay.regularPlaceID)
+        XCTAssertEqual(stay.autoLabel, "Possible stay")
+    }
+
     func testLateCLVisitUpgradesInferredStationaryStopWithoutDuplication() throws {
         let fixture = try makeMultimodalPersistenceFixture()
         let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
@@ -4188,6 +4228,43 @@ final class TimelinePresentationEpochTests: XCTestCase {
 
 @MainActor
 final class TimelineDayPresentationWorkerTests: XCTestCase {
+    func testEndpointAndProvisionalNamesResolveLocallyWithoutInventingVisits() async throws {
+        let schema = Schema([DayTimeline.self, VisitPlace.self, KnownLocation.self, MoveSegment.self, LocationSample.self])
+        let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        let start = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_790_000_000))
+        let home = KnownLocation(name: "Home", latitude: 52, longitude: 13, radiusMeters: 50)
+        let work = KnownLocation(name: "Work", latitude: 52.01, longitude: 13, radiusMeters: 50)
+        container.mainContext.insert(home)
+        container.mainContext.insert(work)
+        let move = MoveSegment(dedupeKey: "endpoint-labels", startDate: start.addingTimeInterval(60),
+            endDate: start.addingTimeInterval(600), transportMode: .walking, distanceMeters: 1000, stepCount: nil)
+        container.mainContext.insert(move)
+        for (index, definition) in [home, work].enumerated() {
+            let location = CLLocation(coordinate: definition.coordinate, altitude: 0, horizontalAccuracy: 5,
+                verticalAccuracy: -1, timestamp: index == 0 ? move.startDate : move.endDate)
+            let sample = LocationSample(location: location, source: .significantChange,
+                dedupeKey: "endpoint-\(index)", deviceIdentifier: "")
+            container.mainContext.insert(sample)
+            sample.moveSegment = move
+        }
+        try container.mainContext.save()
+        let snapshot = try await TimelineDayPresentationWorker(modelContainer: container)
+            .snapshot(dayStart: start, includeRouteGeometry: false)
+        let presented = try XCTUnwrap(snapshot.moves.first)
+        XCTAssertEqual(presented.startEndpointTitle, "Home")
+        XCTAssertEqual(presented.endEndpointTitle, "Work")
+        XCTAssertNil(presented.startPlace)
+        XCTAssertNil(presented.endPlace)
+        let latest = try XCTUnwrap(snapshot.samples.max(by: { $0.timestamp < $1.timestamp }))
+        let local = try await RegularPlaceQueryWorker(modelContainer: container).localName(for: latest)
+        XCTAssertEqual(local, "Work")
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<VisitPlace>()), 0)
+        let restored = try JSONDecoder().decode(TimelineMoveSnapshot.self, from: JSONEncoder().encode(presented))
+        XCTAssertEqual(restored.startEndpointTitle, "Home")
+        XCTAssertEqual(restored.endEndpointTitle, "Work")
+    }
+
     func testSelectedDaySnapshotRetainsDeviceLocalMatchedGeometry() async throws {
         let schema = Schema([DayTimeline.self, VisitPlace.self, KnownLocation.self, MoveSegment.self, LocationSample.self])
         let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)

@@ -808,6 +808,7 @@ enum TimelineDeletion {
         let payload = DeletedTimelineDay(day: day)
         context.delete(day)
         try context.save()
+        ExplorationIncrementalHooks.enqueueLiveDay(payload.dayKey)
         notifyImportedSummaryChanged()
         registerUndo(payload, in: context, undoManager: undoManager, actionName: "Delete Day")
     }
@@ -821,8 +822,13 @@ enum TimelineDeletion {
         guard let undoManager else { return }
         undoManager.registerUndo(withTarget: context) { context in
             payload.restore(in: context)
-            try? context.save()
-            notifyImportedSummaryChanged()
+            do {
+                try context.save()
+                for dayKey in payload.affectedDayKeys { ExplorationIncrementalHooks.enqueueLiveDay(dayKey) }
+                notifyImportedSummaryChanged()
+            } catch {
+                print("Failed to save restored timeline: \(error.localizedDescription)")
+            }
         }
         undoManager.setActionName(actionName)
     }
@@ -833,6 +839,7 @@ enum TimelineDeletion {
 }
 
 private protocol TimelineDeletionUndoPayload {
+    @MainActor var affectedDayKeys: [String] { get }
     @MainActor func restore(in context: ModelContext)
 }
 
@@ -847,6 +854,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
     let userLabel: String?
     let regularPlaceID: UUID?
     let regularPlaceName: String?
+    let regularPlaceAssignmentIsManual: Bool?
     let autoLabel: String?
     let comment: String?
     let createdAt: Date
@@ -865,6 +873,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
         userLabel = place.userLabel
         regularPlaceID = place.regularPlaceID
         regularPlaceName = place.regularPlaceName
+        regularPlaceAssignmentIsManual = place.regularPlaceAssignmentIsManual
         autoLabel = place.autoLabel
         comment = place.comment
         createdAt = place.createdAt
@@ -878,6 +887,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
         let place = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment)
         place.regularPlaceID = regularPlaceID
         place.regularPlaceName = regularPlaceName
+        place.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual
         place.id = id
         place.deviceIdentifier = deviceIdentifier
         place.createdAt = createdAt
@@ -1082,10 +1092,26 @@ private struct DeletedTimelineDay: TimelineDeletionUndoPayload {
     }
 }
 
+private extension DeletedTimelinePlace {
+    @MainActor var affectedDayKeys: [String] { [day?.dayKey ?? DayTimeline.makeDayKey(for: arrivalDate)] }
+}
+private extension DeletedTimelineMove {
+    @MainActor var affectedDayKeys: [String] { [day?.dayKey ?? DayTimeline.makeDayKey(for: startDate)] }
+}
+private extension DeletedTimelineSample {
+    @MainActor var affectedDayKeys: [String] { [day?.dayKey ?? DayTimeline.makeDayKey(for: timestamp)] }
+}
+private extension DeletedTimelineMergedPlace {
+    @MainActor var affectedDayKeys: [String] { Array(Set(place.affectedDayKeys + incoming.affectedDayKeys + outgoing.affectedDayKeys)) }
+}
+private extension DeletedTimelineDay {
+    @MainActor var affectedDayKeys: [String] { [dayKey] }
+}
+
 private struct DeletedTimelineDayPlace {
-    let id: UUID, deviceIdentifier: String, arrivalDate: Date, departureDate: Date?, latitude: Double, longitude: Double, horizontalAccuracy: Double, userLabel: String?, regularPlaceID: UUID?, regularPlaceName: String?, autoLabel: String?, comment: String?, photoAssetIDsRawValue: String?, createdAt: Date
-    init(_ place: VisitPlace) { id = place.id; deviceIdentifier = place.deviceIdentifier; arrivalDate = place.arrivalDate; departureDate = place.departureDate; latitude = place.latitude; longitude = place.longitude; horizontalAccuracy = place.horizontalAccuracy; userLabel = place.userLabel; regularPlaceID = place.regularPlaceID; regularPlaceName = place.regularPlaceName; autoLabel = place.autoLabel; comment = place.comment; photoAssetIDsRawValue = place.photoAssetIDsRawValue; createdAt = place.createdAt }
-    func makeModel(day: DayTimeline) -> VisitPlace { let p = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment); p.regularPlaceID = regularPlaceID; p.regularPlaceName = regularPlaceName; p.id = id; p.deviceIdentifier = deviceIdentifier; p.photoAssetIDsRawValue = photoAssetIDsRawValue; p.createdAt = createdAt; p.dayTimeline = day; return p }
+    let id: UUID, deviceIdentifier: String, arrivalDate: Date, departureDate: Date?, latitude: Double, longitude: Double, horizontalAccuracy: Double, userLabel: String?, regularPlaceID: UUID?, regularPlaceName: String?, regularPlaceAssignmentIsManual: Bool?, autoLabel: String?, comment: String?, photoAssetIDsRawValue: String?, createdAt: Date
+    init(_ place: VisitPlace) { id = place.id; deviceIdentifier = place.deviceIdentifier; arrivalDate = place.arrivalDate; departureDate = place.departureDate; latitude = place.latitude; longitude = place.longitude; horizontalAccuracy = place.horizontalAccuracy; userLabel = place.userLabel; regularPlaceID = place.regularPlaceID; regularPlaceName = place.regularPlaceName; regularPlaceAssignmentIsManual = place.regularPlaceAssignmentIsManual; autoLabel = place.autoLabel; comment = place.comment; photoAssetIDsRawValue = place.photoAssetIDsRawValue; createdAt = place.createdAt }
+    func makeModel(day: DayTimeline) -> VisitPlace { let p = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment); p.regularPlaceID = regularPlaceID; p.regularPlaceName = regularPlaceName; p.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual; p.id = id; p.deviceIdentifier = deviceIdentifier; p.photoAssetIDsRawValue = photoAssetIDsRawValue; p.createdAt = createdAt; p.dayTimeline = day; return p }
 }
 
 private struct DeletedTimelineDayMove {
@@ -1115,6 +1141,8 @@ final class VisitPlace {
     /// Regular Place classification is separate from a one-off user label.
     var regularPlaceID: UUID? = nil
     var regularPlaceName: String? = nil
+    /// Explicit assignment is authoritative; nil preserves compatibility with older history.
+    var regularPlaceAssignmentIsManual: Bool? = nil
     var autoLabel: String? = nil
     var comment: String? = nil
     /// The source that created this place. Nil keeps older records unchanged.
@@ -1687,6 +1715,9 @@ struct VisitPlaceSnapshot: Codable {
     let photoAssetIDsRawValue: String?
     let createdAt: Date
     let dayKey: String?
+    var regularPlaceID: UUID? = nil
+    var regularPlaceName: String? = nil
+    var regularPlaceAssignmentIsManual: Bool? = nil
 }
 
 struct MoveSegmentSnapshot: Codable {
@@ -1865,7 +1896,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     provenanceRawValue: place.provenanceRawValue,
                     photoAssetIDsRawValue: place.photoAssetIDsRawValue,
                     createdAt: place.createdAt,
-                    dayKey: place.dayTimeline?.dayKey
+                    dayKey: place.dayTimeline?.dayKey,
+                    regularPlaceID: place.regularPlaceID,
+                    regularPlaceName: place.regularPlaceName,
+                    regularPlaceAssignmentIsManual: place.regularPlaceAssignmentIsManual
                 )
             },
             moves: moves.map { move in
@@ -1946,6 +1980,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             place.id = placeSnapshot.id
             place.deviceIdentifier = placeSnapshot.deviceIdentifier ?? ""
             place.createdAt = placeSnapshot.createdAt
+            place.regularPlaceID = placeSnapshot.regularPlaceID
+            place.regularPlaceName = placeSnapshot.regularPlaceName
+            place.regularPlaceAssignmentIsManual = placeSnapshot.regularPlaceAssignmentIsManual
             place.provenanceRawValue = placeSnapshot.provenanceRawValue
             place.photoAssetIDsRawValue = placeSnapshot.photoAssetIDsRawValue
             if let dayKey = placeSnapshot.dayKey {
@@ -2029,6 +2066,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
     func runHistoricalDeduplication() throws -> HistoricalDeduplicationReport {
         let removedDayTimelineCount = try mergeDuplicateDayTimelines()
+        let definitions = try regularPlaceDefinitions()
         let placeCountBefore = try modelContext.fetchCount(FetchDescriptor<VisitPlace>())
         let moveCountBefore = try modelContext.fetchCount(FetchDescriptor<MoveSegment>())
 
@@ -2041,7 +2079,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
         for placeID in placeIDs {
             guard let place = try findPlace(byID: placeID) else { continue }
-            _ = try collapseDuplicatePlaces(around: place)
+            _ = try collapseDuplicatePlaces(around: place, definitions: definitions)
         }
 
         let moveIDs = try modelContext.fetch(
@@ -2114,6 +2152,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     }
 
     func addOrUpdateVisit(from visit: CLVisit) throws -> VisitPlace {
+        let definitions = try regularPlaceDefinitions()
+        var recognitionDiagnostics = RegularPlaceRecognitionDiagnostics(definitions: definitions, source: "OSVisit")
+        recognitionDiagnostics.record(coordinate: visit.coordinate, accuracy: visit.horizontalAccuracy)
+        defer { recognitionDiagnostics.log() }
         let arrival = normalizedArrivalDate(for: visit)
         let departure = normalizedDepartureDate(for: visit)
 
@@ -2127,25 +2169,23 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 existing.horizontalAccuracy = visit.horizontalAccuracy
                 existing.departureDate = departure
                 existing.provenance = .moves
-                if existing.autoLabel == "Inferred stop" { existing.autoLabel = nil }
+                if existing.autoLabel == "Inferred stop" || existing.autoLabel == "Possible stay" { existing.autoLabel = nil }
             }
             if let departure {
                 existing.departureDate = departure
             }
             existing.horizontalAccuracy = min(existing.horizontalAccuracy, visit.horizontalAccuracy)
-            if existing.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-               let regularPlace = try matchedRegularPlace(near: visit.coordinate, accuracy: existing.horizontalAccuracy) {
-                existing.regularPlaceID = regularPlace.id
-                existing.regularPlaceName = regularPlace.name
-            }
+            RegularPlaceMatcher.refreshAutomaticAssociation(of: existing, coordinate: visit.coordinate,
+                                                            accuracy: visit.horizontalAccuracy, definitions: definitions)
             existing.dayTimeline = try timeline(for: arrival)
-            let canonical = try collapseDuplicatePlaces(around: existing)
+            let canonical = try collapseDuplicatePlaces(around: existing, definitions: definitions)
             try saveIfNeeded()
             NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
             return canonical
         }
 
-        let regularPlace = try matchedRegularPlace(near: visit.coordinate, accuracy: visit.horizontalAccuracy)
+        let regularPlace = RegularPlaceMatcher.automaticMatch(coordinate: visit.coordinate,
+                                                              accuracy: visit.horizontalAccuracy, among: definitions)
 
         let place = VisitPlace(
             arrivalDate: arrival,
@@ -2160,7 +2200,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         place.deviceIdentifier = deviceIdentifier
         place.dayTimeline = try timeline(for: arrival)
         modelContext.insert(place)
-        let canonical = try collapseDuplicatePlaces(around: place)
+        let canonical = try collapseDuplicatePlaces(around: place, definitions: definitions)
         try saveIfNeeded()
         NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
         return canonical
@@ -2540,6 +2580,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         // boundary. A failed reconstruction must never roll back someone else's
         // pending samples or edits on this shared context.
         if modelContext.hasChanges { try modelContext.save() }
+        let definitions = try regularPlaceDefinitions()
+        var recognitionDiagnostics = RegularPlaceRecognitionDiagnostics(definitions: definitions, source: "inferred")
+        defer { recognitionDiagnostics.log() }
         var changedMoves: [MoveSegment] = []
         var hasChanges = false
         do {
@@ -2548,12 +2591,14 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 guard let anchor = window.routeSamples.min(by: { $0.horizontalAccuracy < $1.horizontalAccuracy }),
                       anchor.horizontalAccuracy >= 0, anchor.horizontalAccuracy <= 250 else { continue }
                 let coordinate = anchor.coordinate
+                recognitionDiagnostics.record(coordinate: coordinate, accuracy: anchor.horizontalAccuracy)
                 let extent = window.routeSamples.map {
                     Self.distanceMeters(from: coordinate, to: $0.coordinate)
                 }.max() ?? 0
                 let inferredAccuracy = max(20, anchor.horizontalAccuracy,
                     window.confidence == .weak ? extent : 0)
                 let inferredLabel = window.confidence == .weak ? "Possible stay" : "Inferred stop"
+                let recognitionAnchor = supportedRegularPlaceAnchor(in: window, definitions: definitions)
                 let near = places.filter { place in
                     place.deviceIdentifier == anchor.deviceIdentifier
                         && place.arrivalDate <= window.endDate
@@ -2563,11 +2608,18 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 }
                 // Actual CLVisit metadata and user labels are authoritative.
                 if let authoritative = near.first(where: { $0.provenance != .inferredLocationSamples }) {
+                    if RegularPlaceMatcher.refreshAutomaticAssociation(of: authoritative, definitions: definitions) {
+                        hasChanges = true
+                    }
                     for inferred in near where inferred.provenance == .inferredLocationSamples {
-                        guard inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                        guard inferred.regularPlaceAssignmentIsManual != true,
+                              inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                               inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                               (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
                         let inferredID = inferred.id
+                        if RegularPlaceMatcher.mergeAssociation(from: inferred, into: authoritative, definitions: definitions) {
+                            hasChanges = true
+                        }
                         detachInferredJourneyVisit(inferred, replacingWith: authoritative)
                         places.removeAll { $0.id == inferredID }
                         modelContext.delete(inferred)
@@ -2576,7 +2628,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     continue
                 }
                 if let inferred = near.first(where: { $0.provenance == .inferredLocationSamples }) {
-                    guard inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                    guard inferred.regularPlaceAssignmentIsManual != true,
+                              inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                           inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                           (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
                     if inferred.arrivalDate != window.startDate || inferred.departureDate != window.endDate
@@ -2595,6 +2648,13 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                         inferred.dayTimeline = try timeline(for: window.startDate)
                         hasChanges = true
                     }
+                    if recognitionAnchor != nil || inferred.regularPlaceID != nil,
+                       RegularPlaceMatcher.refreshAutomaticAssociation(of: inferred,
+                        coordinate: recognitionAnchor?.coordinate ?? inferred.coordinate,
+                        accuracy: recognitionAnchor?.horizontalAccuracy ?? inferred.horizontalAccuracy,
+                        definitions: definitions) {
+                        hasChanges = true
+                    }
                     continue
                 }
                 let place = VisitPlace(
@@ -2604,9 +2664,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 )
                 place.provenance = .inferredLocationSamples
                 place.deviceIdentifier = anchor.deviceIdentifier
-                if let regular = try matchedRegularPlace(near: coordinate, accuracy: anchor.horizontalAccuracy) {
-                    place.regularPlaceID = regular.id
-                    place.regularPlaceName = regular.name
+                if let recognitionAnchor {
+                    RegularPlaceMatcher.refreshAutomaticAssociation(of: place, coordinate: recognitionAnchor.coordinate,
+                                                                    accuracy: recognitionAnchor.horizontalAccuracy,
+                                                                    definitions: definitions)
                 }
                 place.dayTimeline = try timeline(for: window.startDate)
                 modelContext.insert(place)
@@ -2618,7 +2679,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             // actual visits, annotations, and protected linked routes survive.
             let stationary = accepted.filter { $0.kind == .stationary }
             for inferred in places where inferred.provenance == .inferredLocationSamples {
-                guard inferred.arrivalDate >= lower, (inferred.departureDate ?? inferred.arrivalDate) <= upper,
+                guard inferred.regularPlaceAssignmentIsManual != true,
+                      inferred.arrivalDate >= lower, (inferred.departureDate ?? inferred.arrivalDate) <= upper,
                       inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                       inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                       (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction),
@@ -2780,9 +2842,30 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         guard isEligibleForAutomaticContainmentReconciliation(move), !move.usesHighAccuracyRouteTracking else { return false }
         return !move.samples.contains { $0.source == .manualPreciseCapture }
             && [move.startPlace, move.endPlace].compactMap { $0 }.allSatisfy {
-                $0.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                $0.regularPlaceAssignmentIsManual != true
+                    && $0.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
                     && $0.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
             }
+    }
+
+    private func supportedRegularPlaceAnchor(in window: ReconstructedJourneyWindow,
+                                             definitions: [RegularPlaceDefinitionDTO]) -> TimelineSampleSnapshot? {
+        let samples = window.routeSamples.filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250 }
+        guard let best = samples.min(by: { $0.horizontalAccuracy < $1.horizontalAccuracy }),
+              let definition = RegularPlaceMatcher.automaticMatch(coordinate: best.coordinate,
+                  accuracy: best.horizontalAccuracy, among: definitions) else { return nil }
+        if window.confidence == .supported { return best }
+        // A broad Possible stay needs repeated precise observations at the same
+        // saved place. A single good fix must not name an entire uncertain area.
+        let corroborating = samples.filter {
+            RegularPlaceMatcher.automaticMatch(coordinate: $0.coordinate, accuracy: $0.horizontalAccuracy,
+                                               among: definitions)?.id == definition.id
+        }
+        guard let first = corroborating.map(\.timestamp).min(), let last = corroborating.map(\.timestamp).max(),
+              last.timeIntervalSince(first) >= 60,
+              samples.allSatisfy({ Self.distanceMeters(from: $0.coordinate, to: definition.coordinate)
+                  <= definition.radiusMeters + $0.horizontalAccuracy }) else { return nil }
+        return best
     }
 
     private func journeyEndpoint(
@@ -3290,7 +3373,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         }
     }
 
-    private func collapseDuplicatePlaces(around anchor: VisitPlace) throws -> VisitPlace {
+    private func collapseDuplicatePlaces(around anchor: VisitPlace,
+                                         definitions snapshot: [RegularPlaceDefinitionDTO]? = nil) throws -> VisitPlace {
         let windowStart = anchor.arrivalDate.addingTimeInterval(-Self.placeDedupeArrivalWindow)
         let windowEnd = anchor.arrivalDate.addingTimeInterval(Self.placeDedupeArrivalWindow)
 
@@ -3311,16 +3395,18 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             return anchor
         }
 
+        let definitions = try snapshot ?? regularPlaceDefinitions()
         let canonical = try canonicalPlace(from: duplicateGroup)
         for candidate in duplicateGroup where candidate.id != canonical.id {
-            mergePlace(candidate, into: canonical)
+            mergePlace(candidate, into: canonical, definitions: definitions)
             modelContext.delete(candidate)
         }
 
         return canonical
     }
 
-    private func mergePlace(_ source: VisitPlace, into destination: VisitPlace) {
+    private func mergePlace(_ source: VisitPlace, into destination: VisitPlace,
+                            definitions: [RegularPlaceDefinitionDTO]) {
         if destination.departureDate == nil,
            let incoming = source.departureDate {
             destination.departureDate = incoming
@@ -3330,6 +3416,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
            let userLabel = source.userLabel,
            !userLabel.isEmpty {
             destination.userLabel = userLabel
+        }
+
+        if destination.comment?.isEmpty ?? true, let comment = source.comment, !comment.isEmpty {
+            destination.comment = comment
         }
 
         if destination.autoLabel?.isEmpty ?? true,
@@ -3342,7 +3432,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             destination.dayTimeline = source.dayTimeline
         }
 
-        destination.horizontalAccuracy = min(destination.horizontalAccuracy, source.horizontalAccuracy)
+        RegularPlaceMatcher.mergeAssociation(from: source, into: destination, definitions: definitions)
+        // Accuracy belongs to the stored coordinate, not a different duplicate's fix.
 
         for move in source.outgoingMoves {
             move.startPlace = destination
@@ -3524,6 +3615,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     }
 
     private func isDuplicatePlace(_ lhs: VisitPlace, comparedTo rhs: VisitPlace) -> Bool {
+        if let left = lhs.userLabel, !left.isEmpty, let right = rhs.userLabel, !right.isEmpty, left != right { return false }
+        if let left = lhs.comment, !left.isEmpty, let right = rhs.comment, !right.isEmpty, left != right { return false }
+        if lhs.regularPlaceAssignmentIsManual == true, rhs.regularPlaceAssignmentIsManual == true,
+           lhs.regularPlaceID != rhs.regularPlaceID { return false }
         let coordinateDistance = Self.distanceMeters(from: lhs.coordinate, to: rhs.coordinate)
         guard coordinateDistance <= Self.placeDedupeDistanceThreshold else {
             return false
@@ -3986,6 +4081,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         return zip(locations, locations.dropFirst()).reduce(0) { partialResult, pair in
             partialResult + pair.0.distance(from: pair.1)
         }
+    }
+
+    private func regularPlaceDefinitions() throws -> [RegularPlaceDefinitionDTO] {
+        try modelContext.fetch(FetchDescriptor<KnownLocation>()).map(RegularPlaceDefinitionDTO.init)
     }
 
     private func matchedRegularPlace(

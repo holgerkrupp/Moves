@@ -54,6 +54,9 @@ enum TimelineMutationNotifier {
     static let dayKeyUserInfoKey = "dayKey"
 
     static func didChange(dayKey: String?, objectID: UUID? = nil) {
+        if let dayKey {
+            ExplorationIncrementalHooks.enqueueLiveDay(dayKey)
+        }
         #if os(iOS)
         TimelinePresentationCacheInvalidator.invalidate(dayKey: dayKey)
         #endif

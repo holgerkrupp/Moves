@@ -391,6 +391,110 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
     }
 
     @MainActor
+    func testAutomaticRecognitionKeepsWeakIdentityButCorrectsDisjointEvidence() throws {
+        let definition = RegularPlaceDefinitionDTO(id: UUID(), name: "Home", latitude: 52, longitude: 13, radiusMeters: 50)
+        let visit = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 5)
+        XCTAssertTrue(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [definition]))
+        XCTAssertEqual(visit.regularPlaceID, definition.id)
+        visit.horizontalAccuracy = 100
+        XCTAssertFalse(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [definition]))
+        XCTAssertEqual(visit.regularPlaceID, definition.id, "A coarser observation cannot disprove Home")
+        visit.latitude = 53
+        visit.horizontalAccuracy = 5
+        XCTAssertTrue(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [definition]))
+        XCTAssertNil(visit.regularPlaceID)
+        XCTAssertNil(visit.regularPlaceName)
+    }
+
+    @MainActor
+    func testAutomaticRecognitionRejectsAmbiguousAndCoarseObservationsWithoutChangingRadii() {
+        let home = RegularPlaceDefinitionDTO(id: UUID(), name: "Home", latitude: 52, longitude: 13, radiusMeters: 50)
+        let nearby = RegularPlaceDefinitionDTO(id: UUID(), name: "Nearby", latitude: 52, longitude: 13, radiusMeters: 50)
+        XCTAssertNil(RegularPlaceMatcher.automaticMatch(coordinate: home.coordinate, accuracy: 5, among: [home, nearby]))
+        XCTAssertNil(RegularPlaceMatcher.automaticMatch(coordinate: home.coordinate, accuracy: 60, among: [home]))
+        XCTAssertNotNil(RegularPlaceMatcher.match(coordinate: home.coordinate, accuracy: 5, among: [home, nearby]),
+                        "Explicit assignment retains its deterministic strict matching policy")
+        XCTAssertEqual(home.radiusMeters, 50)
+    }
+
+    @MainActor
+    func testAutomaticRecognitionProtectsManualLabelsAssignmentsAndImportedEndpoints() throws {
+        let container = try makeContainer()
+        let home = RegularPlaceDefinitionDTO(id: UUID(), name: "Home", latitude: 52, longitude: 13, radiusMeters: 50)
+        let visit = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 5,
+                               userLabel: "Custom")
+        XCTAssertFalse(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [home]))
+        XCTAssertEqual(visit.userLabel, "Custom")
+        visit.userLabel = nil
+        visit.regularPlaceAssignmentIsManual = true
+        visit.regularPlaceID = UUID()
+        visit.regularPlaceName = "Assigned"
+        XCTAssertFalse(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [home]))
+        XCTAssertEqual(visit.regularPlaceName, "Assigned")
+        visit.regularPlaceAssignmentIsManual = nil
+        visit.regularPlaceID = nil
+        visit.regularPlaceName = nil
+        let imported = MoveSegment(dedupeKey: "protected-import", startDate: .now, endDate: .now.addingTimeInterval(60),
+                                   transportMode: .walking, distanceMeters: 100, stepCount: nil)
+        container.mainContext.insert(visit)
+        container.mainContext.insert(imported)
+        imported.startPlace = visit
+        imported.transportModeProvenanceRawValue = TransportModeProvenance.manual.rawValue
+        XCTAssertFalse(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [home]))
+        XCTAssertNil(visit.regularPlaceID)
+        imported.transportModeProvenanceRawValue = TransportModeProvenance.automatic.rawValue
+        imported.importedRouteData = Data()
+        XCTAssertFalse(RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: [home]))
+        XCTAssertNil(visit.regularPlaceID)
+    }
+
+    @MainActor
+    func testDuplicateAssociationSurvivesCoarseCanonicalFixAndRejectsContradictoryLocation() {
+        let home = RegularPlaceDefinitionDTO(id: UUID(), name: "Home renamed", latitude: 52, longitude: 13, radiusMeters: 50)
+        let source = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 5)
+        source.regularPlaceID = home.id
+        source.regularPlaceName = "Home"
+        let canonical = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 100)
+        XCTAssertTrue(RegularPlaceMatcher.mergeAssociation(from: source, into: canonical, definitions: [home]))
+        XCTAssertEqual(canonical.regularPlaceID, home.id)
+        XCTAssertEqual(canonical.regularPlaceName, home.name)
+        let distant = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 53, longitude: 13, horizontalAccuracy: 5)
+        XCTAssertFalse(RegularPlaceMatcher.mergeAssociation(from: source, into: distant, definitions: [home]))
+        XCTAssertNil(distant.regularPlaceID)
+    }
+
+    @MainActor
+    func testDuplicateMergeKeepsDeliberateAssignmentOverAutomaticCandidate() {
+        let home = RegularPlaceDefinitionDTO(id: UUID(), name: "Home", latitude: 52, longitude: 13, radiusMeters: 100)
+        let nearby = RegularPlaceDefinitionDTO(id: UUID(), name: "Nearby", latitude: 52.0005, longitude: 13, radiusMeters: 20)
+        let source = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52.0005, longitude: 13, horizontalAccuracy: 5)
+        source.regularPlaceID = nearby.id
+        source.regularPlaceName = nearby.name
+        source.regularPlaceAssignmentIsManual = true
+        let canonical = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 50)
+        XCTAssertTrue(RegularPlaceMatcher.mergeAssociation(from: source, into: canonical, definitions: [home, nearby]))
+        XCTAssertEqual(canonical.regularPlaceID, nearby.id)
+        XCTAssertEqual(canonical.regularPlaceAssignmentIsManual, true)
+    }
+
+    @MainActor
+    func testExplicitSelectedVisitAssignmentPersistsItsAuthority() async throws {
+        let container = try makeContainer()
+        let location = KnownLocation(name: "Home", latitude: 52, longitude: 13, radiusMeters: 50)
+        let visit = VisitPlace(arrivalDate: .now, departureDate: nil, latitude: 52, longitude: 13, horizontalAccuracy: 5)
+        container.mainContext.insert(location)
+        container.mainContext.insert(visit)
+        try container.mainContext.save()
+        let worker = RegularPlaceQueryWorker(modelContainer: container)
+        let assigned = try await worker.assignSelectedVisit(visitID: visit.id, to: RegularPlaceDefinitionDTO(location))
+        XCTAssertTrue(assigned)
+        let fresh = ModelContext(container)
+        let saved = try XCTUnwrap(fresh.fetch(FetchDescriptor<VisitPlace>()).first)
+        XCTAssertEqual(saved.regularPlaceAssignmentIsManual, true)
+        XCTAssertEqual(saved.regularPlaceID, location.id)
+    }
+
+    @MainActor
     private func makeContainer() throws -> ModelContainer {
         let schema = Schema([DayTimeline.self, VisitPlace.self, KnownLocation.self, MoveSegment.self, LocationSample.self])
         let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)

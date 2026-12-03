@@ -2884,7 +2884,7 @@ private struct MacInspector: View {
                 LabeledContent("Duration", value: formatDuration(move.timelineDuration))
                 LabeledContent("Distance", value: formatDistance(move.distanceMeters))
             }
-            Section("Route") { LabeledContent("Samples", value: move.samples.count.formatted()); LabeledContent("Source", value: move.usesHealthWorkoutRoute ? "Health workout route" : move.usesHighAccuracyRouteTracking ? "Route tracking" : "Location history"); if let start = move.startPlace { LabeledContent("From", value: start.displayTitle) }; if let end = move.endPlace { LabeledContent("To", value: end.displayTitle) } }
+            MacMoveRouteMetadata(move: move)
             if let comment = move.comment, !comment.isEmpty { Section("Comment") { Text(comment) } }
             Section("Record") { LabeledContent("ID", value: move.id.uuidString) }
             Section("Actions") {
@@ -2897,18 +2897,48 @@ private struct MacInspector: View {
         guard move.transportMode != mode else { return }
 
         let previousMode = move.transportMode
+        let previousProvenance = move.transportModeProvenance
         let previousManualCoordinates = move.manualRouteCoordinatesData
 
-        move.transportMode = mode
+        move.setTransportMode(mode, provenance: .manual)
         move.clearCachedRouteCoordinates()
         move.clearManualRouteCoordinates()
 
         do {
             try modelContext.save()
+            TimelineMutationNotifier.didChange(dayKey: move.dayTimeline?.dayKey, objectID: move.id)
         } catch {
-            move.transportMode = previousMode
+            move.setTransportMode(previousMode, provenance: previousProvenance)
             move.manualRouteCoordinatesData = previousManualCoordinates
             transportModeSaveError = error.localizedDescription
+        }
+    }
+}
+
+private struct MacMoveRouteMetadata: View {
+    let move: MoveSegment
+    @Query private var knownLocations: [KnownLocation]
+
+    var body: some View {
+        let definitions = knownLocations.map(RegularPlaceDefinitionDTO.init)
+        let mayResolveEndpoint = move.transportModeProvenance == .automatic
+            && !move.usesImportedRoute && !move.usesHealthWorkoutRoute
+        let first = mayResolveEndpoint ? move.samples.min(by: { $0.timestamp < $1.timestamp }) : nil
+        let last = mayResolveEndpoint ? move.samples.max(by: { $0.timestamp < $1.timestamp }) : nil
+        let start = move.startPlace?.displayTitle ?? first.flatMap {
+            RegularPlaceMatcher.automaticMatch(coordinate: $0.coordinate, accuracy: $0.horizontalAccuracy,
+                                              among: definitions)?.name
+        }
+        let end = move.endPlace?.displayTitle ?? last.flatMap {
+            RegularPlaceMatcher.automaticMatch(coordinate: $0.coordinate, accuracy: $0.horizontalAccuracy,
+                                              among: definitions)?.name
+        }
+        Section("Route") {
+            LabeledContent("Samples", value: move.samples.count.formatted())
+            LabeledContent("Source", value: move.usesHealthWorkoutRoute ? "Health workout route"
+                : move.usesHighAccuracyRouteTracking ? "Route tracking" : "Location history")
+            if let start { LabeledContent("From", value: start) }
+            if let end { LabeledContent("To", value: end) }
         }
     }
 }

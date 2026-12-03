@@ -85,6 +85,7 @@ struct DayTimelinePage: View {
 }
 
 struct DayTimelinePageContent: View {
+    @Query(sort: \KnownLocation.name) private var regularPlaceModels: [KnownLocation]
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var undoController: AppUndoController
@@ -558,6 +559,13 @@ struct DayTimelinePageContent: View {
                 presentationGeneration &+= 1
             }
         }
+        .onChange(of: regularPlaceModels.map(RegularPlaceDefinitionDTO.init)) { _, _ in
+            // Small definition-table changes (including sync) invalidate saved names,
+            // without a history scan or a startup reconciliation pass.
+            TimelinePresentationCacheInvalidator.removePersisted(dayKey: dayTimeline.dayKey)
+            TimelinePresentationCacheInvalidator.invalidateAll()
+            presentationGeneration &+= 1
+        }
         .onChange(of: dayTimeline.dayKey) { _, _ in
             presentationGeneration = 0
             importedDataStatus = nil
@@ -1028,7 +1036,7 @@ struct DayTimelinePageContent: View {
 
     private var provisionalSampleLookupKey: String {
         guard let latestSample = presentationCache.latestSample else { return "none" }
-        return Self.sampleLookupKey(for: latestSample, sampleCount: presentationCache.sampleCount)
+        return Self.sampleLookupKey(for: latestSample, sampleCount: presentationCache.sampleCount) + "|\(presentationGeneration)"
     }
 
     private func provisionalSampleTitle(for sample: TimelineSampleSnapshot) -> String? {
@@ -1048,6 +1056,13 @@ struct DayTimelinePageContent: View {
         let key = Self.sampleLookupKey(for: latestSample, sampleCount: presentationCache.sampleCount)
         provisionalSampleResolvedKey = key
         provisionalSampleResolvedTitle = nil
+
+        if let localName = try? await RegularPlaceQueryWorker(modelContainer: modelContext.container)
+            .localName(for: latestSample) {
+            guard provisionalSampleResolvedKey == key, !Task.isCancelled else { return }
+            provisionalSampleResolvedTitle = localName
+            return
+        }
 
         guard latestSample.horizontalAccuracy > 0, latestSample.horizontalAccuracy <= 250 else {
             return
@@ -2308,6 +2323,8 @@ private struct LastKnownMove: Codable {
     let usesRouteTracking: Bool
     let startPlace: TimelinePlaceSnapshot?
     let endPlace: TimelinePlaceSnapshot?
+    var startRegularPlaceName: String? = nil
+    var endRegularPlaceName: String? = nil
     let dayKey: String?
 
     init(_ move: TimelineMoveSnapshot) {
@@ -2326,6 +2343,8 @@ private struct LastKnownMove: Codable {
         usesRouteTracking = move.usesRouteTracking
         startPlace = move.startPlace
         endPlace = move.endPlace
+        startRegularPlaceName = move.startRegularPlaceName
+        endRegularPlaceName = move.endRegularPlaceName
         dayKey = move.dayKey
     }
 }
@@ -2347,6 +2366,8 @@ private extension TimelineMoveSnapshot {
         usesRouteTracking = move.usesRouteTracking
         startPlace = move.startPlace
         endPlace = move.endPlace
+        startRegularPlaceName = move.startRegularPlaceName
+        endRegularPlaceName = move.endRegularPlaceName
         manualRouteCoordinates = nil
         cachedRouteCoordinates = nil
         rawRouteCoordinates = []
@@ -4523,8 +4544,8 @@ struct TimelineRowPresentation: Identifiable, Equatable {
         case .move(let segment):
             let timelineStartDate = segment.timelineStartDate
             clockText = Self.timeString(from: timelineStartDate)
-            let start = segment.startPlace?.displayTitle ?? "Unknown start"
-            let end = segment.endPlace?.displayTitle ?? "Unknown destination"
+            let start = segment.startEndpointTitle
+            let end = segment.endEndpointTitle
             titleText = "\(start) to \(end)"
 
             let duration = DurationFormatter.text(for: segment.timelineDuration)
@@ -4765,8 +4786,8 @@ enum TimelineEntry: Identifiable {
         case .place(let place):
             return place.displayTitle
         case .move(let segment):
-            let start = segment.startPlace?.displayTitle ?? "Unknown start"
-            let end = segment.endPlace?.displayTitle ?? "Unknown destination"
+            let start = segment.startEndpointTitle
+            let end = segment.endEndpointTitle
             return "\(start) to \(end)"
         case .liveRoute:
             return "Live route tracking"

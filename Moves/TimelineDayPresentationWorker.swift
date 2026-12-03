@@ -40,7 +40,9 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
         return String(format: "%.5f, %.5f", latitude, longitude)
     }
 
-    init(_ place: VisitPlace) {
+    init(_ place: VisitPlace) { self.init(place, definitions: nil) }
+
+    init(_ place: VisitPlace, definitions: [RegularPlaceDefinitionDTO]?) {
         id = place.id
         deviceIdentifier = place.deviceIdentifier
         arrivalDate = place.arrivalDate
@@ -49,8 +51,14 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
         longitude = place.longitude
         horizontalAccuracy = place.horizontalAccuracy
         userLabel = place.userLabel
-        regularPlaceID = place.regularPlaceID
-        regularPlaceName = place.regularPlaceName
+        if let definitions, let id = place.regularPlaceID {
+            let current = definitions.first { $0.id == id }
+            regularPlaceID = current?.id
+            regularPlaceName = current?.name
+        } else {
+            regularPlaceID = place.regularPlaceID
+            regularPlaceName = place.regularPlaceName
+        }
         autoLabel = place.autoLabel
         comment = place.comment
         dayKey = place.dayTimeline?.dayKey
@@ -133,6 +141,8 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     let usesRouteTracking: Bool
     let startPlace: TimelinePlaceSnapshot?
     let endPlace: TimelinePlaceSnapshot?
+    var startRegularPlaceName: String? = nil
+    var endRegularPlaceName: String? = nil
     let manualRouteCoordinates: [RouteCoordinateStoragePoint]?
     let cachedRouteCoordinates: [RouteCoordinateStoragePoint]?
     let rawRouteCoordinates: [RouteCoordinateStoragePoint]
@@ -147,6 +157,9 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         manualRouteCoordinates ?? cachedRouteCoordinates ?? rawRouteCoordinates
     }
 
+    var startEndpointTitle: String { startPlace?.displayTitle ?? startRegularPlaceName ?? "Unknown start" }
+    var endEndpointTitle: String { endPlace?.displayTitle ?? endRegularPlaceName ?? "Unknown destination" }
+
     var timelineDuration: TimeInterval {
         max(endDate.timeIntervalSince(timelineStartDate), 0)
     }
@@ -159,7 +172,8 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         usesImportedRoute: Bool,
         usesHealthWorkoutRoute: Bool,
         usesRouteTracking: Bool,
-        includeRouteGeometry: Bool = true
+        includeRouteGeometry: Bool = true,
+        regularPlaceDefinitions: [RegularPlaceDefinitionDTO] = []
     ) {
         id = move.id
         deviceIdentifier = move.deviceIdentifier
@@ -177,6 +191,18 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         self.usesRouteTracking = usesRouteTracking
         self.startPlace = startPlace
         self.endPlace = endPlace
+        // Labels describe actual endpoint observations, never synthetic VisitPlace models.
+        if move.transportModeProvenance == .automatic, !self.usesImportedRoute, !usesHealthWorkoutRoute {
+            let ordered = samples.sorted { $0.timestamp < $1.timestamp }
+            if startPlace == nil, let first = ordered.first {
+                startRegularPlaceName = RegularPlaceMatcher.automaticMatch(coordinate: first.coordinate,
+                    accuracy: first.horizontalAccuracy, among: regularPlaceDefinitions)?.name
+            }
+            if endPlace == nil, let last = ordered.last {
+                endRegularPlaceName = RegularPlaceMatcher.automaticMatch(coordinate: last.coordinate,
+                    accuracy: last.horizontalAccuracy, among: regularPlaceDefinitions)?.name
+            }
+        }
         // Match MoveSegment.manualRouteCoordinates semantics: absent or invalid
         // manual route data must remain nil so map presentation can fall back to
         // cached or recorded geometry.
@@ -372,7 +398,8 @@ actor TimelineDayPresentationWorker {
             if let place = move.startPlace { placeModelsByID[place.id] = place }
             if let place = move.endPlace { placeModelsByID[place.id] = place }
         }
-        let placeSnapshots = placeModelsByID.mapValues(TimelinePlaceSnapshot.init)
+        let regularPlaceDefinitions = try modelContext.fetch(FetchDescriptor<KnownLocation>()).map(RegularPlaceDefinitionDTO.init)
+        let placeSnapshots = placeModelsByID.mapValues { TimelinePlaceSnapshot($0, definitions: regularPlaceDefinitions) }
 
         var samplesByMoveID: [UUID: [LocationSample]] = [:]
         var sourceFlags: [UUID: UInt8] = [:]
@@ -400,7 +427,8 @@ actor TimelineDayPresentationWorker {
                 usesImportedRoute: isImported,
                 usesHealthWorkoutRoute: isHealth,
                 usesRouteTracking: sourceFlags[move.id, default: 0] & (1 << 1) != 0,
-                includeRouteGeometry: includeRouteGeometry
+                includeRouteGeometry: includeRouteGeometry,
+                regularPlaceDefinitions: regularPlaceDefinitions
             )
         }
         let geometryInputs: [TimelineMoveRouteGeometryInput] = includeRouteGeometry ? visibleMoves.map { move in

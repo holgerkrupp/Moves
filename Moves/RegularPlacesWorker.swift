@@ -202,7 +202,7 @@ actor RegularPlacesWorker {
         let interval = RegularPlacesSignposting.signposter.beginInterval("Reconciliation")
         defer { RegularPlacesSignposting.signposter.endInterval("Reconciliation", interval) }
         guard let location = try fetchLocation(id: locationID) else { return }
-        let locations = try modelContext.fetch(FetchDescriptor<KnownLocation>())
+        let definitions = try modelContext.fetch(FetchDescriptor<KnownLocation>()).map(RegularPlaceDefinitionDTO.init)
         var offset = 0
         var changed = 0
         while true {
@@ -214,26 +214,19 @@ actor RegularPlacesWorker {
             if batch.isEmpty { break }
             for visit in batch {
                 let wasAssociated = visit.regularPlaceID == locationID || visit.regularPlaceID == replacedID
-                if visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                    if wasAssociated { changed += 1 }
-                    if visit.regularPlaceID == locationID {
-                        visit.regularPlaceName = location.name
-                    }
+                if visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    || visit.regularPlaceAssignmentIsManual == true {
+                    if visit.regularPlaceID == locationID { visit.regularPlaceName = location.name; changed += 1 }
                     continue
                 }
-                if wasAssociated {
-                    visit.regularPlaceID = nil
-                    visit.regularPlaceName = nil
+                if let replacedID, replacedID != locationID, visit.regularPlaceID == replacedID {
+                    visit.regularPlaceID = locationID
+                    visit.regularPlaceName = location.name
                 }
-                if let match = RegularPlaceMatcher.match(coordinate: visit.coordinate, accuracy: visit.horizontalAccuracy, among: locations),
-                   wasAssociated || visit.regularPlaceID == nil {
-                    visit.regularPlaceID = match.id
-                    visit.regularPlaceName = match.name
-                } else if wasAssociated {
-                    visit.regularPlaceID = nil
-                    visit.regularPlaceName = nil
+                if wasAssociated || visit.regularPlaceID == nil,
+                   RegularPlaceMatcher.refreshAutomaticAssociation(of: visit, definitions: definitions) {
+                    changed += 1
                 }
-                changed += 1
             }
             offset += batch.count
             if changed >= Self.batchSize {
@@ -261,6 +254,7 @@ actor RegularPlacesWorker {
             for visit in batch {
                 visit.regularPlaceID = nil
                 visit.regularPlaceName = nil
+                visit.regularPlaceAssignmentIsManual = nil
                 if visit.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                    let match = RegularPlaceMatcher.match(coordinate: visit.coordinate, accuracy: visit.horizontalAccuracy, among: replacements) {
                     visit.regularPlaceID = match.id

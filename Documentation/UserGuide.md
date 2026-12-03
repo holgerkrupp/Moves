@@ -44,6 +44,15 @@ and source locations rather than duplicating the guide text.
 - Keep the separate Mac help topics for the sidebar, inspector, route import
   queue, Quick Look, and keyboard shortcuts when those workflows change.
 
+## Regular Place recognition
+
+The shared Places topic covers local recognition within saved radii, accuracy
+uncertainty, ambiguous overlapping areas, and protection of manual labels and
+deliberate assignments. On iPhone and iPad, selected-day reconstruction rechecks
+supported inferred stays. Endpoint and latest-observation labels describe
+observations without manufacturing visits. Saved-area matching precedes address
+lookup; it works offline. macOS retains its browsing and Regular Places workflows.
+
 ## Raw location fix export
 
 **Raw Location Fixes (.csv)** exports retained OS `LocationSample` observations,
