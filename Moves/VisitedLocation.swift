@@ -278,6 +278,11 @@ extension Array where Element == LocationSample {
 
 @Model
 final class DayTimeline {
+    // An index change alone does not alter the model's version hash, so existing
+    // stores would silently stay unindexed. Each indexed model therefore carries
+    // a `hashModifier`; change it whenever that model's indexes change.
+    #Index<DayTimeline>([\.dayKey], [\.dayStart])
+    @Attribute(hashModifier: "indexed")
     var dayKey: String = ""
     var dayStart: Date = Date.now
     var createdAt: Date = Date.now
@@ -1131,10 +1136,12 @@ private struct DeletedTimelineDaySample {
 
 @Model
 final class VisitPlace {
+    #Index<VisitPlace>([\.arrivalDate])
     var id: UUID = UUID()
     /// The installation that first captured this visit. Empty means a record
     /// created before multi-device support was introduced.
     var deviceIdentifier: String = ""
+    @Attribute(hashModifier: "indexed")
     var arrivalDate: Date = Date.now
     var departureDate: Date? = nil
     var latitude: Double = 0
@@ -1325,10 +1332,12 @@ enum RegularPlaceMatcher {
 
 @Model
 final class MoveSegment {
+    #Index<MoveSegment>([\.dedupeKey], [\.startDate])
     var id: UUID = UUID()
     /// The installation that assembled this move. This lets presentation keep
     /// simultaneous, unrelated trips from being joined into one route.
     var deviceIdentifier: String = ""
+    @Attribute(hashModifier: "indexed")
     var dedupeKey: String = ""
     var startDate: Date = Date.now
     var endDate: Date = Date.now
@@ -1645,6 +1654,8 @@ enum RawLocationFixExporter {
 
 @Model
 final class LocationSample {
+    #Index<LocationSample>([\.timestamp], [\.dedupeKey])
+    @Attribute(hashModifier: "indexed")
     var dedupeKey: String = ""
     /// A private, per-installation identifier. It is deliberately not an
     /// Apple hardware identifier and is only used to resolve our own iCloud

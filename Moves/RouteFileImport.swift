@@ -573,7 +573,9 @@ final class ImportedRouteDataSummaryStore: ObservableObject {
         processingEnabled = enabled
         if !enabled {
             refreshAgain = false
-            isDirty = true
+            // Only an interrupted refresh needs repeating. Otherwise every return
+            // to the app would read the whole history again.
+            if refreshTask != nil { isDirty = true }
             refreshTask?.cancel()
             refreshTask = nil
             return
@@ -607,7 +609,10 @@ final class ImportedRouteDataSummaryStore: ObservableObject {
         let names: [Notification.Name] = [
             .movesImportedRouteDataDidChange,
             .movesLocationSamplesDidChange,
-            .movesMoveDataDidChange
+            .movesMoveDataDidChange,
+            .movesVisitedPlaceDidChange,
+            .movesTimelineDidChange,
+            .movesCloudKitImportObserved
         ]
         notificationTasks = names.map { name in
             Task { [weak self] in

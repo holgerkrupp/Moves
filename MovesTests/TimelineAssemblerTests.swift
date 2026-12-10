@@ -4202,6 +4202,30 @@ final class TimelinePresentationEpochTests: XCTestCase {
         XCTAssertNil(TimelineNotificationCoalescer.affectedDayKeys(in: merged))
     }
 
+    @MainActor
+    func testHistorySummaryIsRebuiltOnReturnOnlyAfterAChange() async throws {
+        let container = try MovesTimelineStore.makeApplicationContainer(
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none
+        )
+        let store = ImportedRouteDataSummaryStore(modelContainer: container)
+        store.startObserving()
+        store.setProcessingEnabled(true)
+        for _ in 0..<500 where store.isRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(store.isRefreshing)
+
+        store.setProcessingEnabled(false)
+        store.setProcessingEnabled(true)
+        XCTAssertFalse(store.isRefreshing, "Nothing changed while away")
+
+        store.setProcessingEnabled(false)
+        NotificationCenter.default.post(name: .movesCloudKitImportObserved, object: nil)
+        try await Task.sleep(for: .milliseconds(200))
+        store.setProcessingEnabled(true)
+        XCTAssertTrue(store.isRefreshing, "A synced change must be picked up")
+        store.cancelRefresh()
+    }
+
     func testSampleChangeNotificationCarriesTargetedDayKeys() {
         let notification = Notification(
             name: .movesLocationSamplesDidChange,
