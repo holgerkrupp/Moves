@@ -867,11 +867,9 @@ private func removeImportedRouteRecords(
     )
     #endif
 
-    let remainingMoves = try modelContext.fetch(FetchDescriptor<MoveSegment>())
-        .filter { !moveIDsToDelete.contains($0.id) }
-    let protectedPlaceIDs = Set(remainingMoves.flatMap { move in
-        [move.startPlace?.id, move.endPlace?.id].compactMap { $0 }
-    })
+    let protectedPlaceIDs = Set(endpointPlaces.values.filter { place in
+        (place.incomingMoves + place.outgoingMoves).contains { !moveIDsToDelete.contains($0.id) }
+    }.map(\.id))
 
     samples.forEach(modelContext.delete)
     movesToDelete.forEach(modelContext.delete)
@@ -885,8 +883,10 @@ private func removeImportedRouteRecords(
     }
     try modelContext.save()
 
-    let affectedTimelines = try modelContext.fetch(FetchDescriptor<DayTimeline>())
-        .filter { affectedDayKeys.contains($0.dayKey) && !$0.hasRecordedActivity }
+    let dayKeys = Array(affectedDayKeys)
+    let affectedTimelines = try modelContext.fetch(FetchDescriptor<DayTimeline>(
+        predicate: #Predicate { dayKeys.contains($0.dayKey) }
+    )).filter { !$0.hasRecordedActivity }
     affectedTimelines.forEach(modelContext.delete)
     try modelContext.save()
 
@@ -1708,14 +1708,17 @@ final class RouteFileImporter: ObservableObject {
                     persisted.failureEntries = (persisted.failureEntries ?? []) + [entry]
                     persisted.failedFileCount = (persisted.failedFileCount ?? 0) + 1
                 } else if let parsedDTOs {
-                    let result = try await worker.importTracks(
-                        parsedDTOs,
-                        configuration: persisted.configuration,
-                        shouldPause: { [weak self] in
-                            guard let self else { return true }
-                            return await MainActor.run { self.shouldPause }
-                        }
-                    )
+                    let configuration = persisted.configuration
+                    let result = try await inBackground(priority: .utility) { [weak self] in
+                        try await worker.importTracks(
+                            parsedDTOs,
+                            configuration: configuration,
+                            shouldPause: {
+                                guard let self else { return true }
+                                return await MainActor.run { self.shouldPause }
+                            }
+                        )
+                    }
                     persisted.routeCount += result.routeCount
                     persisted.sampleCount += result.sampleCount
                     dirtyAggregatePeriodKeys.formUnion(result.dirtyAggregatePeriodKeys)
@@ -1739,7 +1742,7 @@ final class RouteFileImporter: ObservableObject {
 
             // Place naming is intentionally outside the import critical path. The durable
             // route data is complete before optional, rate-limited post-processing starts.
-            Task { await worker.postProcessImportedPlaces() }
+            Task.detached(priority: .utility) { await worker.postProcessImportedPlaces() }
             importPhase = "Imported route data"
             lastReport = RouteFileImportReport(
                 fileCount: persisted.importedFileCount,
@@ -1850,8 +1853,7 @@ final class RouteFileImporter: ObservableObject {
 
         let retargetedTracks = retarget(parsedDTOs.map { $0.makeImportedTrack() }, to: targetDate)
         let worker = await makeRouteFileImportWorker(modelContainer: modelContainer)
-        let result = try await worker.importTracks(
-            retargetedTracks.map { track in
+        let retargetedDTOs = retargetedTracks.map { track in
                 RouteTrackDTO(
                     points: track.locations.map {
                         RouteTrackPointDTO(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude,
@@ -1859,10 +1861,11 @@ final class RouteFileImporter: ObservableObject {
                     }, transportMode: track.transportMode, hasOriginalTimestamps: track.hasOriginalTimestamps,
                     startsAfterVisitGap: track.startsAfterVisitGap
                 )
-            },
-            configuration: failedImport.configuration,
-            shouldPause: { false }
-        )
+            }
+        let result = try await inBackground(priority: .utility) {
+            try await worker.importTracks(retargetedDTOs, configuration: failedImport.configuration,
+                                          shouldPause: { false })
+        }
         guard result.routeCount > 0 else {
             throw RouteFileImportError.noRoutesImportedForSelectedDate
         }
@@ -1893,11 +1896,10 @@ final class RouteFileImporter: ObservableObject {
         }.value
         guard !parsedDTOs.isEmpty else { throw RouteFileImportError.noRouteGeometry }
         let worker = await makeRouteFileImportWorker(modelContainer: modelContainer)
-        let result = try await worker.importTracks(
-            parsedDTOs,
-            configuration: duplicate.configuration,
-            shouldPause: { false }
-        )
+        let result = try await inBackground(priority: .utility) {
+            try await worker.importTracks(parsedDTOs, configuration: duplicate.configuration,
+                                          shouldPause: { false })
+        }
         guard result.routeCount > 0 else { throw RouteFileImportError.noRoutesImportedForSelectedDate }
         if let fingerprint = duplicate.fingerprint {
             try RouteFileImportStore.fingerprintLedger.record(ImportFingerprintRecord(

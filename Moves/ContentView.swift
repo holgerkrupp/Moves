@@ -930,7 +930,7 @@ struct ContentView: View {
             guard !Task.isCancelled, scenePhase == .active else { return }
             MovesStartupInstrumentation.event("deferredTimelineMaintenanceStart")
             await repairRecentMoveGapsIfNeeded()
-            repairDuplicateDayTimelinesIfNeeded()
+            await repairDuplicateDayTimelinesIfNeeded()
             refreshSpotlightIndex()
             cloudDataPresencePublisher.publishSoon()
             MovesStartupInstrumentation.event("deferredTimelineMaintenanceEnd")
@@ -1576,16 +1576,14 @@ struct ContentView: View {
         #endif
     }
 
-    private func repairDuplicateDayTimelinesIfNeeded() {
-        let allDays: [DayTimeline]
-        do {
-            allDays = try modelContext.fetch(FetchDescriptor<DayTimeline>())
-        } catch {
-            return
+    private func repairDuplicateDayTimelinesIfNeeded() async {
+        let container = modelContext.container
+        let hasDuplicates = await inBackground(priority: .utility) {
+            var descriptor = FetchDescriptor<DayTimeline>()
+            descriptor.propertiesToFetch = [\.dayKey]
+            guard let days = try? ModelContext(container).fetch(descriptor) else { return false }
+            return Set(days.map(\.dayKey)).count < days.count
         }
-
-        let hasDuplicates = Dictionary(grouping: allDays, by: \.dayKey)
-            .contains { $0.value.count > 1 }
         guard hasDuplicates else { return }
 
         do {

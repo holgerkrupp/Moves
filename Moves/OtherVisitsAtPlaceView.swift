@@ -89,7 +89,7 @@ struct OtherVisitsAtPlaceView: View {
             resetResults()
             await loadNextPage()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange).receive(on: DispatchQueue.main)) { _ in
             resetResults()
             refreshID = UUID()
         }

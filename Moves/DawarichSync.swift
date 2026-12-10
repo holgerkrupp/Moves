@@ -1022,8 +1022,10 @@ final class LocationServiceSyncManager: ObservableObject {
         // entire duration of route matching and uploads.
         let moveSnapshots: [MappedMoveExportSnapshot] = try {
             let modelContext = ModelContext(modelContainer)
-            let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>())
-                .filter { candidateMoveIDs.contains($0.id) }
+            let ids = Array(candidateMoveIDs)
+            let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>(
+                predicate: #Predicate { ids.contains($0.id) }
+            ))
                 .sorted { lhs, rhs in
                     if lhs.timelineStartDate != rhs.timelineStartDate {
                         return lhs.timelineStartDate < rhs.timelineStartDate

@@ -2109,8 +2109,7 @@ private struct SplitMoveUndoPayload {
         trailingMoveID: UUID,
         splitPlaceID: UUID
     ) {
-        guard let original = try? context.fetch(FetchDescriptor<MoveSegment>())
-            .first(where: { $0.id == id }) else {
+        guard let original = context.existingMove(id: id) else {
             return
         }
 
@@ -2124,12 +2123,10 @@ private struct SplitMoveUndoPayload {
         original.manualRouteCoordinatesData = manualRouteCoordinatesData
         samples.forEach { $0.moveSegment = original }
 
-        if let trailingMove = try? context.fetch(FetchDescriptor<MoveSegment>())
-            .first(where: { $0.id == trailingMoveID }) {
+        if let trailingMove = context.existingMove(id: trailingMoveID) {
             context.delete(trailingMove)
         }
-        if let splitPlace = try? context.fetch(FetchDescriptor<VisitPlace>())
-            .first(where: { $0.id == splitPlaceID }) {
+        if let splitPlace = context.existingPlace(id: splitPlaceID) {
             context.delete(splitPlace)
         }
         try? context.save()
@@ -2198,12 +2195,7 @@ private struct DeletedPlaceUndoPayload {
     }
 
     private func containsPlace(with id: UUID, in context: ModelContext) -> Bool {
-        do {
-            return try context.fetch(FetchDescriptor<VisitPlace>()).contains { $0.id == id }
-        } catch {
-            print("Failed to inspect place undo state: \(error.localizedDescription)")
-            return false
-        }
+        context.existingPlace(id: id) != nil
     }
 }
 
@@ -2273,11 +2265,6 @@ private struct DeletedMoveUndoPayload {
     }
 
     private func containsMove(with id: UUID, in context: ModelContext) -> Bool {
-        do {
-            return try context.fetch(FetchDescriptor<MoveSegment>()).contains { $0.id == id }
-        } catch {
-            print("Failed to inspect move undo state: \(error.localizedDescription)")
-            return false
-        }
+        context.existingMove(id: id) != nil
     }
 }

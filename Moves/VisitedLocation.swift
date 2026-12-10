@@ -415,6 +415,21 @@ enum FlightMergeError: LocalizedError, Equatable {
     }
 }
 
+extension ModelContext {
+    /// One record by its stable ID, without reading the rest of the table.
+    func existingPlace(id: UUID) -> VisitPlace? {
+        var descriptor = FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        return try? fetch(descriptor).first
+    }
+
+    func existingMove(id: UUID) -> MoveSegment? {
+        var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        return try? fetch(descriptor).first
+    }
+}
+
 /// Flight-specific merge semantics live beside the model/repository layer. The
 /// generic same-day place deletion rules remain intentionally unchanged.
 @MainActor
@@ -429,8 +444,9 @@ final class FlightMergeService {
         let uniqueIDs = Array(Set(moveIDs))
         guard uniqueIDs.count >= 2 else { throw FlightMergeError.requiresAtLeastTwoMoves }
 
-        let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>())
-            .filter { uniqueIDs.contains($0.id) }
+        let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>(
+            predicate: #Predicate { uniqueIDs.contains($0.id) }
+        ))
         guard moves.count == uniqueIDs.count else {
             let missing = uniqueIDs.first { id in !moves.contains { $0.id == id } } ?? uniqueIDs[0]
             throw FlightMergeError.missingMove(missing)
@@ -486,8 +502,10 @@ final class FlightMergeService {
     @discardableResult
     func merge(_ plan: FlightMergePlan) throws -> UUID {
         do {
-            let allMoves = try modelContext.fetch(FetchDescriptor<MoveSegment>())
-            let selected = allMoves.filter { plan.orderedSourceMoveIDs.contains($0.id) }
+            let sourceIDs = plan.orderedSourceMoveIDs
+            let selected = try modelContext.fetch(FetchDescriptor<MoveSegment>(
+                predicate: #Predicate { sourceIDs.contains($0.id) }
+            ))
             guard selected.count == plan.orderedSourceMoveIDs.count else {
                 throw FlightMergeError.planDoesNotMatchCurrentStore
             }
@@ -565,8 +583,11 @@ final class FlightMergeService {
             }
 
             let removableIDs = Set(plan.removableIntermediatePlaceIDs)
-            let places = try modelContext.fetch(FetchDescriptor<VisitPlace>())
-            for place in places where removableIDs.contains(place.id) {
+            let placeIDs = Array(removableIDs)
+            let places = try modelContext.fetch(FetchDescriptor<VisitPlace>(
+                predicate: #Predicate { placeIDs.contains($0.id) }
+            ))
+            for place in places {
                 place.incomingMoves = place.incomingMoves.filter { $0.id == first.id }
                 place.outgoingMoves = place.outgoingMoves.filter { $0.id == first.id }
                 modelContext.delete(place)
@@ -891,7 +912,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
     }
 
     @MainActor func restore(in context: ModelContext) {
-        guard (try? context.fetch(FetchDescriptor<VisitPlace>()).contains(where: { $0.id == id })) != true else { return }
+        guard context.existingPlace(id: id) == nil else { return }
         let place = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment)
         place.regularPlaceID = regularPlaceID
         place.regularPlaceName = regularPlaceName
@@ -970,7 +991,7 @@ private struct DeletedTimelineMove: TimelineDeletionUndoPayload {
     }
 
     @MainActor func restore(in context: ModelContext) {
-        guard (try? context.fetch(FetchDescriptor<MoveSegment>()).contains(where: { $0.id == id })) != true else { return }
+        guard context.existingMove(id: id) == nil else { return }
         let move = MoveSegment(dedupeKey: dedupeKey, startDate: startDate, endDate: endDate, transportMode: transportMode, distanceMeters: distanceMeters, stepCount: stepCount, comment: comment)
         move.id = id
         move.deviceIdentifier = deviceIdentifier
@@ -990,7 +1011,7 @@ private struct DeletedTimelineMove: TimelineDeletionUndoPayload {
     }
 
     @MainActor func restoreExisting(in context: ModelContext) {
-        guard let move = try? context.fetch(FetchDescriptor<MoveSegment>()).first(where: { $0.id == id }) else {
+        guard let move = context.existingMove(id: id) else {
             restore(in: context)
             return
         }
@@ -1048,7 +1069,12 @@ private struct DeletedTimelineSample: TimelineDeletionUndoPayload {
     }
 
     @MainActor func restore(in context: ModelContext) {
-        guard (try? context.fetch(FetchDescriptor<LocationSample>()).contains(where: { $0.dedupeKey == dedupeKey && $0.timestamp == timestamp })) != true else { return }
+        let key = dedupeKey, time = timestamp
+        var existing = FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.dedupeKey == key && $0.timestamp == time }
+        )
+        existing.fetchLimit = 1
+        guard (try? context.fetchCount(existing)) == 0 else { return }
         let location = CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude), altitude: altitude, horizontalAccuracy: horizontalAccuracy, verticalAccuracy: -1, course: -1, speed: speed, timestamp: timestamp)
         let sample = LocationSample(location: location, source: LocationSampleSource(rawValue: sourceRawValue) ?? .significantChange, dedupeKey: dedupeKey, deviceIdentifier: deviceIdentifier)
         sample.createdAt = createdAt
@@ -1076,7 +1102,10 @@ private struct DeletedTimelineDay: TimelineDeletionUndoPayload {
     }
 
     @MainActor func restore(in context: ModelContext) {
-        guard (try? context.fetch(FetchDescriptor<DayTimeline>()).contains(where: { $0.dayKey == dayKey })) != true else { return }
+        let key = dayKey
+        var existing = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == key })
+        existing.fetchLimit = 1
+        guard (try? context.fetchCount(existing)) == 0 else { return }
         let day = DayTimeline(dayStart: dayStart)
         day.dayKey = dayKey
         day.createdAt = createdAt

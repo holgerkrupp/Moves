@@ -4202,6 +4202,77 @@ final class TimelinePresentationEpochTests: XCTestCase {
         XCTAssertNil(TimelineNotificationCoalescer.affectedDayKeys(in: merged))
     }
 
+    /// Runs the ID- and key-based lookups behind undo, flight merging and import removal.
+    @MainActor
+    func testUndoFlightMergeAndImportRemovalFindTheirRecords() throws {
+        let container = try MovesTimelineStore.makeApplicationContainer(
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none
+        )
+        let context = ModelContext(container)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let day = DayTimeline(dayStart: start)
+        context.insert(day)
+        let places = (0..<3).map { index -> VisitPlace in
+            let time = start.addingTimeInterval(Double(index) * 7_200)
+            let place = VisitPlace(arrivalDate: time, departureDate: time.addingTimeInterval(60),
+                                   latitude: 50 + Double(index), longitude: 9, horizontalAccuracy: 10,
+                                   userLabel: nil, autoLabel: nil, comment: nil)
+            context.insert(place)
+            place.dayTimeline = day
+            return place
+        }
+        let moves = (0..<2).map { index -> MoveSegment in
+            let move = MoveSegment(dedupeKey: "leg-\(index)",
+                                   startDate: start.addingTimeInterval(Double(index) * 7_200 + 60),
+                                   endDate: start.addingTimeInterval(Double(index + 1) * 7_200),
+                                   transportMode: .plane, distanceMeters: 100_000, stepCount: nil)
+            context.insert(move)
+            move.dayTimeline = day
+            move.startPlace = places[index]
+            move.endPlace = places[index + 1]
+            return move
+        }
+        let location = CLLocation(coordinate: places[0].coordinate, altitude: 0,
+                                  horizontalAccuracy: 10, verticalAccuracy: 5, timestamp: start)
+        let sample = LocationSample(location: location, source: .fileRouteImport,
+                                    dedupeKey: "fix", deviceIdentifier: "device")
+        context.insert(sample)
+        sample.dayTimeline = day
+        try context.save()
+
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        func deleteAndUndo(_ delete: () throws -> Void) rethrows {
+            undo.beginUndoGrouping()
+            try delete()
+            undo.endUndoGrouping()
+            undo.undo()
+        }
+        func count<T: PersistentModel>(_: T.Type) throws -> Int { try context.fetchCount(FetchDescriptor<T>()) }
+
+        try deleteAndUndo { try TimelineDeletion.delete(sample: sample, in: context, undoManager: undo) }
+        XCTAssertEqual(try count(LocationSample.self), 1)
+        try deleteAndUndo { try TimelineDeletion.delete(move: moves[1], in: context, undoManager: undo) }
+        XCTAssertEqual(try count(MoveSegment.self), 2)
+        try deleteAndUndo { try TimelineDeletion.delete(day: day, in: context, undoManager: undo) }
+        XCTAssertEqual(try count(DayTimeline.self), 1)
+        XCTAssertEqual(try count(VisitPlace.self), 3)
+
+        let moveIDs = try context.fetch(FetchDescriptor<MoveSegment>()).map(\.id)
+        let mergedID = try FlightMergeService(modelContext: context).merge(moveIDs: moveIDs)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<MoveSegment>()).map(\.id), [mergedID])
+        XCTAssertEqual(try count(VisitPlace.self), 2, "The stop between the legs is consumed")
+
+        let restoredSample = try XCTUnwrap(context.fetch(FetchDescriptor<LocationSample>()).first)
+        restoredSample.moveSegment = context.existingMove(id: mergedID)
+        try context.save()
+        try ImportedRouteDataManager(modelContext: context).remove(using: ImportedRouteDataFilter())
+        XCTAssertEqual(try count(MoveSegment.self), 0)
+        XCTAssertEqual(try count(VisitPlace.self), 0)
+        XCTAssertEqual(try count(DayTimeline.self), 0)
+    }
+
     @MainActor
     func testHistorySummaryIsRebuiltOnReturnOnlyAfterAChange() async throws {
         let container = try MovesTimelineStore.makeApplicationContainer(

@@ -382,7 +382,13 @@ final class MovesStatisticsSearchTests: XCTestCase {
         XCTAssertEqual(statistics.maximumJourney?.legs.first?.id, slowCommute.id)
 
         slowCommute.isExcludedFromConnectionStatistics = true
-        let statisticsWithoutOutlier = MovesConnectionStatistics(journeys: journeys)
+        let statisticsWithoutOutlier = MovesConnectionStatistics(
+            journeys: MovesStatisticsSnapshot(dayTimelines: [timeline]).journeys(
+                from: MovesStatisticsSnapshot.locationKey(firstHome),
+                to: MovesStatisticsSnapshot.locationKey(firstWork),
+                includingIndirect: true
+            )
+        )
 
         XCTAssertEqual(statisticsWithoutOutlier.journeys.count, 1)
         XCTAssertEqual(try XCTUnwrap(statisticsWithoutOutlier.minimumDuration), 1_200, accuracy: 0.1)
@@ -391,55 +397,23 @@ final class MovesStatisticsSearchTests: XCTestCase {
     }
 
     @MainActor
-    func testAsyncStatisticsSkipsMoveDeletedWhileYieldingBeforeEndpoints() async throws {
-        let fixture = try makeManagedStatisticsFixture(placeCount: 255)
-        var yields = 0
-        let snapshot = await MovesStatisticsSnapshot.buildAsync(dayTimelines: [fixture.day]) {
-            MainActor.assertIsolated()
-            yields += 1
-            if yields == 2 {
-                fixture.context.delete(fixture.move)
-                do { try fixture.context.save() } catch { XCTFail("Could not save deletion: \(error)") }
-            }
-        }
-        XCTAssertGreaterThanOrEqual(yields, 2)
-        XCTAssertTrue(snapshot.moves.isEmpty)
-        XCTAssertEqual(snapshot.visits.count, 255)
-    }
+    func testStatisticsWorkerReturnsValuesThatOutliveDeletedRecords() async throws {
+        let fixture = try makeManagedStatisticsFixture(placeCount: 3)
+        let container = fixture.context.container
+        let worker = await makeBackgroundWorker { MovesStatisticsWorker(modelContainer: container) }
+        let snapshot = try await inBackground { try await worker.snapshot() }
+        XCTAssertEqual(snapshot.visits.count, 3)
+        XCTAssertEqual(snapshot.moves.map(\.id), [fixture.move.id])
 
-    @MainActor
-    func testAsyncStatisticsSkipsDayDeletedAtInitialYield() async throws {
-        let fixture = try makeManagedStatisticsFixture(placeCount: 2)
-        var deleted = false
-        let snapshot = await MovesStatisticsSnapshot.buildAsync(dayTimelines: [fixture.day]) {
-            if !deleted {
-                deleted = true
-                fixture.context.delete(fixture.day)
-                do { try fixture.context.save() } catch { XCTFail("Could not save deletion: \(error)") }
-            }
-        }
-        XCTAssertTrue(snapshot.moves.isEmpty)
-        XCTAssertTrue(snapshot.visits.isEmpty)
-    }
-
-    @MainActor
-    func testRetainedStatisticsAndJourneyDiscardSavedDeletedModels() throws {
-        let fixture = try makeManagedStatisticsFixture(placeCount: 2)
-        let snapshot = MovesStatisticsSnapshot(dayTimelines: [fixture.day])
-        let summary = try XCTUnwrap(snapshot.locations.first)
-        let journey = MovesConnectionJourney(legs: [fixture.move])
-        let journeyID = journey.id
         fixture.context.delete(fixture.day)
         try fixture.context.save()
-        XCTAssertTrue(snapshot.moves.isEmpty)
-        XCTAssertTrue(snapshot.visits.isEmpty)
-        XCTAssertTrue(snapshot.locations.isEmpty)
-        XCTAssertTrue(summary.visits.isEmpty)
-        XCTAssertNil(summary.latestVisit)
-        XCTAssertTrue(journey.legs.isEmpty)
-        XCTAssertEqual(journey.id, journeyID)
-        XCTAssertEqual(journey.destinationTitle, "Unknown place")
-        XCTAssertEqual(journey.distanceMeters, 0)
+        XCTAssertEqual(snapshot.visits.count, 3)
+        XCTAssertFalse(snapshot.locations.isEmpty)
+
+        let freshWorker = await makeBackgroundWorker { MovesStatisticsWorker(modelContainer: container) }
+        let rebuilt = try await inBackground { try await freshWorker.snapshot() }
+        XCTAssertTrue(rebuilt.visits.isEmpty)
+        XCTAssertTrue(rebuilt.moves.isEmpty)
     }
 
     @MainActor

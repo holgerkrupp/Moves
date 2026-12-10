@@ -131,10 +131,10 @@ struct RegularPlacesSettingsView: View {
         .task(id: RegularPlaceSettingsQueryKey(definitions: definitions, historyRevision: historyRevision)) {
             await loadSummaries(for: definitions)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange).receive(on: DispatchQueue.main)) { _ in
             invalidateHistorySummaries()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .movesCloudKitImportObserved)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .movesCloudKitImportObserved).receive(on: DispatchQueue.main)) { _ in
             invalidateHistorySummaries()
         }
     }
@@ -397,7 +397,7 @@ struct KnownLocationEditorView: View {
             do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
             await loadMoreVisits(reset: true, generation: generation)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange).receive(on: DispatchQueue.main)) { _ in
             matchingVisits = []
             visitsOffset = 0
             hasMoreVisits = false

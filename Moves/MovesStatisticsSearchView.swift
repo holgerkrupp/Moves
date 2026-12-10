@@ -11,46 +11,82 @@ import MapKit
 import SwiftData
 import SwiftUI
 
-// A saved SwiftData deletion can clear modelContext and reset isDeleted. Capture
-// whether a display record was managed before allowing it to outlive a suspension.
-private func statisticsRecordIsAvailable<T: PersistentModel>(_ record: T, managed: Set<ObjectIdentifier>) -> Bool {
-    !record.isDeleted && (!managed.contains(ObjectIdentifier(record)) || record.modelContext != nil)
+/// Statistics hold plain values, never managed models: the history is read off the main
+/// thread and stays safe to display after a record is deleted. Screens that edit or map
+/// a record look it up by ID.
+struct StatisticsVisit: Identifiable, Hashable, Sendable {
+    let id: UUID
+    let arrivalDate: Date
+    let departureDate: Date?
+    let latitude: Double
+    let longitude: Double
+    let userLabel: String?
+    let regularPlaceName: String?
+    let autoLabel: String?
+    let comment: String?
+    let displayTitle: String
+
+    var coordinate: CLLocationCoordinate2D { CLLocationCoordinate2D(latitude: latitude, longitude: longitude) }
+
+    init(_ place: VisitPlace) {
+        id = place.id
+        arrivalDate = place.arrivalDate
+        departureDate = place.departureDate
+        latitude = place.latitude
+        longitude = place.longitude
+        userLabel = place.userLabel
+        regularPlaceName = place.regularPlaceName
+        autoLabel = place.autoLabel
+        comment = place.comment
+        displayTitle = place.displayTitle
+    }
 }
 
-struct MovesLocationSummary: Identifiable {
+struct StatisticsMove: Identifiable, Hashable, Sendable {
+    let id: UUID
+    let timelineStartDate: Date
+    let endDate: Date
+    let distanceMeters: Double
+    let transportMode: TransportMode
+    let isExcludedFromConnectionStatistics: Bool
+    let startPlace: StatisticsVisit?
+    let endPlace: StatisticsVisit?
+
+    var timelineDuration: TimeInterval { max(endDate.timeIntervalSince(timelineStartDate), 0) }
+
+    init(_ move: MoveSegment, startPlace: StatisticsVisit?, endPlace: StatisticsVisit?) {
+        id = move.id
+        timelineStartDate = move.timelineStartDate
+        endDate = move.endDate
+        distanceMeters = move.distanceMeters
+        transportMode = move.transportMode
+        isExcludedFromConnectionStatistics = move.isExcludedFromConnectionStatistics
+        self.startPlace = startPlace
+        self.endPlace = endPlace
+    }
+}
+
+struct MovesLocationSummary: Identifiable, Sendable {
     let id: String
     let title: String
-    private let storedVisits: [VisitPlace]
-    private let managedVisits: Set<ObjectIdentifier>
+    /// Newest first.
+    let visits: [StatisticsVisit]
     let totalDuration: TimeInterval
-
-    init(id: String, title: String, visits: [VisitPlace], totalDuration: TimeInterval) {
-        self.id = id
-        self.title = title
-        self.storedVisits = visits
-        self.managedVisits = Set(visits.filter { $0.modelContext != nil }.map(ObjectIdentifier.init))
-        self.totalDuration = totalDuration
-    }
-
-    var visits: [VisitPlace] { storedVisits.filter { statisticsRecordIsAvailable($0, managed: managedVisits) } }
 
     var visitCount: Int { visits.count }
     var averageDuration: TimeInterval { visits.isEmpty ? 0 : totalDuration / Double(visits.count) }
-    var latestVisit: VisitPlace? { visits.max(by: { $0.arrivalDate < $1.arrivalDate }) }
+    var latestVisit: StatisticsVisit? { visits.first }
 }
 
-struct MovesConnectionJourney: Identifiable {
-    private let storedLegs: [MoveSegment]
-    private let managedLegs: Set<ObjectIdentifier>
+struct MovesConnectionJourney: Identifiable, Sendable {
+    let legs: [StatisticsMove]
     let id: String
 
-    init(legs: [MoveSegment]) {
-        self.storedLegs = legs
-        self.managedLegs = Set(legs.filter { $0.modelContext != nil }.map(ObjectIdentifier.init))
+    init(legs: [StatisticsMove]) {
+        self.legs = legs
         self.id = legs.map { $0.id.uuidString }.joined(separator: "|")
     }
 
-    var legs: [MoveSegment] { storedLegs.filter { statisticsRecordIsAvailable($0, managed: managedLegs) } }
     var startDate: Date { legs.first?.timelineStartDate ?? .distantPast }
     var endDate: Date { legs.last?.endDate ?? startDate }
     var duration: TimeInterval { max(endDate.timeIntervalSince(startDate), 0) }
@@ -86,110 +122,54 @@ struct MovesConnectionStatistics {
     }
 }
 
-struct MovesStatisticsSnapshot {
-    private let storedLocations: [MovesLocationSummary]
-    private let storedVisits: [VisitPlace]
-    private let storedMoves: [MoveSegment]
-    private let managedRecords: Set<ObjectIdentifier>
-
-    var locations: [MovesLocationSummary] { storedLocations.filter { !$0.visits.isEmpty } }
-    var visits: [VisitPlace] { storedVisits.filter { statisticsRecordIsAvailable($0, managed: managedRecords) } }
-    var moves: [MoveSegment] { storedMoves.filter { statisticsRecordIsAvailable($0, managed: managedRecords) } }
+struct MovesStatisticsSnapshot: Sendable {
+    let locations: [MovesLocationSummary]
+    let visits: [StatisticsVisit]
+    let moves: [StatisticsMove]
 
     static let empty = MovesStatisticsSnapshot(locations: [], visits: [], moves: [])
 
-    private init(locations: [MovesLocationSummary], visits: [VisitPlace], moves: [MoveSegment]) {
-        self.storedLocations = locations
-        self.storedVisits = visits
-        self.storedMoves = moves
-        self.managedRecords = Set(visits.filter { $0.modelContext != nil }.map(ObjectIdentifier.init)
-            + moves.filter { $0.modelContext != nil }.map(ObjectIdentifier.init))
+    private init(locations: [MovesLocationSummary], visits: [StatisticsVisit], moves: [StatisticsMove]) {
+        self.locations = locations
+        self.visits = visits
+        self.moves = moves
     }
 
     init(dayTimelines: [DayTimeline], now: Date = .now) {
-        var placesByID: [UUID: VisitPlace] = [:]
-        var movesByID: [UUID: MoveSegment] = [:]
-
-        for day in dayTimelines {
-            for place in day.places {
-                placesByID[place.id] = place
-            }
-            for move in day.moves {
-                movesByID[move.id] = move
-                if let startPlace = move.startPlace {
-                    placesByID[startPlace.id] = startPlace
-                }
-                if let endPlace = move.endPlace {
-                    placesByID[endPlace.id] = endPlace
-                }
-            }
-        }
-
-        self = Self.makeSnapshot(placesByID: placesByID, movesByID: movesByID, now: now)
+        self.init(
+            places: dayTimelines.flatMap(\.places),
+            moves: dayTimelines.flatMap(\.moves),
+            now: now
+        )
     }
 
-    /// Builds the same model-backed snapshot as the synchronous initializer while giving
-    /// SwiftUI a chance to process input and scene updates between history records. A route
-    /// import can leave thousands of records behind; doing the whole relationship walk in
-    /// one main-actor turn is enough to trigger iOS's 10-second scene watchdog.
-    @MainActor
-    static func buildAsync(
-        dayTimelines: [DayTimeline], now: Date = .now,
-        yieldToMainActor: @MainActor () async -> Void = { await Task.yield() }
-    ) async -> Self {
-        var placesByID: [UUID: VisitPlace] = [:]
-        var movesByID: [UUID: MoveSegment] = [:]
-        var processedRecordCount = 0
-
-        for (index, day) in dayTimelines.enumerated() {
-            if index.isMultiple(of: 4) {
-                await yieldToMainActor()
-                guard !Task.isCancelled else { return .empty }
-            }
-
-            guard !day.isDeleted, day.modelContext != nil else { continue }
-            for place in day.places {
-                guard !place.isDeleted, place.modelContext != nil else { continue }
-                placesByID[place.id] = place
-                processedRecordCount += 1
-                if processedRecordCount.isMultiple(of: 256) {
-                    await yieldToMainActor()
-                    guard !Task.isCancelled else { return .empty }
-                }
-            }
-            guard !day.isDeleted, day.modelContext != nil else { continue }
-            for move in day.moves {
-                guard !move.isDeleted, move.modelContext != nil else { continue }
-                movesByID[move.id] = move
-                processedRecordCount += 1
-                if processedRecordCount.isMultiple(of: 256) {
-                    await yieldToMainActor()
-                    guard !Task.isCancelled else { return .empty }
-                }
-                guard !move.isDeleted, move.modelContext != nil else { continue }
-                if let startPlace = move.startPlace, !startPlace.isDeleted, startPlace.modelContext != nil {
-                    placesByID[startPlace.id] = startPlace
-                }
-                if let endPlace = move.endPlace, !endPlace.isDeleted, endPlace.modelContext != nil {
-                    placesByID[endPlace.id] = endPlace
-                }
-            }
+    /// Endpoints of the given moves count as visits even if no day lists them.
+    init(places: [VisitPlace], moves: [MoveSegment], now: Date = .now) {
+        var visitsByID: [UUID: StatisticsVisit] = [:]
+        func visit(_ place: VisitPlace) -> StatisticsVisit {
+            if let known = visitsByID[place.id] { return known }
+            let value = StatisticsVisit(place)
+            visitsByID[place.id] = value
+            return value
         }
-
-        await yieldToMainActor()
-        guard !Task.isCancelled else { return .empty }
-        // No suspension between this final validation and the relationship walk.
-        placesByID = placesByID.filter { !$0.value.isDeleted && $0.value.modelContext != nil }
-        movesByID = movesByID.filter { !$0.value.isDeleted && $0.value.modelContext != nil }
-        return makeSnapshot(placesByID: placesByID, movesByID: movesByID, now: now)
+        for place in places { _ = visit(place) }
+        var movesByID: [UUID: StatisticsMove] = [:]
+        for move in moves {
+            movesByID[move.id] = StatisticsMove(
+                move,
+                startPlace: move.startPlace.map(visit),
+                endPlace: move.endPlace.map(visit)
+            )
+        }
+        self = Self.makeSnapshot(visitsByID: visitsByID, movesByID: movesByID, now: now)
     }
 
     private static func makeSnapshot(
-        placesByID: [UUID: VisitPlace],
-        movesByID: [UUID: MoveSegment],
+        visitsByID: [UUID: StatisticsVisit],
+        movesByID: [UUID: StatisticsMove],
         now: Date
     ) -> Self {
-        let allVisits = placesByID.values.sorted { $0.arrivalDate > $1.arrivalDate }
+        let allVisits = visitsByID.values.sorted { $0.arrivalDate > $1.arrivalDate }
         let groupedVisits = Dictionary(grouping: allVisits, by: Self.locationKey)
 
         let locations = groupedVisits.map { key, grouped in
@@ -213,10 +193,7 @@ struct MovesStatisticsSnapshot {
             return $0.title.localizedStandardCompare($1.title) == .orderedAscending
         }
 
-        let sortedMoves = movesByID.values
-            .map { move in (move: move, startDate: move.timelineStartDate) }
-            .sorted { $0.startDate < $1.startDate }
-            .map(\.move)
+        let sortedMoves = movesByID.values.sorted { $0.timelineStartDate < $1.timelineStartDate }
 
         return Self(
             locations: locations,
@@ -234,7 +211,7 @@ struct MovesStatisticsSnapshot {
         }
     }
 
-    func filteredVisits(matching query: String) -> [VisitPlace] {
+    func filteredVisits(matching query: String) -> [StatisticsVisit] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return visits }
         return visits.filter { Self.visit($0, matches: query) }
@@ -291,6 +268,10 @@ struct MovesStatisticsSnapshot {
     }
 
     static func locationKey(_ place: VisitPlace) -> String {
+        locationKey(StatisticsVisit(place))
+    }
+
+    static func locationKey(_ place: StatisticsVisit) -> String {
         if let userLabel = normalized(place.userLabel) {
             return "user:\(userLabel)"
         }
@@ -308,7 +289,7 @@ struct MovesStatisticsSnapshot {
         return "coordinate:\(latitudeBucket)|\(longitudeBucket)"
     }
 
-    static func locationKey(_ place: VisitPlace?) -> String? {
+    static func locationKey(_ place: StatisticsVisit?) -> String? {
         place.map(locationKey)
     }
 
@@ -319,7 +300,7 @@ struct MovesStatisticsSnapshot {
         return trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
-    private static func visit(_ visit: VisitPlace, matches query: String) -> Bool {
+    private static func visit(_ visit: StatisticsVisit, matches query: String) -> Bool {
         if visit.displayTitle.localizedCaseInsensitiveContains(query) { return true }
         if visit.comment?.localizedCaseInsensitiveContains(query) == true { return true }
 
@@ -327,6 +308,26 @@ struct MovesStatisticsSnapshot {
         let numericDateText = visit.arrivalDate.formatted(date: .numeric, time: .shortened)
         return dateText.localizedCaseInsensitiveContains(query)
             || numericDateText.localizedCaseInsensitiveContains(query)
+    }
+}
+
+/// Reads the whole history away from the UI. Create it with `makeBackgroundWorker`.
+@ModelActor
+actor MovesStatisticsWorker {
+    func snapshot() throws -> MovesStatisticsSnapshot {
+        var placeDescriptor = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.dayTimeline != nil }
+        )
+        placeDescriptor.relationshipKeyPathsForPrefetching = [\.dayTimeline]
+        let places = try modelContext.fetch(placeDescriptor)
+        try Task.checkCancellation()
+        var moveDescriptor = FetchDescriptor<MoveSegment>(
+            predicate: #Predicate { $0.dayTimeline != nil }
+        )
+        moveDescriptor.relationshipKeyPathsForPrefetching = [\.startPlace, \.endPlace]
+        let moves = try modelContext.fetch(moveDescriptor)
+        try Task.checkCancellation()
+        return MovesStatisticsSnapshot(places: places, moves: moves)
     }
 }
 
@@ -401,6 +402,7 @@ struct MovesStatisticsSearchView: View {
         var id: String { rawValue }
     }
 
+    @Environment(\.modelContext) private var modelContext
     @Query(sort: \KnownLocation.name, order: .forward)
     private var knownLocations: [KnownLocation]
     @Query(sort: \DayTimeline.dayStart, order: .forward)
@@ -453,26 +455,29 @@ struct MovesStatisticsSearchView: View {
         .onReceive(NotificationCenter.default.publisher(for: .movesMoveDataDidChange)
             .merge(with: NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange),
                    NotificationCenter.default.publisher(for: .movesTimelineDidChange),
-                   NotificationCenter.default.publisher(for: .movesImportedRouteDataDidChange))) { _ in
-            snapshot = .empty
-            isLoadingSnapshot = true
+                   NotificationCenter.default.publisher(for: .movesImportedRouteDataDidChange),
+                   // Edits made on the screens pushed from here.
+                   NotificationCenter.default.publisher(for: ModelContext.didSave, object: modelContext))
+            .receive(on: DispatchQueue.main)) { _ in
             snapshotRevision &+= 1
         }
         .onAppear(perform: selectCommuteDefaultsIfAvailable)
         .task(id: dayTimelineSignature) {
             guard !dayTimelines.isEmpty else {
+                snapshot = .empty
                 isLoadingSnapshot = false
                 return
             }
-            isLoadingSnapshot = true
-            // Keep the navigation transition cheap. The full-history graph is assembled
-            // after the destination is on screen; the next step is to replace this
-            // compatibility path with the Sendable statistics worker as more detail
-            // screens move to ID-based lookups.
-            await Task.yield()
-            let rebuiltSnapshot = await MovesStatisticsSnapshot.buildAsync(dayTimelines: dayTimelines)
+            // One edit or import batch posts several notifications.
+            if snapshotRevision > 0 {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+            }
+            let container = modelContext.container
+            let worker = await makeBackgroundWorker { MovesStatisticsWorker(modelContainer: container) }
+            let rebuilt = try? await inBackground { try await worker.snapshot() }
             guard !Task.isCancelled else { return }
-            snapshot = rebuiltSnapshot
+            if let rebuilt { snapshot = rebuilt }
             isLoadingSnapshot = false
             selectCommuteDefaultsIfAvailable()
         }
@@ -814,7 +819,7 @@ struct MovesStatisticsSearchView: View {
                         SettingsCard(title: "Visits") {
                             ForEach(visits.prefix(250)) { visit in
                                 NavigationLink {
-                                    PlaceMapDetailView(place: visit)
+                                    StatisticsPlaceDestination(placeID: visit.id)
                                 } label: {
                                     VisitSearchResultRow(place: visit)
                                 }
@@ -1279,8 +1284,34 @@ private struct LocationSummaryRow: View {
     }
 }
 
+private struct StatisticsPlaceDestination: View {
+    @Environment(\.modelContext) private var modelContext
+    let placeID: UUID
+
+    var body: some View {
+        if let place = modelContext.existingPlace(id: placeID) {
+            PlaceMapDetailView(place: place)
+        } else {
+            ContentUnavailableView("Visit No Longer Available", systemImage: "mappin.slash")
+        }
+    }
+}
+
+private struct StatisticsMoveDestination: View {
+    @Environment(\.modelContext) private var modelContext
+    let moveID: UUID
+
+    var body: some View {
+        if let move = modelContext.existingMove(id: moveID) {
+            MoveMapDetailView(segment: move)
+        } else {
+            ContentUnavailableView("Journey No Longer Available", systemImage: "arrow.triangle.branch")
+        }
+    }
+}
+
 private struct VisitSearchResultRow: View {
-    let place: VisitPlace
+    let place: StatisticsVisit
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1441,9 +1472,10 @@ private struct ConnectionJourneyDetailView: View {
 
     @State private var errorMessage = ""
     @State private var isShowingError = false
+    @State private var chosenExclusion: Bool?
 
     private var isExcluded: Bool {
-        journey.isExcludedFromStatistics
+        chosenExclusion ?? journey.isExcludedFromStatistics
     }
 
     var body: some View {
@@ -1465,7 +1497,7 @@ private struct ConnectionJourneyDetailView: View {
                 SettingsCard(title: "Route Legs") {
                     ForEach(journey.legs) { leg in
                         NavigationLink {
-                            MoveMapDetailView(segment: leg)
+                            StatisticsMoveDestination(moveID: leg.id)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: leg.transportMode.symbolName)
@@ -1535,11 +1567,12 @@ private struct ConnectionJourneyDetailView: View {
     }
 
     private func setExcluded(_ excluded: Bool) {
-        guard let firstLeg = journey.legs.first else { return }
+        guard let leg = journey.legs.first, let firstLeg = modelContext.existingMove(id: leg.id) else { return }
         firstLeg.isExcludedFromConnectionStatistics = excluded
 
         do {
             try modelContext.save()
+            chosenExclusion = excluded
         } catch {
             modelContext.rollback()
             errorMessage = error.localizedDescription
@@ -1563,7 +1596,7 @@ enum MovesStatisticsFormatting {
             .formatted(.measurement(width: .abbreviated, usage: .road))
     }
 
-    static func visitInterval(_ place: VisitPlace) -> String {
+    static func visitInterval(_ place: StatisticsVisit) -> String {
         let arrival = place.arrivalDate.formatted(date: .abbreviated, time: .shortened)
         guard let departure = place.departureDate else { return "Since \(arrival)" }
         return "\(arrival) · \(duration(departure.timeIntervalSince(place.arrivalDate)))"
