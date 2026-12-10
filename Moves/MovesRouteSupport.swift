@@ -940,7 +940,9 @@ actor InferredMoveRouteMatchingWorker {
         do {
             try modelContext.save()
             NotificationCenter.default.post(name: .movesTimelineDidChange, object: nil)
-            NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil)
+            NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil, userInfo: [
+                "dayKeys": [DayTimeline.makeDayKey(for: move.startDate), DayTimeline.makeDayKey(for: move.endDate)]
+            ])
         } catch {
             // The raw samples remain authoritative. A later lifecycle pass can
             // safely retry the cache write and matching work.
@@ -1010,7 +1012,7 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
             let worker = await Task.detached(priority: .utility) {
                 InferredMoveRouteMatchingWorker(modelContainer: container)
             }.value
-            let requests = await worker.pendingRequests(limit: limit)
+            let requests = await inBackground(priority: .utility) { await worker.pendingRequests(limit: limit) }
             guard let self else { return }
             requests.forEach { self.enqueue($0) }
         }
@@ -1033,7 +1035,7 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
             let worker = await Task.detached(priority: .utility) {
                 InferredMoveRouteMatchingWorker(modelContainer: container)
             }.value
-            await worker.match(request)
+            await inBackground(priority: .utility) { await worker.match(request) }
             self?.finish(request)
         }
         tasks[request] = task
@@ -1088,7 +1090,9 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
         do {
             try move.modelContext?.save()
             NotificationCenter.default.post(name: .movesTimelineDidChange, object: nil)
-            NotificationCenter.default.post(name: .movesMoveDataDidChange, object: move.id)
+            NotificationCenter.default.post(name: .movesMoveDataDidChange, object: move.id, userInfo: [
+                "dayKeys": [DayTimeline.makeDayKey(for: move.startDate), DayTimeline.makeDayKey(for: move.endDate)]
+            ])
         } catch {
             // The local cache remains available. A later presentation pass can retry promotion.
         }

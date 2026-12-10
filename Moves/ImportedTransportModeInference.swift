@@ -190,7 +190,7 @@ enum ImportedTransportModeRefinement {
         let worker = await Task.detached(priority: .utility) {
             ImportedTransportModeInferenceWorker(modelContainer: modelContainer)
         }.value
-        _ = await worker.refineUnknownImportedMoves()
+        _ = await inBackground(priority: .utility) { await worker.refineUnknownImportedMoves() }
 
         // This is a recurring maintenance pass: release the lease after the
         // run so a later import can be refined on any eligible device.

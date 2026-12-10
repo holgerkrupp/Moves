@@ -507,8 +507,8 @@ struct MovesHistoryMapView: View {
         let periodStart = selectedPeriodStart
         let container = modelContext.container
 
-        if let loadedPlaces = try? await HistoryMapPlaceLoader(modelContainer: container)
-            .load(period: period, periodStart: periodStart), !Task.isCancelled {
+        let placeLoader = await makeBackgroundWorker { HistoryMapPlaceLoader(modelContainer: container) }
+        if let loadedPlaces = try? await inBackground({ try await placeLoader.load(period: period, periodStart: periodStart) }), !Task.isCancelled {
             places = loadedPlaces.map {
                 Place(
                     id: $0.id,
@@ -554,33 +554,36 @@ struct MovesHistoryMapView: View {
             cacheBuildProgress = 0
             let requestKey = dataRefreshKey
             do {
-                try await HistoryMapTrackLoader(modelContainer: container).load(
-                    period: period,
-                    periodStart: periodStart,
-                    onBatch: { batch, progress in
-                        Task { @MainActor in
-                            guard dataRefreshKey == requestKey else { return }
-                            cacheBuildProgress = progress
-                            guard !batch.isEmpty else { return }
-                            let shouldFrameMap = tracks.isEmpty
-                            tracks.append(contentsOf: batch.map { dto in
-                                Track(
-                                    id: dto.id,
-                                    transportMode: TransportMode(rawValue: dto.transportModeRawValue) ?? .unknown,
-                                    coordinates: dto.coordinates.map {
-                                        CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-                                    },
-                                    usesDetailedRoute: dto.usesDetailedRoute
-                                )
-                            })
-                            if shouldFrameMap {
-                                let region = MapRegionFactory.region(for: allCoordinates)
-                                visibleRegion = region
-                                camera = .region(region)
+                let trackLoader = await makeBackgroundWorker { HistoryMapTrackLoader(modelContainer: container) }
+                try await inBackground {
+                    try await trackLoader.load(
+                        period: period,
+                        periodStart: periodStart,
+                        onBatch: { batch, progress in
+                            Task { @MainActor in
+                                guard dataRefreshKey == requestKey else { return }
+                                cacheBuildProgress = progress
+                                guard !batch.isEmpty else { return }
+                                let shouldFrameMap = tracks.isEmpty
+                                tracks.append(contentsOf: batch.map { dto in
+                                    Track(
+                                        id: dto.id,
+                                        transportMode: TransportMode(rawValue: dto.transportModeRawValue) ?? .unknown,
+                                        coordinates: dto.coordinates.map {
+                                            CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                                        },
+                                        usesDetailedRoute: dto.usesDetailedRoute
+                                    )
+                                })
+                                if shouldFrameMap {
+                                    let region = MapRegionFactory.region(for: allCoordinates)
+                                    visibleRegion = region
+                                    camera = .region(region)
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
             } catch {
                 cacheBuildProgress = nil
             }

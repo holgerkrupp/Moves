@@ -39,6 +39,41 @@ final class TimelineDayNavigationRequestGate {
     func isCurrent(_ token: Token) -> Bool { token.generation == generation }
 }
 
+/// SwiftData runs a model actor's queries on the thread that calls it, and a
+/// worker created on the main thread returns to it. View code must therefore
+/// create its workers with `makeBackgroundWorker` and call them through
+/// `inBackground`, or the queries block the UI.
+func inBackground<Value: Sendable>(
+    priority: TaskPriority = .userInitiated,
+    _ work: @escaping @Sendable () async throws -> Value
+) async throws -> Value {
+    let task = Task.detached(priority: priority, operation: work)
+    return try await withTaskCancellationHandler {
+        try await task.value
+    } onCancel: {
+        task.cancel()
+    }
+}
+
+func inBackground<Value: Sendable>(
+    priority: TaskPriority = .userInitiated,
+    _ work: @escaping @Sendable () async -> Value
+) async -> Value {
+    let task = Task.detached(priority: priority, operation: work)
+    return await withTaskCancellationHandler {
+        await task.value
+    } onCancel: {
+        task.cancel()
+    }
+}
+
+func makeBackgroundWorker<Worker: Sendable>(
+    priority: TaskPriority = .userInitiated,
+    _ make: @escaping @Sendable () -> Worker
+) async -> Worker {
+    await Task.detached(priority: priority) { make() }.value
+}
+
 /// Runs the bounded day-index queries away from the UI executor. Full day content is
 /// loaded by TimelineDayPresentationWorker only after the selected page is presented.
 @ModelActor

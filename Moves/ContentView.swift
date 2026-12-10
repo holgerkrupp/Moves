@@ -383,9 +383,7 @@ final class TimelineDayWindowStore: ObservableObject {
         MovesStartupInstrumentation.event("initialTimelineWindowLoadStart")
         let state = MovesStartupInstrumentation.signposter.beginInterval("initialTimelineWindowLoad")
         self.modelContext = modelContext
-        if navigationWorker == nil {
-            navigationWorker = TimelineDayNavigationWorker(modelContainer: modelContext.container)
-        }
+        // Today must not wait for anything asynchronous.
         hydrateToday(using: modelContext)
         if pagerDays.isEmpty {
             if initialLoadTask == nil {
@@ -399,6 +397,14 @@ final class TimelineDayWindowStore: ObservableObject {
             await initialLoadTask?.value
         }
         MovesStartupInstrumentation.signposter.endInterval("initialTimelineWindowLoad", state)
+    }
+
+    private func backgroundNavigationWorker() async -> TimelineDayNavigationWorker? {
+        if let navigationWorker { return navigationWorker }
+        guard let container = modelContext?.container else { return nil }
+        let worker = await makeBackgroundWorker { TimelineDayNavigationWorker(modelContainer: container) }
+        if navigationWorker == nil { navigationWorker = worker }
+        return navigationWorker
     }
 
     private func hydrateToday(using modelContext: ModelContext) {
@@ -426,13 +432,12 @@ final class TimelineDayWindowStore: ObservableObject {
     /// day index crosses the actor boundary; visible models are hydrated by stable key.
     @MainActor
     func reloadLatestInBackground() async {
-        guard let worker = navigationWorker, let modelContext else { return }
+        guard let worker = await backgroundNavigationWorker(), let modelContext else { return }
         let request = nextAsyncRequest()
         do {
-            let result = try await worker.recentWindowAndDays(
-                limit: Self.pagerWindowSize,
-                sidebarLimit: Self.recentSidebarWindowSize
-            )
+            let result = try await inBackground { [limit = Self.pagerWindowSize, sidebarLimit = Self.recentSidebarWindowSize] in
+                try await worker.recentWindowAndDays(limit: limit, sidebarLimit: sidebarLimit)
+            }
             guard asyncRequestGate.isCurrent(request) else { return }
             let days = try hydrate(result.window.days, in: modelContext)
             let recent = try hydrate(result.recentDays, in: modelContext)
@@ -461,14 +466,18 @@ final class TimelineDayWindowStore: ObservableObject {
         refreshRecentDays: Bool,
         request: TimelineDayNavigationRequestGate.Token
     ) async -> Bool {
-        guard let worker = navigationWorker, let modelContext else { return false }
+        guard let worker = await backgroundNavigationWorker(), let modelContext else { return false }
         launchQueryCounts.explicitWindowReloads += 1
         MovesStartupInstrumentation.event("dayTimelineExplicitWindowReload")
         do {
-            guard let center = try await worker.nearestDay(to: date) else { return false }
+            guard let center = try await inBackground({ try await worker.nearestDay(to: date) }) else { return false }
             guard asyncRequestGate.isCurrent(request) else { return false }
-            let window = try await worker.window(around: center.dayStart, limit: Self.pagerWindowSize)
-            let sidebar = refreshRecentDays ? try await worker.newestDays(limit: Self.recentSidebarWindowSize) : nil
+            let window = try await inBackground { [limit = Self.pagerWindowSize] in
+                try await worker.window(around: center.dayStart, limit: limit)
+            }
+            let sidebar = refreshRecentDays
+                ? try await inBackground { [limit = Self.recentSidebarWindowSize] in try await worker.newestDays(limit: limit) }
+                : nil
             guard asyncRequestGate.isCurrent(request) else { return false }
             let days = try hydrate(window.days, in: modelContext)
             let recent = try sidebar.map { try hydrate($0, in: modelContext) }
@@ -483,17 +492,17 @@ final class TimelineDayWindowStore: ObservableObject {
 
     @MainActor
     func loadDayKeyInBackground(_ dayKey: String) async -> Bool {
-        guard let worker = navigationWorker else { return false }
         let request = nextAsyncRequest()
-        guard let day = try? await worker.day(dayKey: dayKey), asyncRequestGate.isCurrent(request) else { return false }
+        guard let worker = await backgroundNavigationWorker() else { return false }
+        guard let day = try? await inBackground({ try await worker.day(dayKey: dayKey) }), asyncRequestGate.isCurrent(request) else { return false }
         return await loadWindowInBackground(around: day.dayStart, refreshRecentDays: false, request: request)
     }
 
     @MainActor
     func loadPlaceDayInBackground(_ placeID: UUID) async -> String? {
-        guard let worker = navigationWorker else { return nil }
         let request = nextAsyncRequest()
-        guard let day = try? await worker.day(containingPlaceID: placeID),
+        guard let worker = await backgroundNavigationWorker() else { return nil }
+        guard let day = try? await inBackground({ try await worker.day(containingPlaceID: placeID) }),
               asyncRequestGate.isCurrent(request),
               await loadWindowInBackground(around: day.dayStart, refreshRecentDays: false, request: request) else { return nil }
         return day.dayKey
@@ -501,12 +510,14 @@ final class TimelineDayWindowStore: ObservableObject {
 
     @MainActor
     func loadAdjacentInBackground(older: Bool, preserving dayKey: String) async -> DayTimeline? {
-        guard let worker = navigationWorker, let modelContext,
+        guard let worker = await backgroundNavigationWorker(), let modelContext,
               let edge = older ? pagerDays.first : pagerDays.last else { return nil }
         let request = nextAsyncRequest()
         do {
             // Fetch one neighbor with an edge-bounded query, then hydrate only that row.
-            let probe = try await worker.window(around: edge.dayStart, limit: Self.pagerWindowSize + 2)
+            let probe = try await inBackground { [limit = Self.pagerWindowSize + 2] in
+                try await worker.window(around: edge.dayStart, limit: limit)
+            }
             let candidate = older
                 ? probe.days.last(where: { $0.dayStart < edge.dayStart })
                 : probe.days.first(where: { $0.dayStart > edge.dayStart })
@@ -614,6 +625,9 @@ struct ContentView: View {
     @State private var spotlightTask: Task<Void, Never>?
     @State private var lastForegroundDayKey = ""
     @State private var navigationIntentGeneration = 0
+    /// Days whose gaps were already filled since their evidence last changed.
+    /// Reconstruction runs on the main actor, so paging must not repeat it.
+    @State private var gapFilledDayKeys: Set<String> = []
 
     /// Keep this projection relationship-free. Checking `hasRecordedActivity` here would
     /// materialize every imported place/move/sample collection before the first map frame.
@@ -814,6 +828,7 @@ struct ContentView: View {
             ) {
                 guard !Task.isCancelled else { return }
                 if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
+                    gapFilledDayKeys.subtract(affectedDayKeys)
                     for dayKey in affectedDayKeys {
                         TimelinePresentationCacheInvalidator.invalidate(dayKey: dayKey)
                     }
@@ -821,6 +836,7 @@ struct ContentView: View {
                         timelineWindow.reloadPreserving(dayKey: selectedDayKey)
                     }
                 } else {
+                    gapFilledDayKeys.removeAll()
                     TimelinePresentationCacheInvalidator.invalidateAll()
                     timelineWindow.reloadPreserving(dayKey: selectedDayKey)
                 }
@@ -848,6 +864,7 @@ struct ContentView: View {
                 named: .movesCloudKitImportObserved
             ) {
                 guard !Task.isCancelled else { return }
+                gapFilledDayKeys.removeAll()
                 TimelinePresentationCacheInvalidator.invalidateAll()
                 timelineWindow.reloadPreserving(dayKey: selectedDayKey)
                 cloudDataPresencePublisher.publishSoon()
@@ -950,10 +967,15 @@ struct ContentView: View {
             enqueueRouteImport(items.map(\.url))
         }
         .task(id: selectedDayKey) {
-            guard !selectedDayKey.isEmpty, VisitGapFillingSettings.isEnabled() else { return }
+            let dayKey = selectedDayKey
+            guard !dayKey.isEmpty, !gapFilledDayKeys.contains(dayKey),
+                  VisitGapFillingSettings.isEnabled() else { return }
             await MovesStartupMilestone.waitForFirstTimelineInteractive()
+            // Let paging settle: swiping past a day must not reconstruct it.
+            try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
-            _ = await captureManager.fillVisitGaps(onDayWithKey: selectedDayKey)
+            gapFilledDayKeys.insert(dayKey)
+            _ = await captureManager.fillVisitGaps(onDayWithKey: dayKey)
         }
         .onChange(of: selectedDayKey) { oldKey, newKey in
             handleSelectedDayChange(from: oldKey, to: newKey)
@@ -1644,13 +1666,17 @@ struct ContentView: View {
                     try await Task.sleep(for: .milliseconds(250))
                     try Task.checkCancellation()
                 }
-                let worker = VisitedPlaceSpotlightWorker(modelContainer: container)
+                let worker = await makeBackgroundWorker(priority: .utility) {
+                    VisitedPlaceSpotlightWorker(modelContainer: container)
+                }
                 if VisitedPlaceSpotlightStateStore.needsBootstrap {
                     try await VisitedPlaceSpotlightIndexer.beginFullRebuild()
                     var cursor: Date?
                     repeat {
                         try Task.checkCancellation()
-                        let page = try await worker.entitiesPage(afterArrivalDate: cursor, limit: 250)
+                        let page = try await inBackground(priority: .utility) { [cursor] in
+                            try await worker.entitiesPage(afterArrivalDate: cursor, limit: 250)
+                        }
                         try await VisitedPlaceSpotlightIndexer.index(page.entities)
                         cursor = page.nextArrivalDate
                         if !page.hasMore { break }
@@ -1662,7 +1688,7 @@ struct ContentView: View {
                         self.spotlightTask = nil
                         return
                     }
-                    let entities = try await worker.entities(ids: dirtyIDs)
+                    let entities = try await inBackground(priority: .utility) { try await worker.entities(ids: dirtyIDs) }
                     try await VisitedPlaceSpotlightIndexer.delete(ids: dirtyIDs)
                     try await VisitedPlaceSpotlightIndexer.index(entities)
                     VisitedPlaceSpotlightStateStore.remove(dirtyIDs)
@@ -1885,7 +1911,8 @@ private extension View {
                     fileStem: "moves-\(day.dayKey)"
                 ) {
                     ShareLink(
-                        item: TimelineShareFile(data: payload.data, filename: payload.filename),
+                        item: TimelineShareFile(data: payload.data, filename: payload.filename,
+                                                motionInterval: payload.motionInterval),
                         preview: SharePreview(payload.filename)
                     ) {
                         Label("Export \(format.title)", systemImage: "doc.badge.arrow.up")
@@ -1943,6 +1970,8 @@ struct TimelineExportPayload {
     let data: Data
     let filename: String
     let contentType: UTType
+    /// Set for raw exports, which also include motion history for this span.
+    var motionInterval: DateInterval? = nil
 }
 
 struct TimelineTrackPoint {
@@ -1995,6 +2024,7 @@ struct GPXShareFile: Transferable {
 struct TimelineShareFile: Transferable {
     let data: Data
     let filename: String
+    var motionInterval: DateInterval? = nil
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .data) { file in
@@ -2002,7 +2032,8 @@ struct TimelineShareFile: Transferable {
                 .appending(path: UUID().uuidString, directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let url = directory.appending(path: file.filename)
-            try file.data.write(to: url, options: .atomic)
+            let data = await RawLocationFixExporter.addingMotion(to: file.data, during: file.motionInterval)
+            try data.write(to: url, options: .atomic)
             return SentTransferredFile(url)
         }
     }
@@ -2038,8 +2069,18 @@ enum TimelineExporter {
         return TimelineExportPayload(
             data: exportData,
             filename: "\(fileStem)\(format == .rawFixesCSV ? "-raw-fixes" : "").\(format.fileExtension)",
-            contentType: format.contentType
+            contentType: format.contentType,
+            motionInterval: format == .rawFixesCSV ? motionInterval(for: orderedDays) : nil
         )
+    }
+
+    /// Pads both ends so that the activity around a day's first and last fix,
+    /// such as an overnight stay, is part of the export.
+    private static func motionInterval(for days: [DayTimeline]) -> DateInterval? {
+        guard let first = days.first, let last = days.last else { return nil }
+        let start = first.dayStart.addingTimeInterval(-60 * 60)
+        let end = min(last.dayStart.addingTimeInterval(25 * 60 * 60), .now)
+        return end > start ? DateInterval(start: start, end: end) : nil
     }
 
     static func makeMoveGPXPayload(
@@ -2198,7 +2239,9 @@ enum TimelineExporter {
         switch format {
         case .rawFixesCSV:
             return RawLocationFixExporter.csvData(samples: move.samples).map {
-                TimelineExportPayload(data: $0, filename: "\(fileStem)-raw-fixes.csv", contentType: .commaSeparatedText)
+                TimelineExportPayload(data: $0, filename: "\(fileStem)-raw-fixes.csv", contentType: .commaSeparatedText,
+                    motionInterval: DateInterval(start: move.timelineStartDate,
+                                                 end: max(move.timelineStartDate, move.endDate)))
             }
         case .gpx:
             guard points.count > 1 else { return nil }

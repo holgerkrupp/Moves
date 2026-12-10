@@ -4193,6 +4193,15 @@ final class TimelinePresentationEpochTests: XCTestCase {
         XCTAssertEqual(merged.userInfo?["objectIDs"] as? [String], [dayOne.uuidString, dayTwo.uuidString].sorted())
     }
 
+    @MainActor
+    func testMergingAnUnscopedChangeInvalidatesEverything() throws {
+        let merged = try XCTUnwrap(TimelineNotificationCoalescer.merged([
+            Notification(name: .movesMoveDataDidChange, object: nil, userInfo: ["dayKeys": ["2026-10-20"]]),
+            Notification(name: .movesMoveDataDidChange, object: nil),
+        ], named: .movesMoveDataDidChange))
+        XCTAssertNil(TimelineNotificationCoalescer.affectedDayKeys(in: merged))
+    }
+
     func testSampleChangeNotificationCarriesTargetedDayKeys() {
         let notification = Notification(
             name: .movesLocationSamplesDidChange,

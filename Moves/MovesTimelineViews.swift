@@ -1057,8 +1057,9 @@ struct DayTimelinePageContent: View {
         provisionalSampleResolvedKey = key
         provisionalSampleResolvedTitle = nil
 
-        if let localName = try? await RegularPlaceQueryWorker(modelContainer: modelContext.container)
-            .localName(for: latestSample) {
+        let container = modelContext.container
+        let worker = await makeBackgroundWorker { RegularPlaceQueryWorker(modelContainer: container) }
+        if let localName = try? await inBackground({ try await worker.localName(for: latestSample) }) {
             guard provisionalSampleResolvedKey == key, !Task.isCancelled else { return }
             provisionalSampleResolvedTitle = localName
             return
@@ -1344,7 +1345,8 @@ private struct TimelineEntryContextMenu: ViewModifier {
                 fileStem: "moves-\(move.timelineStartDate.formatted(.iso8601.year().month().day()))-\(move.transportMode.rawValue)"
             ) {
                 ShareLink(
-                    item: TimelineShareFile(data: payload.data, filename: payload.filename),
+                    item: TimelineShareFile(data: payload.data, filename: payload.filename,
+                                            motionInterval: payload.motionInterval),
                     preview: SharePreview(payload.filename)
                 ) {
                     Label("Export \(format.title)", systemImage: "doc.badge.arrow.up")
@@ -1807,13 +1809,18 @@ enum DayPresentationValueSourceCache {
             flight = InFlightSnapshot(
                 id: UUID(),
                 task: Task {
-                    let worker = TimelineDayPresentationWorker(modelContainer: modelContainer)
-                    return try await worker.snapshot(
-                        dayStart: dayStart,
-                        loadAll: loadAll,
-                        includeExactCounts: includeExactCounts,
-                        includeRouteGeometry: includeRouteGeometry
-                    )
+                    let worker = await makeBackgroundWorker {
+                        TimelineDayPresentationWorker(modelContainer: modelContainer)
+                    }
+                    try Task.checkCancellation()
+                    return try await inBackground {
+                        try await worker.snapshot(
+                            dayStart: dayStart,
+                            loadAll: loadAll,
+                            includeExactCounts: includeExactCounts,
+                            includeRouteGeometry: includeRouteGeometry
+                        )
+                    }
                 }
             )
             inFlight[key] = flight
@@ -1895,12 +1902,19 @@ enum TimelineNotificationCoalescer {
     static func merged(_ notifications: [Notification], named name: Notification.Name) -> Notification? {
         guard let latest = notifications.last else { return nil }
         var userInfo = latest.userInfo ?? [:]
+        // One change of unknown scope makes the whole batch unscoped.
+        let isUnscoped = notifications.contains { affectedDayKeys(in: $0) == nil }
         let dayKeys = Set(notifications.compactMap {
             $0.userInfo?[TimelineMutationNotifier.dayKeyUserInfoKey] as? String
         }.flatMap { [$0] } + notifications.flatMap {
             $0.userInfo?["dayKeys"] as? [String] ?? []
         })
-        if !dayKeys.isEmpty { userInfo["dayKeys"] = dayKeys.sorted() }
+        if isUnscoped {
+            userInfo["dayKeys"] = nil
+            userInfo[TimelineMutationNotifier.dayKeyUserInfoKey] = nil
+        } else {
+            userInfo["dayKeys"] = dayKeys.sorted()
+        }
         let objectIDs = Set(notifications.compactMap { $0.object as? UUID })
         if !objectIDs.isEmpty { userInfo["objectIDs"] = objectIDs.map(\.uuidString).sorted() }
         return Notification(name: name, object: latest.object, userInfo: userInfo)
@@ -2463,7 +2477,8 @@ private extension LastKnownMapPresentation {
 
 @MainActor
 private enum TimelinePresentationDiskStore {
-    private static let maximumEntryCount = 4
+    /// Small files. Enough that browsing back does not evict today's launch preview.
+    private static let maximumEntryCount = 32
     private static let maximumDataSize = 512 * 1_024
     private static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
@@ -3202,7 +3217,11 @@ enum DayMapSnapshotCache {
         for key in inFlightKeysByDay.removeValue(forKey: dayKey) ?? [] {
             inFlight.removeValue(forKey: key)?.task.cancel()
         }
+    }
 
+    /// Disk keys describe the drawn content, so a changed day never shows a stale
+    /// image. Files are only deleted when the day's data is deleted.
+    static func removePersisted(dayKey: String) {
         let directory = diskFileURL(for: "", dayKey: dayKey).deletingLastPathComponent()
         let prefix = safeDayKey(dayKey) + "-"
         Task.detached(priority: .utility) {
@@ -3283,6 +3302,7 @@ enum TimelinePresentationCacheInvalidator {
     static func removePersisted(dayKey: String?) {
         invalidate(dayKey: dayKey)
         TimelinePresentationDiskStore.remove(dayKey: dayKey)
+        if let dayKey { DayMapSnapshotCache.removePersisted(dayKey: dayKey) }
     }
 }
 
@@ -5118,8 +5138,12 @@ private enum TimelineScreenshotPDFRenderer {
         guard let modelContainer = dayTimeline.modelContext?.container else {
             throw CancellationError()
         }
-        let worker = TimelineDayPresentationWorker(modelContainer: modelContainer)
-        let valueSnapshot = try await worker.snapshot(dayStart: dayTimeline.dayStart, loadAll: true)
+        let worker = await makeBackgroundWorker {
+            TimelineDayPresentationWorker(modelContainer: modelContainer)
+        }
+        let valueSnapshot = try await inBackground { [dayStart = dayTimeline.dayStart] in
+            try await worker.snapshot(dayStart: dayStart, loadAll: true)
+        }
         let source = DayPresentationValueSource(valueSnapshot)
         let dayPlaceIDs = Set(source.visiblePlaces.map(\.id))
         let incomingPlaceIDs = Set(source.visibleMoves.compactMap { $0.endPlace?.id })

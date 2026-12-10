@@ -421,10 +421,13 @@ struct MovesSettingsView: View {
             return
         }
 
-        exportDocument = TimelineExportDocument(data: payload.data)
-        exportContentType = payload.contentType
-        exportFilename = payload.filename
-        isExporting = true
+        Task {
+            let data = await RawLocationFixExporter.addingMotion(to: payload.data, during: payload.motionInterval)
+            exportDocument = TimelineExportDocument(data: data)
+            exportContentType = payload.contentType
+            exportFilename = payload.filename
+            isExporting = true
+        }
     }
 
     private var maintenanceSettingsDestination: some View {
@@ -899,7 +902,7 @@ private struct SettingsExportDetailView: View {
                 }
 
                 SettingsCard(title: "Raw Location Fixes") {
-                    Text("Export captured OS fixes with their original timestamps and accuracy. No interpolated routes or imported geometry. Negative accuracy or speed values mean unavailable.")
+                    Text("Export captured OS fixes with their original timestamps and accuracy. No interpolated routes or imported geometry. Negative accuracy or speed values mean unavailable. On iPhone, this device's motion activity from about the last seven days is included.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     SettingsActionRow(title: "Selected Day Raw Fixes (.csv)", systemImage: "calendar", isDisabled: dayTimelines.isEmpty) {

@@ -1,6 +1,9 @@
 import Foundation
 import Combine
 import CoreLocation
+#if os(iOS)
+import CoreMotion
+#endif
 import MapKit
 import Security
 import SwiftData
@@ -1557,19 +1560,86 @@ enum RawLocationFixExporter {
             return $0.dedupeKey < $1.dedupeKey
         }
         guard !fixes.isEmpty else { return nil }
-        var rows = ["timestamp,timestamp_unix_seconds,latitude,longitude,altitude_meters,horizontal_accuracy_meters,speed_meters_per_second,source,device_identifier,day_key"]
+        var rows = ["timestamp,timestamp_unix_seconds,latitude,longitude,altitude_meters,horizontal_accuracy_meters,speed_meters_per_second,source,device_identifier,day_key,record_type,motion_activity,motion_confidence"]
         for fix in fixes {
             let fields = [
                 formatter.string(from: fix.timestamp), String(fix.timestamp.timeIntervalSince1970),
                 String(fix.latitude), String(fix.longitude),
                 String(fix.altitude), String(fix.horizontalAccuracy), String(fix.speed),
-                fix.sourceRawValue, fix.deviceIdentifier, fix.dayTimeline?.dayKey ?? ""
+                fix.sourceRawValue, fix.deviceIdentifier, fix.dayTimeline?.dayKey ?? "",
+                "location", "", ""
             ]
-            rows.append(fields.map { value in
-                "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            }.joined(separator: ","))
+            rows.append(row(fields))
         }
-        return (rows.joined(separator: "\r\n") + "\r\n").data(using: .utf8)
+        return data(rows: rows)
+    }
+
+    /// A Core Motion state transition exactly as iOS reports it. Several
+    /// activity flags can be set at once.
+    struct MotionRecord: Sendable {
+        let startDate: Date
+        let activities: [String]
+        let confidence: String
+    }
+
+    /// Interleaves motion records with the location rows of an export.
+    static func merging(_ motion: [MotionRecord], into csv: Data, deviceIdentifier: String) -> Data {
+        guard !motion.isEmpty, let text = String(data: csv, encoding: .utf8) else { return csv }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var rows = text.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+        guard !rows.isEmpty else { return csv }
+        let header = rows.removeFirst()
+        rows += motion.map { record in
+            row([
+                formatter.string(from: record.startDate), String(record.startDate.timeIntervalSince1970),
+                "", "", "", "", "", "coreMotion", deviceIdentifier,
+                DayTimeline.makeDayKey(for: record.startDate),
+                "motion", record.activities.joined(separator: "|"), record.confidence
+            ])
+        }
+        // Every row starts with the same fixed-width UTC timestamp.
+        return data(rows: [header] + rows.sorted()) ?? csv
+    }
+
+    /// Adds this device's motion history. iOS keeps about seven days and the
+    /// app does not store it, so it is queried while the file is written.
+    static func addingMotion(to csv: Data, during interval: DateInterval?) async -> Data {
+        #if os(iOS)
+        guard let interval, CMMotionActivityManager.isActivityAvailable(),
+              CMMotionActivityManager.authorizationStatus() == .authorized else { return csv }
+        let manager = CMMotionActivityManager()
+        defer { withExtendedLifetime(manager) {} }
+        let motion: [MotionRecord] = await withCheckedContinuation { continuation in
+            manager.queryActivityStarting(from: interval.start, to: interval.end, to: OperationQueue()) { activities, _ in
+                continuation.resume(returning: (activities ?? []).map { activity in
+                    let flags = [
+                        (activity.stationary, "stationary"), (activity.walking, "walking"),
+                        (activity.running, "running"), (activity.cycling, "cycling"),
+                        (activity.automotive, "automotive"), (activity.unknown, "unknown")
+                    ].filter(\.0).map(\.1)
+                    let confidence = switch activity.confidence {
+                    case .low: "low"
+                    case .medium: "medium"
+                    case .high: "high"
+                    @unknown default: "unknown"
+                    }
+                    return MotionRecord(startDate: activity.startDate, activities: flags, confidence: confidence)
+                })
+            }
+        }
+        return merging(motion, into: csv, deviceIdentifier: DeviceIdentityStore.currentIdentifier)
+        #else
+        return csv
+        #endif
+    }
+
+    private static func row(_ fields: [String]) -> String {
+        fields.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: ",")
+    }
+
+    private static func data(rows: [String]) -> Data? {
+        (rows.joined(separator: "\r\n") + "\r\n").data(using: .utf8)
     }
 }
 
@@ -2188,7 +2258,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             existing.dayTimeline = try timeline(for: arrival)
             let canonical = try collapseDuplicatePlaces(around: existing, definitions: definitions)
             try saveIfNeeded()
-            NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
+            postVisitChange(canonical)
             return canonical
         }
 
@@ -2211,7 +2281,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         modelContext.insert(place)
         let canonical = try collapseDuplicatePlaces(around: place, definitions: definitions)
         try saveIfNeeded()
-        NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
+        postVisitChange(canonical)
         return canonical
     }
 
@@ -2241,7 +2311,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let inserted = try insertSamples(from: locations, source: source)
         if saveImmediately {
             try saveIfNeeded()
-            NotificationCenter.default.post(name: .movesLocationSamplesDidChange, object: nil)
+            postChange(.movesLocationSamplesDidChange, dates: inserted.map(\.timestamp))
         }
         return inserted
     }
@@ -2364,7 +2434,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
         if saveImmediately {
             try saveIfNeeded()
-            NotificationCenter.default.post(name: .movesLocationSamplesDidChange, object: nil)
+            postChange(.movesLocationSamplesDidChange, dates: orderedLocations.map(\.timestamp))
         }
         return move
     }
@@ -3117,7 +3187,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         }
         if saveImmediately {
             try saveIfNeeded()
-            NotificationCenter.default.post(name: .movesLocationSamplesDidChange, object: nil)
+            postChange(.movesLocationSamplesDidChange,
+                       dates: samples.map(\.timestamp) + [canonical.startDate, canonical.endDate, startDate, endDate])
         }
         return canonical
     }
@@ -3174,6 +3245,20 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         return timeline
     }
 
+    /// Names the affected days, so that views keep their caches for all others.
+    private func postChange(_ name: Notification.Name, object: Any? = nil, dates: [Date]) {
+        let dayKeys = Set(dates.map { DayTimeline.makeDayKey(for: $0) }).sorted()
+        NotificationCenter.default.post(name: name, object: object,
+                                        userInfo: dayKeys.isEmpty ? nil : ["dayKeys": dayKeys])
+    }
+
+    private func postVisitChange(_ place: VisitPlace) {
+        let moves = place.incomingMoves + place.outgoingMoves
+        postChange(.movesVisitedPlaceDidChange, object: place.id,
+                   dates: [place.arrivalDate, place.departureDate].compactMap { $0 }.filter { $0 != .distantFuture }
+                       + moves.flatMap { [$0.startDate, $0.endDate] })
+    }
+
     private func routeEndpointPlace(
         at location: CLLocation,
         arrivalDate: Date,
@@ -3192,7 +3277,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             }
             existing.dayTimeline = try timeline(for: arrivalDate)
             let canonical = try collapseDuplicatePlaces(around: existing, definitions: definitions)
-            NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
+            postVisitChange(canonical)
             return canonical
         }
 
@@ -3211,7 +3296,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         place.dayTimeline = try timeline(for: arrivalDate)
         modelContext.insert(place)
         let canonical = try collapseDuplicatePlaces(around: place, definitions: definitions)
-        NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: canonical.id)
+        postVisitChange(canonical)
         return canonical
     }
 

@@ -263,6 +263,19 @@ final class LocationSampleReconciliationTests: XCTestCase {
                        RawLocationFixExporter.csvData(samples: retained))
     }
 
+    func testRawExportInterleavesMotionRecordsChronologically() throws {
+        let csv = Data("header\r\n\"2026-01-01T10:00:00.000Z\",\"a\"\r\n\"2026-01-01T12:00:00.000Z\",\"b\"\r\n".utf8)
+        let merged = RawLocationFixExporter.merging([
+            .init(startDate: try Date("2026-01-01T11:00:00Z", strategy: .iso8601),
+                  activities: ["stationary", "automotive"], confidence: "high")
+        ], into: csv, deviceIdentifier: "phone")
+        let lines = try XCTUnwrap(String(data: merged, encoding: .utf8)).components(separatedBy: "\r\n")
+        XCTAssertEqual(lines.first, "header")
+        XCTAssertTrue(lines[2].contains("\"motion\",\"stationary|automotive\",\"high\""))
+        XCTAssertTrue(lines[3].contains("\"b\""))
+        XCTAssertEqual(RawLocationFixExporter.merging([], into: csv, deviceIdentifier: "phone"), csv)
+    }
+
     func testRawFixExportReturnsNoFileWhenThereAreNoOSFixes() throws {
         let fixture = try makeFixture()
         let imported = try fixture.repository.appendSamples(from: [
@@ -584,6 +597,30 @@ final class LocationSampleReconciliationTests: XCTestCase {
             $0.kind == .movement && $0.startDate == evidence[24].timestamp && $0.endDate == evidence[37].timestamp
         })
         XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)))
+    }
+
+    /// Issue #206: an overnight stay followed by an early-afternoon errand.
+    func testRestingOvernightGapIsNotPartOfTheNextTrip() {
+        let evening = MultimodalJourneyFixture.start
+        func at(_ hours: Double) -> Date { evening.addingTimeInterval(hours * 3600) }
+        let samples = [
+            location(latitude: 53.500, longitude: 9.80, timestamp: evening),
+            location(latitude: 53.510, longitude: 9.80, timestamp: at(13.1)),
+            location(latitude: 53.500, longitude: 9.80, timestamp: at(13.4)),
+            location(latitude: 53.500, longitude: 9.80, timestamp: at(15.85)),
+        ].enumerated().map {
+            TimelineSampleSnapshot(LocationSample(location: $0.element, source: .significantChange,
+                dedupeKey: "overnight-\($0.offset)", deviceIdentifier: "journey-test"))
+        }
+        let motion = [
+            MotionActivityInterval(startDate: evening, endDate: at(13), mode: .stationary, confidence: 3),
+            MotionActivityInterval(startDate: at(13), endDate: at(13.4), mode: .automotive, confidence: 3),
+            MotionActivityInterval(startDate: at(13.4), endDate: at(15.85), mode: .stationary, confidence: 3),
+        ]
+        let windows = JourneyEvidenceSegmentation.windows(samples: samples, motion: motion)
+        XCTAssertEqual(windows.map(\.kind), [.stationary, .movement, .stationary])
+        XCTAssertEqual(windows.map(\.startDate), [evening, at(13), at(13.4)])
+        XCTAssertEqual(windows.map(\.endDate), [at(13), at(13.4), at(15.85)])
     }
 
     func testLongGapWithoutObservedDepartureCueRemainsUnobserved() throws {

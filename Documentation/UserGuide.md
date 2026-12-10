@@ -63,6 +63,11 @@ Selected Day / Export All History → Raw Location Fixes (.csv)**.
 CSV rows preserve stored coordinates, altitude, horizontal accuracy, speed, source,
 installation identifier, and UTC timestamps (with Unix seconds for full stored
 precision). Negative accuracy/speed values retain the system's unavailable sentinel.
+With motion access, iPhone exports also include rows with `record_type` `motion`:
+the activity flags and confidence Core Motion reports for the exporting device, at
+the time each state began. iOS keeps about seven days of this history, so export
+soon after the day in question. Mac exports contain location rows only.
+
 Imports, Health geometry, route matching, interpolation, and flight connectors do
 not contribute rows. Export does not reconstruct discarded observations and is
 independent of Route appearance. Files contain precise location history; choose
