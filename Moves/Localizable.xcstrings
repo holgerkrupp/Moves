@@ -1159,7 +1159,7 @@
     "Export All History" : {
 
     },
-    "Export captured OS fixes with their original timestamps and accuracy. No interpolated routes or imported geometry. Negative accuracy or speed values mean unavailable." : {
+    "Export captured OS fixes with their original timestamps and accuracy. No interpolated routes or imported geometry. Negative accuracy or speed values mean unavailable. On iPhone, this device's motion activity from about the last seven days is included." : {
 
     },
     "Export Format" : {
@@ -1650,6 +1650,9 @@
           }
         }
       }
+    },
+    "Journey No Longer Available" : {
+
     },
     "Jump to date" : {
 
@@ -2465,6 +2468,9 @@
 
     },
     "Raw location fixes" : {
+
+    },
+    "Raw Location Fixes (.csv)…" : {
 
     },
     "Raw location fixes exported from Moves." : {
@@ -3580,6 +3586,9 @@
           }
         }
       }
+    },
+    "Visit No Longer Available" : {
+
     },
     "Visit Unavailable" : {
 

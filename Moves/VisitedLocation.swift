@@ -2816,7 +2816,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             }
             let movementWindows = accepted.filter {
                 ($0.kind == .movement || $0.kind == .unknown)
-                    && Self.hasMeaningfulJourneyExcursion($0.routeSamples)
+                    && ($0.isMotionOnlyRoundTrip || Self.hasMeaningfulJourneyExcursion($0.routeSamples))
             }
             var usedMoveIDs = Set<UUID>()
             var claimedSampleKeys = Set<String>()

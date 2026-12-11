@@ -506,8 +506,11 @@ final class ImportedRouteDataSummaryStore: ObservableObject {
     private var notificationTasks: [Task<Void, Never>] = []
     private var hasStarted = false
 
-    init(modelContainer: ModelContainer) {
+    private let settleDelay: Duration
+
+    init(modelContainer: ModelContainer, settleDelay: Duration = .seconds(15)) {
         self.modelContainer = modelContainer
+        self.settleDelay = settleDelay
         self.summary = .empty
         self.daySummaries = [:]
     }
@@ -537,10 +540,15 @@ final class ImportedRouteDataSummaryStore: ObservableObject {
         }
         isDirty = false
         let container = modelContainer
+        let settleDelay = settleDelay
         isRefreshing = true
         refreshTask = Task { [weak self] in
             defer { self?.finishRefresh() }
             do {
+                // Counting reads the whole history and holds the store, which
+                // stalls the day's own loads and saves. Let opening the app and
+                // a burst of changes settle first.
+                try await Task.sleep(for: settleDelay)
                 let updated = try await Task.detached(priority: .utility) {
                     let worker = ImportedRouteDataSummaryWorker(modelContainer: container)
                     let imported = try await worker.calculate()

@@ -893,14 +893,28 @@ actor InferredMoveRouteMatchingWorker {
     func pendingRequests(limit: Int) -> [InferredMoveRouteMatchRequest] {
         guard limit > 0 else { return [] }
 
-        let descriptor = FetchDescriptor<MoveSegment>(
-            sortBy: [SortDescriptor(\MoveSegment.endDate, order: .reverse)]
-        )
-
-        guard let moves = try? modelContext.fetch(descriptor) else { return [] }
-        return moves.compactMap(Self.makeRequest(for:)).filter {
-            $0.fallback.count > 1
-        }.prefix(limit).map { $0 }
+        // Only recent moves are retried here; the timeline schedules matching for
+        // any day the user opens. Checking a move reads its samples, so scanning
+        // the whole history would hold the store for seconds on every launch.
+        let pageSize = 32
+        let maximumScannedMoves = 128
+        var requests: [InferredMoveRouteMatchRequest] = []
+        var offset = 0
+        while requests.count < limit, offset < maximumScannedMoves {
+            var descriptor = FetchDescriptor<MoveSegment>(
+                sortBy: [SortDescriptor(\MoveSegment.endDate, order: .reverse)]
+            )
+            descriptor.fetchOffset = offset
+            descriptor.fetchLimit = pageSize
+            guard let moves = try? modelContext.fetch(descriptor), !moves.isEmpty else { break }
+            for move in moves where requests.count < limit {
+                if let request = Self.makeRequest(for: move), request.fallback.count > 1 {
+                    requests.append(request)
+                }
+            }
+            offset += moves.count
+        }
+        return requests
     }
 
     func match(_ request: InferredMoveRouteMatchRequest) async {

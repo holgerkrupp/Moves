@@ -102,6 +102,8 @@ struct DayTimelinePageContent: View {
     @State private var presentationGeneration = 0
     @State private var isLoadingPresentation = true
     @State private var isShowingCachedPresentation = false
+    /// A refresh after this page has shown fresh rows reuses them silently.
+    @State private var hasShownFreshPresentation = false
     @State private var presentationLoadError: String?
     @State private var importedDataStatus: Bool?
     @State private var isReviewingImportedData = false
@@ -404,7 +406,7 @@ struct DayTimelinePageContent: View {
                 presentationCache = cached
                 importedDataStatus = cached.hasImportedRouteData
                 isLoadingPresentation = false
-                isShowingCachedPresentation = true
+                isShowingCachedPresentation = !hasShownFreshPresentation
                 MovesStartupInstrumentation.event("selectedDayPresentationDiskCacheHit")
                 markTimelineInteractiveIfNeeded()
             }
@@ -424,7 +426,8 @@ struct DayTimelinePageContent: View {
                 source = DayPresentationValueSource(snapshot)
             } catch {
                 MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
-                guard !Task.isCancelled else { return }
+                // A newer change superseded this load; its own refresh follows.
+                guard !Task.isCancelled, !(error is CancellationError) else { return }
                 importedDataStatus = false
                 presentationLoadError = error.localizedDescription
                 MovesStartupInstrumentation.event("selectedDayPresentationFailed")
@@ -448,6 +451,7 @@ struct DayTimelinePageContent: View {
             )
             isLoadingPresentation = false
             isShowingCachedPresentation = false
+            hasShownFreshPresentation = true
             MovesStartupInstrumentation.event("selectedDayPresentationEnd")
             markTimelineInteractiveIfNeeded()
 
@@ -1243,20 +1247,25 @@ private extension View {
 
 private extension View {
     func timelineContextMenu(entry: TimelineEntry, requestDelete: @escaping () -> Void) -> some View {
-        modifier(TimelineEntryContextMenu(entry: entry, requestDelete: requestDelete))
+        contextMenu {
+            TimelineEntryContextMenu(entry: entry, requestDelete: requestDelete)
+        }
     }
 }
 
 /// Keep contextual choices local to the selected activity. This mirrors the
 /// discoverable, lightweight actions recommended for context menus while
 /// leaving longer editing flows in the detail screen.
-private struct TimelineEntryContextMenu: ViewModifier {
+///
+/// The menu is its own view so SwiftUI resolves models and builds export
+/// payloads only when the menu opens, not on every timeline row redraw.
+private struct TimelineEntryContextMenu: View {
     @Environment(\.modelContext) private var modelContext
     let entry: TimelineEntry
     let requestDelete: () -> Void
 
-    func body(content: Content) -> some View {
-        content.contextMenu {
+    var body: some View {
+        Group {
             switch entry {
             case .move(let moveSnapshot):
                 if let move = resolveMove(moveSnapshot.id) {

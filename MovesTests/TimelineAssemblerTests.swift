@@ -4279,7 +4279,7 @@ final class TimelinePresentationEpochTests: XCTestCase {
             isStoredInMemoryOnly: true,
             cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none
         )
-        let store = ImportedRouteDataSummaryStore(modelContainer: container)
+        let store = ImportedRouteDataSummaryStore(modelContainer: container, settleDelay: .zero)
         store.startObserving()
         store.setProcessingEnabled(true)
         for _ in 0..<500 where store.isRefreshing { try await Task.sleep(for: .milliseconds(10)) }
