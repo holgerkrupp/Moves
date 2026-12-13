@@ -282,7 +282,6 @@ enum AutomaticPlaneResolver {
 
     private static func maximumPlausibleTerrestrialSpeed(for distance: CLLocationDistance) -> CLLocationSpeed {
         switch distance {
-        case ..<50_000: return 45 / 3.6
         case ..<250_000: return 180 / 3.6
         case ..<700_000: return 320 / 3.6
         default: return 380 / 3.6
@@ -398,8 +397,6 @@ enum VisitGapFillingSettings {
 final class CoreMotionTransportClassifier: MotionClassifier {
     private let activityManager = CMMotionActivityManager()
     private let pedometer = CMPedometer()
-    private static let minimumDistanceForNonStationaryOverride: CLLocationDistance = 450
-    private static let minimumWalkingEvidenceDuration: TimeInterval = 8 * 60
 
     func classifyTransport(start: Date, end: Date, locations: [CLLocation]) async -> TransportMode {
         guard let evidence = await classifyEvidence(
@@ -420,38 +417,19 @@ final class CoreMotionTransportClassifier: MotionClassifier {
         timingConfidence: TransportTimingConfidence
     ) async -> MotionClassificationEvidence? {
         guard end > start else { return nil }
-        let fallback = inferFromSpeed(locations)
-        let candidate: TransportMode
-
-        if CMMotionActivityManager.isActivityAvailable(),
-           let activities = await queryActivities(from: start, to: end),
-           !activities.isEmpty {
-            let intervals = Self.durationWeightedActivityScores(
-                activities.map { (start: $0.startDate, confidence: confidenceWeight(for: $0.confidence), mode: Self.mode(for: $0)) },
-                from: start,
-                to: end
-            )
-
-            if let best = intervals.max(by: { $0.value < $1.value })?.key {
-                let corrected = correctedModeIfNeeded(best, fallback: fallback, locations: locations)
-                candidate = Self.refinedLongDistanceCandidate(for: corrected, fallback: fallback, locations: locations)
-                return makeEvidence(
-                    candidate: candidate,
-                    start: start,
-                    end: end,
-                    locations: locations,
-                    timingConfidence: timingConfidence
-                )
-            }
-        }
-
-        let corrected = correctedModeIfNeeded(fallback, fallback: fallback, locations: locations)
-        candidate = Self.refinedLongDistanceCandidate(for: corrected, fallback: fallback, locations: locations)
-        return makeEvidence(
-            candidate: candidate,
-            start: start,
-            end: end,
-            locations: locations,
+        let decision = TransportEvidenceResolver.resolve(
+            motion: await activityIntervals(from: start, to: end), locations: locations, start: start, end: end
+        )
+        #if DEBUG
+        print("Transport evidence: mode=\(decision.mode.rawValue), source=\(decision.source.rawValue), "
+              + "coverage=\(Int(decision.motionCoverage * 100))%, excludedSpeeds=\(decision.excludedSpeedCount)")
+        #endif
+        let movement = TransportEvidenceResolver.movementLocations(locations, start: start, end: end)
+        return MotionClassificationEvidence(
+            motionCandidate: decision.mode,
+            observedSpeeds: movement.map(\.speed),
+            directDistance: TransportEvidenceResolver.straightLineDistance(movement),
+            elapsedTime: end.timeIntervalSince(start),
             timingConfidence: timingConfidence
         )
     }
@@ -543,235 +521,16 @@ final class CoreMotionTransportClassifier: MotionClassifier {
         return .unknown
     }
 
-    private func inferFromSpeed(_ locations: [CLLocation]) -> TransportMode {
-        Self.gpsFallbackCandidate(locations: locations)
-    }
-
-    /// GPS-only candidate, not authoritative transport metadata. Accuracy and
-    /// coordinate-derived motion corroborate a fast reading; stopped samples
-    /// must not dilute a clearly motorized leg into the cycling bucket.
     static func gpsFallbackCandidate(locations: [CLLocation]) -> TransportMode {
-        let ordered = locations.filter {
-            CLLocationCoordinate2DIsValid($0.coordinate)
-                && $0.timestamp.timeIntervalSinceReferenceDate.isFinite
-                && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250
-        }.sorted { $0.timestamp < $1.timestamp }
-        guard let first = ordered.first, let last = ordered.last else { return .unknown }
-        let duration = last.timestamp.timeIntervalSince(first.timestamp)
-        var derived: [Double] = []
-        var distance = 0.0
-        for (previous, next) in zip(ordered, ordered.dropFirst()) {
-            let elapsed = next.timestamp.timeIntervalSince(previous.timestamp)
-            guard elapsed >= 5 else { continue }
-            let separation = previous.distance(from: next)
-            let lowerBound = max(0, separation - previous.horizontalAccuracy - next.horizontalAccuracy)
-            let speed = lowerBound / elapsed
-            guard speed.isFinite, speed <= 400 else { continue }
-            derived.append(speed)
-            distance += separation
-        }
-        func median(_ values: [Double]) -> Double {
-            let sorted = values.sorted()
-            guard !sorted.isEmpty else { return 0 }
-            let middle = sorted.count / 2
-            return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
-        }
-        var speeds = ordered.map(\.speed).filter { $0.isFinite && $0 >= 0 && $0 <= 400 }
-        // A solitary implausibly high sensor value does not establish flight.
-        // Real sustained flight still reaches the existing plane resolver.
-        if speeds.filter({ $0 >= 75 }).count == 1, median(derived) < 55 {
-            speeds.removeAll { $0 >= 75 }
-        }
-        let average = speeds.isEmpty
-            ? (duration > 0 ? distance / duration : 0)
-            : speeds.reduce(0, +) / Double(speeds.count)
-        let accurateFastReadings = ordered.filter {
-            $0.horizontalAccuracy <= 100 && $0.speed >= 12 && $0.speed < 75
-        }.count
-        if duration >= 60, distance >= 400, accurateFastReadings > 0,
-           median(derived) >= 4, average < 9 {
-            return .automotive
-        }
-        // Sparse stop-to-stop observations cannot distinguish slow road travel
-        // from running/cycling when instantaneous speeds disagree substantially
-        // with the movement covered by the coordinates.
-        if (2..<9).contains(average), duration >= 60, speeds.count >= 3 {
-            let coveredAverage = distance / duration
-            if coveredAverage < average * 0.6 || coveredAverage > average * 2.5 { return .unknown }
-        }
-        switch average {
-        case ..<0.7: return .stationary
-        case ..<2.0: return .walking
-        case ..<4.5: return .running
-        case ..<9.0: return .cycling
-        case ..<32: return .automotive
-        case ..<75: return .train
-        default: return .plane
-        }
+        TransportEvidenceResolver.gpsCandidate(locations: locations)
     }
 
-    private func correctedModeIfNeeded(
-        _ candidate: TransportMode,
-        fallback: TransportMode,
-        locations: [CLLocation]
-    ) -> TransportMode {
-        // Core Motion can report the automotive activity that preceded a walk when
-        // the visit-to-visit window is assembled from sparse significant-location
-        // samples. A sustained, kilometre-scale low-speed trace is stronger
-        // evidence for the leg represented by this window than that stale label.
-        if (candidate == .automotive || candidate == .running || candidate == .cycling
-            || (candidate == .stationary && fallback == .automotive)),
-           walkingLocationEvidence(locations) {
-            return .walking
-        }
-
-        guard candidate == .stationary else { return candidate }
-
-        let traveledDistance = Self.totalDistance(for: locations)
-        guard traveledDistance >= Self.minimumDistanceForNonStationaryOverride else {
-            return candidate
-        }
-
-        if fallback != .stationary && fallback != .unknown {
-            return fallback
-        }
-
-        let maxObservedSpeed = locations
-            .map(\.speed)
-            .filter { $0 >= 0 }
-            .max() ?? -1
-
-        switch maxObservedSpeed {
-        case 9...:
-            return .automotive
-        case 4.5...:
-            return .cycling
-        case 2.0...:
-            return .running
-        case 0.8...:
-            return .walking
-        default:
-            break
-        }
-
-        let directDistance = Self.straightLineDistance(for: locations)
-        if directDistance >= 1_500 {
-            return .automotive
-        }
-        if directDistance >= 500 {
-            return .cycling
-        }
-        return .walking
-    }
-
-    private func walkingLocationEvidence(_ locations: [CLLocation]) -> Bool {
-        guard locations.count >= 2,
-              let first = locations.first,
-              let last = locations.last,
-              last.timestamp.timeIntervalSince(first.timestamp) >= Self.minimumWalkingEvidenceDuration,
-              Self.totalDistance(for: locations) >= Self.minimumDistanceForNonStationaryOverride
-        else {
-            return false
-        }
-
-        let validSpeeds = locations
-            .map(\.speed)
-            .filter { $0 >= 0 }
-            .sorted()
-
-        let medianSpeed: CLLocationSpeed
-        if validSpeeds.isEmpty {
-            medianSpeed = Self.totalDistance(for: locations)
-                / last.timestamp.timeIntervalSince(first.timestamp)
-        } else {
-            let middle = validSpeeds.count / 2
-            medianSpeed = validSpeeds.count.isMultiple(of: 2)
-                ? (validSpeeds[middle - 1] + validSpeeds[middle]) / 2
-                : validSpeeds[middle]
-        }
-
-        return (0.7...2.2).contains(medianSpeed)
-    }
-
-    /// September 2026's working live heuristic, now applied independently to
-    /// segmented legs. Motorized results are candidates rather than proof of a
-    /// particular network; optional route evidence may corroborate them later.
     static func refinedLongDistanceCandidate(
         for candidate: TransportMode,
         fallback: TransportMode,
         locations: [CLLocation]
     ) -> TransportMode {
-        switch candidate {
-        case .walking, .running, .swimming, .cycling, .train, .plane, .boat:
-            return candidate
-        case .stationary, .automotive, .motorcycle, .unknown:
-            break
-        }
-        let directDistance = Self.straightLineDistance(for: locations)
-        let averageSpeed = Self.averageSpeed(for: locations)
-        let maxObservedSpeed = Self.maxObservedSpeed(for: locations)
-        let baseline = candidate == .stationary ? fallback : candidate
-        if maxObservedSpeed >= 80 || averageSpeed >= 55 ||
-            (directDistance >= 120_000 && averageSpeed >= 40) {
-            return .plane // candidate only; AutomaticPlaneResolver decides
-        }
-        if averageSpeed >= 16, directDistance >= 18_000,
-           baseline != .cycling, baseline != .walking, baseline != .running {
-            return .train
-        }
-        return candidate
-    }
-
-    private func makeEvidence(
-        candidate: TransportMode,
-        start: Date,
-        end: Date,
-        locations: [CLLocation],
-        timingConfidence: TransportTimingConfidence
-    ) -> MotionClassificationEvidence {
-        MotionClassificationEvidence(
-            motionCandidate: candidate,
-            observedSpeeds: locations.map(\.speed),
-            directDistance: Self.straightLineDistance(for: locations),
-            elapsedTime: end.timeIntervalSince(start),
-            timingConfidence: timingConfidence
-        )
-    }
-
-    private static func totalDistance(for locations: [CLLocation]) -> CLLocationDistance {
-        guard locations.count > 1 else { return 0 }
-        return zip(locations, locations.dropFirst()).reduce(0) { partialResult, pair in
-            partialResult + pair.0.distance(from: pair.1)
-        }
-    }
-
-    private static func averageSpeed(for locations: [CLLocation]) -> CLLocationSpeed {
-        let validSpeeds = locations.map(\.speed).filter { $0 >= 0 }
-        if !validSpeeds.isEmpty {
-            return validSpeeds.reduce(0, +) / Double(validSpeeds.count)
-        }
-
-        guard
-            let first = locations.first,
-            let last = locations.last,
-            last.timestamp > first.timestamp
-        else {
-            return 0
-        }
-
-        return first.distance(from: last) / last.timestamp.timeIntervalSince(first.timestamp)
-    }
-
-    private static func maxObservedSpeed(for locations: [CLLocation]) -> CLLocationSpeed {
-        locations
-            .map(\.speed)
-            .filter { $0 >= 0 }
-            .max() ?? 0
-    }
-
-    private static func straightLineDistance(for locations: [CLLocation]) -> CLLocationDistance {
-        guard let first = locations.first, let last = locations.last else { return 0 }
-        return first.distance(from: last)
+        TransportEvidenceResolver.refinedLongDistanceCandidate(for: candidate, fallback: fallback, locations: locations)
     }
 }
 
@@ -945,6 +704,15 @@ final class DefaultTimelineAssembler: TimelineAssembler {
             .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
         let weak = windows.filter { $0.confidence == .weak }.count
         reconstructionDiagnostics = "Journey reconstruction v2: fixes=\(evidence.samples.count), sources=[\(sources)], coarse=\(coarse), unavailable=\(unavailable), windows=[\(kinds)], modes=[\(modes)], weak=\(weak)"
+        let decisions = windows.compactMap(\.evidence)
+        if !decisions.isEmpty {
+            // Aggregates only: no coordinates or place names.
+            let decisionSources = Dictionary(grouping: decisions, by: \.source.rawValue)
+                .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
+            let coverage = decisions.reduce(0) { $0 + $1.motionCoverage } / Double(decisions.count)
+            let excluded = decisions.reduce(0) { $0 + $1.excludedSpeedCount }
+            reconstructionDiagnostics += ", evidence=[\(decisionSources)], motionCoverage=\(Int(coverage * 100))%, excludedSpeeds=\(excluded)"
+        }
         let changed = try repository.reconcileJourney(
             windows: windows, onDayWithKey: dayKey, replacingExisting: replacingExisting
         )

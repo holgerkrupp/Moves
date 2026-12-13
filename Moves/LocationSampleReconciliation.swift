@@ -17,6 +17,8 @@ struct ReconstructedJourneyWindow: Sendable {
     /// Travel that only Core Motion saw: both bracketing fixes are at the same
     /// place, so the window has no recorded geometry of its own.
     var isMotionOnlyRoundTrip = false
+    /// How the mode was chosen. Diagnostics only; never persisted.
+    var evidence: TransportEvidenceResolver.Decision? = nil
 
     /// Inaccurate OS observations remain part of the evidence and persistence
     /// transaction, but must not become precise route or speed anchors.
@@ -26,11 +28,256 @@ struct ReconstructedJourneyWindow: Sendable {
     }
 }
 
-struct MotionActivityInterval: Sendable {
+struct MotionActivityInterval: Sendable, Equatable, Codable {
     let startDate: Date
     let endDate: Date
     let mode: TransportMode
     let confidence: Int
+}
+
+/// Combines Core Motion history and GPS fixes into one transport candidate. It
+/// is deterministic from its inputs and shared by live, gap-fill and historical
+/// classification. A `.plane` result is only a candidate:
+/// `AutomaticPlaneResolver` remains the sole plane decision-maker.
+enum TransportEvidenceResolver {
+    struct Decision: Sendable, Equatable {
+        enum Source: String, Sendable { case motion, gps, sustainedWalkingCorrection, insufficient }
+        let mode: TransportMode
+        let source: Source
+        let motionCoverage: Double   // fraction of the leg with a positive (non-unknown) motion label
+        let excludedSpeedCount: Int  // speeds not treated as movement samples
+    }
+
+    private static let minimumDistanceForNonStationaryOverride: CLLocationDistance = 450
+    private static let minimumWalkingEvidenceDuration: TimeInterval = 8 * 60
+    private static let minimumSupportedActivityDuration: TimeInterval = 2 * 60
+
+    static func resolve(motion: [MotionActivityInterval], locations: [CLLocation], start: Date, end: Date) -> Decision {
+        let duration = end.timeIntervalSince(start)
+        guard duration > 0 else {
+            return Decision(mode: .unknown, source: .insufficient, motionCoverage: 0, excludedSpeedCount: locations.count)
+        }
+        let movement = movementLocations(locations, start: start, end: end)
+        let speeds = movement.map(\.speed).filter { $0 >= 0 }
+
+        var scores: [TransportMode: TimeInterval] = [:]
+        var reliable: [TransportMode: TimeInterval] = [:]
+        var covered: TimeInterval = 0
+        var coveredUntil = start
+        for interval in motion.sorted(by: { $0.startDate < $1.startDate }) where interval.mode != .unknown {
+            let lower = max(start, interval.startDate)
+            let upper = min(end, interval.endDate)
+            let overlap = upper.timeIntervalSince(lower)
+            guard overlap > 0 else { continue }
+            scores[interval.mode, default: 0] += overlap * Double(max(interval.confidence, 1))
+            if interval.confidence >= 2 { reliable[interval.mode, default: 0] += overlap }
+            covered += max(0, upper.timeIntervalSince(max(lower, coveredUntil)))
+            coveredUntil = max(coveredUntil, upper)
+        }
+        func isSupported(_ mode: TransportMode) -> Bool {
+            let time = reliable[mode, default: 0]
+            return time >= minimumSupportedActivityDuration && time >= duration * 0.25
+        }
+        // Ties must not depend on dictionary ordering.
+        let ranked = scores.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key.rawValue < $1.key.rawValue }
+            .map(\.key)
+
+        let gps = gpsCandidate(locations: movement)
+        let distance = totalDistance(movement)
+        var mode = ranked.first ?? gps
+        var source: Decision.Source = ranked.isEmpty ? .gps : .motion
+        // Stops inside a leg must not outvote well-supported travel.
+        if mode == .stationary, distance >= minimumDistanceForNonStationaryOverride,
+           let travel = ranked.first(where: { $0 != .stationary && isSupported($0) }) {
+            mode = travel
+        }
+
+        // Core Motion can report the drive which preceded a walk. A sustained,
+        // well-observed walking-speed trace outweighs that stale label, but not
+        // supported cycling or running: sparse bike fixes look like walking.
+        let mayBeWalking = mode == .automotive
+            || ((mode == .running || mode == .cycling) && !isSupported(mode))
+            || (mode == .stationary && gps == .automotive)
+            || (mode == .unknown && ranked.isEmpty)
+        if mayBeWalking, isSustainedWalking(movement) {
+            mode = .walking
+            source = .sustainedWalkingCorrection
+        } else if mode == .stationary, distance >= minimumDistanceForNonStationaryOverride {
+            source = .gps
+            if gps != .stationary && gps != .unknown {
+                mode = gps
+            } else {
+                switch speeds.max() ?? -1 {
+                case 9...: mode = .automotive
+                case 4.5...: mode = .cycling
+                case 2.0...: mode = .running
+                case 0.8...: mode = .walking
+                default:
+                    let direct = straightLineDistance(movement)
+                    mode = direct >= 1_500 ? .automotive : (direct >= 500 ? .cycling : .walking)
+                }
+            }
+        } else if ranked.isEmpty, mode == .running, speeds.count < 3 {
+            // Two sparse readings cannot tell running from walking or cycling.
+            mode = .unknown
+        }
+
+        let refined = refinedLongDistanceCandidate(for: mode, fallback: gps, locations: movement)
+        if refined != mode {
+            mode = refined
+            source = .gps
+        }
+        return Decision(mode: mode, source: mode == .unknown ? .insufficient : source,
+                        motionCoverage: min(covered / duration, 1),
+                        excludedSpeedCount: locations.count - speeds.count)
+    }
+
+    /// Every fix stays as geometry, timed inside the leg. Only speeds captured
+    /// during the leg, other than a resting boundary anchor, describe movement;
+    /// the rest are marked unavailable (-1).
+    static func movementLocations(_ locations: [CLLocation], start: Date, end: Date) -> [CLLocation] {
+        locations.sorted { $0.timestamp < $1.timestamp }.map { fix in
+            let captured = fix.timestamp
+            let isQuietAnchor = fix.speed < 0.7
+                && (captured.timeIntervalSince(start) < 1 || end.timeIntervalSince(captured) < 1)
+            let isMovement = captured >= start && captured <= end && !isQuietAnchor
+                && fix.speed.isFinite && fix.speed >= 0 && fix.speed <= 400
+                && fix.horizontalAccuracy >= 0 && fix.horizontalAccuracy <= 250
+            return CLLocation(coordinate: fix.coordinate, altitude: fix.altitude,
+                              horizontalAccuracy: fix.horizontalAccuracy, verticalAccuracy: fix.verticalAccuracy,
+                              course: -1, speed: isMovement ? fix.speed : -1,
+                              timestamp: min(max(captured, start), end))
+        }
+    }
+
+    /// GPS-only candidate, not authoritative transport metadata. Accuracy and
+    /// coordinate-derived motion corroborate a fast reading; stopped samples
+    /// must not dilute a clearly motorized leg into the cycling bucket.
+    static func gpsCandidate(locations: [CLLocation]) -> TransportMode {
+        let ordered = locations.filter {
+            CLLocationCoordinate2DIsValid($0.coordinate)
+                && $0.timestamp.timeIntervalSinceReferenceDate.isFinite
+                && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250
+        }.sorted { $0.timestamp < $1.timestamp }
+        guard let first = ordered.first, let last = ordered.last else { return .unknown }
+        let duration = last.timestamp.timeIntervalSince(first.timestamp)
+        var derived: [Double] = []
+        var distance = 0.0
+        for (previous, next) in zip(ordered, ordered.dropFirst()) {
+            let elapsed = next.timestamp.timeIntervalSince(previous.timestamp)
+            guard elapsed >= 5 else { continue }
+            let separation = previous.distance(from: next)
+            let lowerBound = max(0, separation - previous.horizontalAccuracy - next.horizontalAccuracy)
+            let speed = lowerBound / elapsed
+            guard speed.isFinite, speed <= 400 else { continue }
+            derived.append(speed)
+            distance += separation
+        }
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            let middle = sorted.count / 2
+            return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+        }
+        var speeds = ordered.map(\.speed).filter { $0.isFinite && $0 >= 0 && $0 <= 400 }
+        // A solitary implausibly high sensor value does not establish flight.
+        // Real sustained flight still reaches the existing plane resolver.
+        if speeds.filter({ $0 >= 75 }).count == 1, median(derived) < 55 {
+            speeds.removeAll { $0 >= 75 }
+        }
+        let average = speeds.isEmpty
+            ? (duration > 0 ? distance / duration : 0)
+            : speeds.reduce(0, +) / Double(speeds.count)
+        let accurateFastReadings = ordered.filter {
+            $0.horizontalAccuracy <= 100 && $0.speed >= 12 && $0.speed < 75
+        }.count
+        if duration >= 60, distance >= 400, accurateFastReadings > 0,
+           median(derived) >= 4, average < 9 {
+            return .automotive
+        }
+        // Sparse stop-to-stop observations cannot distinguish slow road travel
+        // from running/cycling when instantaneous speeds disagree substantially
+        // with the movement covered by the coordinates.
+        if (2..<9).contains(average), duration >= 60, speeds.count >= 3 {
+            let coveredAverage = distance / duration
+            if coveredAverage < average * 0.6 || coveredAverage > average * 2.5 { return .unknown }
+        }
+        switch average {
+        case ..<0.7: return .stationary
+        case ..<2.0: return .walking
+        case ..<4.5: return .running
+        case ..<9.0: return .cycling
+        case ..<32: return .automotive
+        case ..<75: return .train
+        default: return .plane
+        }
+    }
+
+    private static func isSustainedWalking(_ locations: [CLLocation]) -> Bool {
+        guard let first = locations.first, let last = locations.last else { return false }
+        let duration = last.timestamp.timeIntervalSince(first.timestamp)
+        let distance = totalDistance(locations)
+        let speeds = locations.map(\.speed).filter { $0 >= 0 }.sorted()
+        guard duration >= minimumWalkingEvidenceDuration,
+              distance >= minimumDistanceForNonStationaryOverride,
+              (0.5...2.5).contains(distance / duration),
+              speeds.count >= 3 else { return false }
+        let middle = speeds.count / 2
+        let median = speeds.count.isMultiple(of: 2) ? (speeds[middle - 1] + speeds[middle]) / 2 : speeds[middle]
+        return (0.7...2.2).contains(median)
+    }
+
+    /// September 2026's working live heuristic, now applied independently to
+    /// segmented legs. Motorized results are candidates rather than proof of a
+    /// particular network; optional route evidence may corroborate them later.
+    static func refinedLongDistanceCandidate(
+        for candidate: TransportMode,
+        fallback: TransportMode,
+        locations: [CLLocation]
+    ) -> TransportMode {
+        switch candidate {
+        case .walking, .running, .swimming, .cycling, .train, .plane, .boat:
+            return candidate
+        case .stationary, .automotive, .motorcycle, .unknown:
+            break
+        }
+        let directDistance = straightLineDistance(locations)
+        let averageSpeed = Self.averageSpeed(for: locations)
+        let maxObservedSpeed = Self.maxObservedSpeed(for: locations)
+        let baseline = candidate == .stationary ? fallback : candidate
+        if maxObservedSpeed >= 80 || averageSpeed >= 55 ||
+            (directDistance >= 120_000 && averageSpeed >= 40) {
+            return .plane // candidate only; AutomaticPlaneResolver decides
+        }
+        if averageSpeed >= 16, directDistance >= 18_000,
+           baseline != .cycling, baseline != .walking, baseline != .running {
+            return .train
+        }
+        return candidate
+    }
+
+    private static func totalDistance(_ locations: [CLLocation]) -> CLLocationDistance {
+        zip(locations, locations.dropFirst()).reduce(0) { $0 + $1.0.distance(from: $1.1) }
+    }
+
+    private static func averageSpeed(for locations: [CLLocation]) -> CLLocationSpeed {
+        let validSpeeds = locations.map(\.speed).filter { $0 >= 0 }
+        if !validSpeeds.isEmpty {
+            return validSpeeds.reduce(0, +) / Double(validSpeeds.count)
+        }
+        guard let first = locations.first, let last = locations.last,
+              last.timestamp > first.timestamp else { return 0 }
+        return first.distance(from: last) / last.timestamp.timeIntervalSince(first.timestamp)
+    }
+
+    private static func maxObservedSpeed(for locations: [CLLocation]) -> CLLocationSpeed {
+        locations.map(\.speed).filter { $0 >= 0 }.max() ?? 0
+    }
+
+    static func straightLineDistance(_ locations: [CLLocation]) -> CLLocationDistance {
+        guard let first = locations.first, let last = locations.last else { return 0 }
+        return first.distance(from: last)
+    }
 }
 
 /// Bounded, device-separated movement/stay segmentation, independent of routing.
@@ -523,26 +770,39 @@ final class LocationSampleReconciliation {
                 result.append(roundTrip)
                 continue
             }
-            // A boundary fix may have been observed during the adjoining stay;
-            // time it at the leg boundary so the stay does not dilute speed.
-            let locations = window.routeSamples.map { sample -> CLLocation in
-                let fix = JourneyEvidenceSegmentation.location(sample)
-                let time = min(max(fix.timestamp, window.startDate), window.endDate)
-                return CLLocation(coordinate: fix.coordinate, altitude: fix.altitude,
-                                  horizontalAccuracy: fix.horizontalAccuracy, verticalAccuracy: -1,
-                                  course: -1, speed: fix.speed, timestamp: time)
-            }
-            let evidence = await motionClassifier.classifyEvidence(
-                start: window.startDate, end: window.endDate, locations: locations, timingConfidence: .low
+            // Keep capture times: a boundary fix observed during the adjoining
+            // stay is geometry, not a movement speed. `locations` times it at
+            // the leg boundary so the stay does not dilute derived speed.
+            let captured = window.routeSamples.map(JourneyEvidenceSegmentation.location)
+            let locations = TransportEvidenceResolver.movementLocations(
+                captured, start: window.startDate, end: window.endDate
             )
+            var decision: TransportEvidenceResolver.Decision?
+            let evidence: MotionClassificationEvidence?
+            if history.isEmpty {
+                evidence = await motionClassifier.classifyEvidence(
+                    start: window.startDate, end: window.endDate, locations: captured, timingConfidence: .low
+                )
+            } else {
+                // Reuse the segmentation query instead of asking Core Motion again.
+                let resolved = TransportEvidenceResolver.resolve(
+                    motion: history, locations: captured, start: window.startDate, end: window.endDate
+                )
+                decision = resolved
+                evidence = MotionClassificationEvidence(
+                    motionCandidate: resolved.mode, observedSpeeds: locations.map(\.speed),
+                    directDistance: TransportEvidenceResolver.straightLineDistance(locations),
+                    elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low
+                )
+            }
             var mode: TransportMode
             if let evidence {
                 mode = AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: evidence))
             } else {
                 let candidate = await motionClassifier.classifyTransport(
-                    start: window.startDate, end: window.endDate, locations: locations
+                    start: window.startDate, end: window.endDate, locations: captured
                 )
-                let direct = locations.first.flatMap { first in locations.last.map { first.distance(from: $0) } } ?? 0
+                let direct = TransportEvidenceResolver.straightLineDistance(locations)
                 mode = AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: MotionClassificationEvidence(
                     motionCandidate: candidate, observedSpeeds: locations.map(\.speed), directDistance: direct,
                     elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low
@@ -589,7 +849,7 @@ final class LocationSampleReconciliation {
                 transportMode: resolved,
                 confidence: resolved == .unknown || window.routeSamples.contains(where: { $0.horizontalAccuracy > 250 })
                     || ((resolved == .automotive || resolved == .train) && !motorizedCorroborated) ? .weak : .supported,
-                stepCount: steps
+                stepCount: steps, evidence: decision
             ))
         }
         return result

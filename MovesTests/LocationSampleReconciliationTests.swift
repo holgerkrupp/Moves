@@ -652,6 +652,121 @@ final class LocationSampleReconciliationTests: XCTestCase {
                        "Even equal endpoints and a fast departure need independent incoming evidence")
     }
 
+    // MARK: - Transport evidence (#208)
+
+    func testResolverKeepsSparseHighConfidenceCyclingAndExcludesBoundaryAnchors() {
+        let start = OutAndBackFixture.start.addingTimeInterval(OutAndBackFixture.departure)
+        let fixes = OutAndBackFixture.locations().filter { $0.timestamp >= start }
+        // The origin anchor keeps its original capture time before this leg.
+        let anchor = evidenceFix(meters: 1_309, speed: 0.30, at: start.addingTimeInterval(-600))
+        let decision = TransportEvidenceResolver.resolve(
+            motion: OutAndBackFixture.returnMotion(),
+            locations: [anchor] + fixes.dropFirst(),
+            start: start, end: start.addingTimeInterval(605)
+        )
+
+        XCTAssertEqual(decision.mode, .cycling)
+        XCTAssertEqual(decision.source, .motion)
+        XCTAssertEqual(decision.motionCoverage, 353.0 / 605.0, accuracy: 0.02)
+        XCTAssertGreaterThanOrEqual(decision.excludedSpeedCount, 2, "Stale anchor and invalid arrival speed")
+    }
+
+    func testResolverKeepsActualWalkingRunningAndSlowCycling() {
+        for (mode, speed) in [(TransportMode.walking, 1.3), (.running, 3.0), (.cycling, 1.4)] {
+            let decision = resolveEvidence([(mode, 0, 600)], speed: speed, duration: 600)
+            XCTAssertEqual(decision.mode, mode)
+            XCTAssertEqual(decision.source, .motion)
+        }
+    }
+
+    func testResolverCorrectsStaleAutomotiveForWellObservedSustainedWalking() {
+        let decision = resolveEvidence([(.automotive, 0, 720)], speed: 1.4, duration: 720)
+
+        XCTAssertEqual(decision.mode, .walking)
+        XCTAssertEqual(decision.source, .sustainedWalkingCorrection)
+    }
+
+    func testResolverDoesNotInventAModeWithoutAnyEvidence() {
+        let start = OutAndBackFixture.start
+        let decision = TransportEvidenceResolver.resolve(
+            motion: [], locations: [], start: start, end: start.addingTimeInterval(600)
+        )
+
+        XCTAssertEqual(decision.mode, .unknown)
+        XCTAssertEqual(decision.source, .insufficient)
+        XCTAssertEqual(decision.motionCoverage, 0)
+    }
+
+    func testResolverDoesNotClaimMotionEvidenceWhenHistoryIsAbsentOrExpired() {
+        let absent = resolveEvidence([], speed: 1.3, duration: 600)
+        let expired = resolveEvidence([(.cycling, -7_200, -6_600)], speed: 1.3, duration: 600)
+
+        for decision in [absent, expired] {
+            XCTAssertNotEqual(decision.source, .motion)
+            XCTAssertNotEqual(decision.mode, .cycling)
+            XCTAssertEqual(decision.motionCoverage, 0)
+        }
+    }
+
+    func testResolverDoesNotForceAWinnerBeyondConflictingEvidence() {
+        let decision = resolveEvidence([(.cycling, 0, 300), (.walking, 300, 600)], speed: 1.5, duration: 600)
+
+        XCTAssertTrue([.cycling, .walking, .unknown].contains(decision.mode))
+        XCTAssertNotEqual(decision.source, .sustainedWalkingCorrection)
+    }
+
+    func testResolverIsNotFlippedByAnOutlierFix() {
+        let start = OutAndBackFixture.start
+        for mode in [TransportMode.walking, .cycling] {
+            let speed = mode == .walking ? 1.3 : 4.0
+            var fixes = (0...10).map {
+                evidenceFix(meters: Double($0) * 60 * speed, speed: speed, at: start.addingTimeInterval(Double($0) * 60))
+            }
+            fixes[5] = evidenceFix(meters: 20_000, speed: 80, at: start.addingTimeInterval(300))
+            let decision = TransportEvidenceResolver.resolve(
+                motion: [MotionActivityInterval(startDate: start, endDate: start.addingTimeInterval(600),
+                                                mode: mode, confidence: 3)],
+                locations: fixes, start: start, end: start.addingTimeInterval(600)
+            )
+
+            XCTAssertEqual(decision.mode, mode)
+        }
+    }
+
+    func testReconstructedReturnLegStaysCyclingDespiteWalkingLikeSpeedsAndSteps() async {
+        let samples = OutAndBackFixture.locations().enumerated().map {
+            LocationSample(location: $0.element, source: .significantChange,
+                           dedupeKey: "out-and-back-\($0.offset)", deviceIdentifier: "fixture-phone")
+        }
+        let windows = await LocationSampleReconciliation().reconstruct(
+            samples: samples, visits: [], motionClassifier: OutAndBackClassifier(), allowsRouteCorroboration: false
+        )
+        let movements = windows.filter { $0.kind == .movement }
+
+        XCTAssertEqual(movements.map(\.transportMode), [.cycling, .cycling])
+        XCTAssertEqual(movements.last?.stepCount, 375)
+    }
+
+    private func resolveEvidence(
+        _ intervals: [(TransportMode, TimeInterval, TimeInterval)], speed: Double, duration: TimeInterval
+    ) -> TransportEvidenceResolver.Decision {
+        let start = OutAndBackFixture.start
+        let fixes = stride(from: 0, through: duration, by: 60).map {
+            evidenceFix(meters: $0 * speed, speed: speed, at: start.addingTimeInterval($0))
+        }
+        let motion = intervals.map {
+            MotionActivityInterval(startDate: start.addingTimeInterval($0.1), endDate: start.addingTimeInterval($0.2),
+                                   mode: $0.0, confidence: 3)
+        }
+        return TransportEvidenceResolver.resolve(
+            motion: motion, locations: fixes, start: start, end: start.addingTimeInterval(duration)
+        )
+    }
+
+    private func evidenceFix(meters: Double, speed: Double, at timestamp: Date) -> CLLocation {
+        OutAndBackFixture.location(meters: meters, speed: speed, at: timestamp)
+    }
+
     private struct Fixture {
         let context: ModelContext
         let repository: SwiftDataTimelineRepository
@@ -744,6 +859,74 @@ private final class ReconciliationVisit: CLVisit {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+}
+
+/// Synthetic bicycle out-and-back with an intermediate dwell. Offsets are
+/// relative seconds and metres north of an arbitrary origin; no real data.
+enum OutAndBackFixture {
+    static let start = Date(timeIntervalSince1970: 1_790_000_000)
+    static let arrival: TimeInterval = 600
+    static let departure: TimeInterval = 3_180
+    static let returnArrival: TimeInterval = 3_785
+
+    static func location(meters: Double, speed: Double, at timestamp: Date) -> CLLocation {
+        CLLocation(coordinate: coordinate(meters: meters), altitude: 0, horizontalAccuracy: 10,
+                   verticalAccuracy: 5, course: -1, speed: speed, timestamp: timestamp)
+    }
+
+    static func coordinate(meters: Double) -> CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: 52 + meters / 111_320, longitude: 13)
+    }
+
+    static func locations(start: Date = OutAndBackFixture.start) -> [CLLocation] {
+        let fixes: [(TimeInterval, Double, Double)] = [
+            (0, 0, 0.3), (200, 420, 3.8), (400, 880, 4.1), (arrival, 1_300, -1),
+            (departure, 1_309, 0.30), (3_400, 930, 1.71), (3_600, 230, 3.78), (returnArrival, 0, -1)
+        ]
+        return fixes.map { location(meters: $0.1, speed: $0.2, at: start.addingTimeInterval($0.0)) }
+    }
+
+    /// Five high-confidence cycling intervals totalling 353 s; the rest of the
+    /// return leg is unclassified, with no walking at all.
+    static func returnMotion(start: Date = OutAndBackFixture.start) -> [MotionActivityInterval] {
+        let cycling: [(TimeInterval, TimeInterval)] = [(10, 90), (120, 190), (230, 300), (340, 410), (450, 513)]
+        var result: [(TimeInterval, TimeInterval, TransportMode)] = []
+        var cursor: TimeInterval = 0
+        for (lower, upper) in cycling {
+            result.append((cursor, lower, .unknown))
+            result.append((lower, upper, .cycling))
+            cursor = upper
+        }
+        result.append((cursor, returnArrival - departure, .unknown))
+        return result.map {
+            MotionActivityInterval(startDate: start.addingTimeInterval(departure + $0.0),
+                                   endDate: start.addingTimeInterval(departure + $0.1), mode: $0.2, confidence: 3)
+        }
+    }
+
+    static func motion(start: Date = OutAndBackFixture.start) -> [MotionActivityInterval] {
+        [
+            MotionActivityInterval(startDate: start, endDate: start.addingTimeInterval(arrival),
+                                   mode: .cycling, confidence: 3),
+            MotionActivityInterval(startDate: start.addingTimeInterval(arrival),
+                                   endDate: start.addingTimeInterval(departure), mode: .stationary, confidence: 3)
+        ] + returnMotion(start: start)
+    }
+}
+
+/// `classifyTransport` deliberately answers like the sparse-speed heuristic, so
+/// only the shared evidence resolver can produce the expected cycling result.
+struct OutAndBackClassifier: MotionClassifier {
+    var start = OutAndBackFixture.start
+    func activityIntervals(from first: Date, to last: Date) async -> [MotionActivityInterval] {
+        OutAndBackFixture.motion(start: start).filter { $0.endDate > first && $0.startDate < last }
+    }
+    func classifyTransport(start first: Date, end last: Date, locations: [CLLocation]) async -> TransportMode {
+        .walking
+    }
+    func stepCount(start first: Date, end last: Date) async -> Int? {
+        first >= start.addingTimeInterval(OutAndBackFixture.departure) ? 375 : nil
     }
 }
 
