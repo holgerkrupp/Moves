@@ -834,7 +834,10 @@ enum TimelineDeletion {
         #if os(iOS)
         TimelinePresentationCacheInvalidator.removePersisted(dayKey: day.dayKey)
         #endif
-        let payload = DeletedTimelineDay(day: day)
+        var payload = DeletedTimelineDay(day: day)
+        if let end = Calendar.current.date(byAdding: .day, value: 1, to: day.dayStart) {
+            payload.motion = try MotionEvidenceDay.remove(in: DateInterval(start: day.dayStart, end: end), context: context)
+        }
         context.delete(day)
         try context.save()
         ExplorationIncrementalHooks.enqueueLiveDay(payload.dayKey)
@@ -1088,6 +1091,7 @@ private struct DeletedTimelineSample: TimelineDeletionUndoPayload {
 }
 
 private struct DeletedTimelineDay: TimelineDeletionUndoPayload {
+    var motion: [String: [MotionActivityInterval]] = [:]
     let dayKey: String
     let dayStart: Date
     let createdAt: Date
@@ -1128,6 +1132,9 @@ private struct DeletedTimelineDay: TimelineDeletionUndoPayload {
         }
         for record in samples {
             context.insert(record.makeModel(day: day, moves: movesByID))
+        }
+        for (device, intervals) in motion {
+            try? MotionEvidenceDay.record(intervals, device: device, context: context)
         }
     }
 }
@@ -1648,7 +1655,9 @@ enum RawLocationFixExporter {
 
     /// Adds this device's motion history. iOS keeps about seven days and the
     /// app does not store it, so it is queried while the file is written.
-    static func addingMotion(to csv: Data, during interval: DateInterval?) async -> Data {
+    static func addingMotion(
+        to csv: Data, during interval: DateInterval?, stored: [String: [MotionActivityInterval]] = [:]
+    ) async -> Data {
         #if os(iOS)
         guard let interval, CMMotionActivityManager.isActivityAvailable(),
               CMMotionActivityManager.authorizationStatus() == .authorized else { return csv }
@@ -1672,10 +1681,28 @@ enum RawLocationFixExporter {
                 })
             }
         }
-        return merging(motion, into: csv, deviceIdentifier: DeviceIdentityStore.currentIdentifier)
+        let local = DeviceIdentityStore.currentIdentifier
+        return mergingStored(stored, before: motion.map(\.startDate).min(), localDevice: local,
+                             into: merging(motion, into: csv, deviceIdentifier: local))
         #else
-        return csv
+        return mergingStored(stored, before: nil, localDevice: DeviceIdentityStore.currentIdentifier, into: csv)
         #endif
+    }
+
+    /// Adds evidence Moves kept: other devices', and this device's own where the
+    /// live history no longer reaches.
+    static func mergingStored(
+        _ stored: [String: [MotionActivityInterval]], before liveStart: Date?, localDevice: String, into csv: Data
+    ) -> Data {
+        stored.sorted { $0.key < $1.key }.reduce(csv) { data, entry in
+            let records = entry.value
+                .filter { record in entry.key != localDevice || liveStart.map { record.startDate < $0 } ?? true }
+                .map {
+                    MotionRecord(startDate: $0.startDate, activities: [$0.mode.rawValue],
+                                 confidence: $0.confidence >= 3 ? "high" : ($0.confidence == 2 ? "medium" : "low"))
+                }
+            return merging(records, into: data, deviceIdentifier: entry.key)
+        }
     }
 
     private static func row(_ fields: [String]) -> String {
@@ -1684,6 +1711,100 @@ enum RawLocationFixExporter {
 
     private static func data(rows: [String]) -> Data? {
         (rows.joined(separator: "\r\n") + "\r\n").data(using: .utf8)
+    }
+}
+
+/// Observed motion transitions one installation kept for one UTC day, so that
+/// repairing a day stays possible after iOS discards its own history. Only the
+/// owning installation writes a row.
+@Model
+final class MotionEvidenceDay {
+    #Index<MotionEvidenceDay>([\.dayStart])
+    var deviceIdentifier: String = ""
+    var dayStart: Date = Date.distantPast
+    var schemaVersion: Int = 1
+    var payload: Data = Data()
+
+    init(deviceIdentifier: String, dayStart: Date, payload: Data) {
+        self.deviceIdentifier = deviceIdentifier
+        self.dayStart = dayStart
+        self.schemaVersion = MotionEvidenceCodec.schemaVersion
+        self.payload = payload
+    }
+
+    var intervals: [MotionActivityInterval] { MotionEvidenceCodec.decode(payload, dayStart: dayStart) }
+
+    /// Kept evidence overlapping `interval`, per installation.
+    static func intervals(in interval: DateInterval, context: ModelContext) throws -> [String: [MotionActivityInterval]] {
+        let lower = MotionEvidenceCodec.dayStart(containing: interval.start)
+        let upper = interval.end
+        let rows = try context.fetch(FetchDescriptor<MotionEvidenceDay>(
+            predicate: #Predicate { $0.dayStart >= lower && $0.dayStart <= upper }
+        ))
+        var result: [String: [MotionActivityInterval]] = [:]
+        for row in rows {
+            result[row.deviceIdentifier] = MotionEvidenceCodec.merge(result[row.deviceIdentifier] ?? [], with: row.intervals)
+        }
+        return result.mapValues { intervals in
+            intervals.compactMap {
+                let start = max($0.startDate, interval.start), end = min($0.endDate, interval.end)
+                guard end > start else { return nil }
+                return MotionActivityInterval(startDate: start, endDate: end, mode: $0.mode, confidence: $0.confidence)
+            }
+        }
+    }
+
+    /// Merges observations into the installation's day rows without saving.
+    static func record(_ observed: [MotionActivityInterval], device: String, context: ModelContext) throws {
+        var byDay: [Date: [MotionActivityInterval]] = [:]
+        for interval in observed {
+            var start = interval.startDate
+            while start < interval.endDate {
+                let day = MotionEvidenceCodec.dayStart(containing: start)
+                let end = min(interval.endDate, day.addingTimeInterval(MotionEvidenceCodec.dayLength))
+                byDay[day, default: []].append(MotionActivityInterval(
+                    startDate: start, endDate: end, mode: interval.mode, confidence: interval.confidence))
+                start = end
+            }
+        }
+        for (day, intervals) in byDay {
+            let rows = try context.fetch(FetchDescriptor<MotionEvidenceDay>(
+                predicate: #Predicate { $0.deviceIdentifier == device && $0.dayStart == day }
+            ))
+            // Never rewrite a row a newer version of the app understands better.
+            guard rows.allSatisfy({ $0.schemaVersion <= MotionEvidenceCodec.schemaVersion }) else { continue }
+            var stored: [MotionActivityInterval] = []
+            for row in rows { stored = MotionEvidenceCodec.merge(stored, with: row.intervals) }
+            let payload = MotionEvidenceCodec.encode(MotionEvidenceCodec.merge(stored, with: intervals), dayStart: day)
+            if let row = rows.first {
+                if row.payload != payload { row.payload = payload }
+                for duplicate in rows.dropFirst() { context.delete(duplicate) }
+            } else {
+                context.insert(MotionEvidenceDay(deviceIdentifier: device, dayStart: day, payload: payload))
+            }
+        }
+    }
+
+    /// Removes a deleted timeline day's evidence and returns it for Undo.
+    static func remove(in interval: DateInterval, context: ModelContext) throws -> [String: [MotionActivityInterval]] {
+        let removed = try intervals(in: interval, context: context)
+        let lower = MotionEvidenceCodec.dayStart(containing: interval.start)
+        let upper = interval.end
+        for row in try context.fetch(FetchDescriptor<MotionEvidenceDay>(
+            predicate: #Predicate { $0.dayStart >= lower && $0.dayStart < upper }
+        )) {
+            let rest = row.intervals.flatMap { old -> [MotionActivityInterval] in
+                [(old.startDate, min(old.endDate, interval.start)), (max(old.startDate, interval.end), old.endDate)]
+                    .filter { $0.1 > $0.0 }
+                    .map { MotionActivityInterval(startDate: $0.0, endDate: $0.1, mode: old.mode, confidence: old.confidence) }
+            }
+            if rest.isEmpty {
+                context.delete(row)
+            } else {
+                row.payload = MotionEvidenceCodec.encode(rest, dayStart: row.dayStart)
+            }
+        }
+        return removed
     }
 }
 
@@ -1777,6 +1898,8 @@ protocol TimelineRepository {
     func journeyEvidence(onDayWithKey dayKey: String) throws -> JourneyReconstructionEvidence
     func reconcileJourney(windows: [ReconstructedJourneyWindow], onDayWithKey dayKey: String, replacingExisting: Bool) throws -> [MoveSegment]
     func samples(from startDate: Date, to endDate: Date) throws -> [LocationSample]
+    /// Keeps this installation's new observations and returns all evidence in range.
+    func motionEvidence(recording observed: [MotionActivityInterval], from startDate: Date, to endDate: Date) throws -> MotionEvidence
     func move(withID moveID: UUID) throws -> MoveSegment?
     func hasAutomaticMoveContaining(
         startPlace: VisitPlace,
@@ -2551,6 +2674,15 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         }
     }
 
+    func motionEvidence(recording observed: [MotionActivityInterval], from startDate: Date, to endDate: Date) throws -> MotionEvidence {
+        try MotionEvidenceDay.record(observed, device: deviceIdentifier, context: modelContext)
+        if modelContext.hasChanges { try modelContext.save() }
+        let byDevice = startDate < endDate
+            ? try MotionEvidenceDay.intervals(in: DateInterval(start: startDate, end: endDate), context: modelContext)
+            : [:]
+        return MotionEvidence(byDevice: byDevice, localDeviceIdentifier: deviceIdentifier)
+    }
+
     /// Replay is scoped to a selected day, not a fixed record count. Database
     /// faults are batched so a dense day is never rejected or silently truncated.
     private func journeyRecords<Record: PersistentModel>(_ descriptor: FetchDescriptor<Record>) throws -> [Record] {
@@ -2902,13 +3034,26 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     transportMode: window.transportMode, distanceMeters: distance, stepCount: nil
                 )
                 if equivalent == nil { modelContext.insert(move) }
+                // Without motion evidence, a leg older than the OS history must
+                // not lose a classification that was made while it existed.
+                var mode = window.kind == .unknown ? TransportMode.unknown : window.transportMode
+                if let decision = window.evidence, decision.motionCoverage == 0, mode != .plane,
+                   window.endDate < Date.now.addingTimeInterval(-7 * 24 * 60 * 60),
+                   let previous = replaceable.first(where: {
+                       $0.deviceIdentifier == first.deviceIdentifier && $0.transportMode != .unknown
+                           && $0.transportMode != .plane
+                           && min($0.endDate, window.endDate).timeIntervalSince(max($0.startDate, window.startDate))
+                               >= window.endDate.timeIntervalSince(window.startDate) / 2
+                   })?.transportMode {
+                    mode = previous
+                }
                 usedMoveIDs.insert(move.id)
                 let oldKeys = Set(move.samples.map(Self.journeySampleKey))
                 let newKeys = Set(assigned.map(Self.journeySampleKey))
                 // An explicit repair must also retry derived matching when the
                 // inferred leg boundaries themselves have not changed.
                 let changed = replacingExisting || equivalent == nil || move.startDate != window.startDate || move.endDate != window.endDate
-                    || move.transportMode != window.transportMode || move.reconstructionAnchorsData != anchors
+                    || move.transportMode != mode || move.reconstructionAnchorsData != anchors
                     || move.startPlace?.id != startPlace?.id || move.endPlace?.id != endPlace?.id || oldKeys != newKeys
                     || (window.stepCount != nil && move.stepCount != window.stepCount)
                 if changed {
@@ -2916,7 +3061,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     move.deviceIdentifier = first.deviceIdentifier
                     move.startDate = window.startDate
                     move.endDate = window.endDate
-                    move.transportMode = window.kind == .unknown ? .unknown : window.transportMode
+                    move.transportMode = mode
                     move.distanceMeters = distance
                     move.stepCount = window.stepCount ?? move.stepCount
                     move.startPlace = startPlace
@@ -4650,6 +4795,7 @@ enum DemoDataSeeder {
             MoveSegment.self,
             LocationSample.self,
             MovesDeviceProfile.self,
+            MotionEvidenceDay.self,
         ])
         let configuration = ModelConfiguration(
             schema: schema,

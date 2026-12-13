@@ -181,6 +181,7 @@ enum MovesTimelineStore {
         MoveSegment.self,
         LocationSample.self,
         MovesDeviceProfile.self,
+        MotionEvidenceDay.self,
     ]
 
     static var authoritativeSchema: Schema {

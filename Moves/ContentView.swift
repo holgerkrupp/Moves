@@ -1910,7 +1910,8 @@ private extension View {
                 ) {
                     ShareLink(
                         item: TimelineShareFile(data: payload.data, filename: payload.filename,
-                                                motionInterval: payload.motionInterval),
+                                                motionInterval: payload.motionInterval,
+                                                motionEvidence: payload.motionEvidence),
                         preview: SharePreview(payload.filename)
                     ) {
                         Label("Export \(format.title)", systemImage: "doc.badge.arrow.up")
@@ -1970,6 +1971,8 @@ struct TimelineExportPayload {
     let contentType: UTType
     /// Set for raw exports, which also include motion history for this span.
     var motionInterval: DateInterval? = nil
+    /// Kept motion evidence for the same interval (raw fix exports only).
+    var motionEvidence: [String: [MotionActivityInterval]] = [:]
 }
 
 struct TimelineTrackPoint {
@@ -2023,6 +2026,8 @@ struct TimelineShareFile: Transferable {
     let data: Data
     let filename: String
     var motionInterval: DateInterval? = nil
+    /// Kept motion evidence for the same interval (raw fix exports only).
+    var motionEvidence: [String: [MotionActivityInterval]] = [:]
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .data) { file in
@@ -2030,7 +2035,8 @@ struct TimelineShareFile: Transferable {
                 .appending(path: UUID().uuidString, directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let url = directory.appending(path: file.filename)
-            let data = await RawLocationFixExporter.addingMotion(to: file.data, during: file.motionInterval)
+            let data = await RawLocationFixExporter.addingMotion(to: file.data, during: file.motionInterval,
+                                                                  stored: file.motionEvidence)
             try data.write(to: url, options: .atomic)
             return SentTransferredFile(url)
         }
@@ -2064,12 +2070,21 @@ enum TimelineExporter {
         }
 
         guard let exportData else { return nil }
+        let interval = format == .rawFixesCSV ? motionInterval(for: orderedDays) : nil
         return TimelineExportPayload(
             data: exportData,
             filename: "\(fileStem)\(format == .rawFixesCSV ? "-raw-fixes" : "").\(format.fileExtension)",
             contentType: format.contentType,
-            motionInterval: format == .rawFixesCSV ? motionInterval(for: orderedDays) : nil
+            motionInterval: interval,
+            motionEvidence: storedMotion(during: interval, context: orderedDays.first?.modelContext)
         )
+    }
+
+    private static func storedMotion(
+        during interval: DateInterval?, context: ModelContext?
+    ) -> [String: [MotionActivityInterval]] {
+        guard let interval, let context else { return [:] }
+        return (try? MotionEvidenceDay.intervals(in: interval, context: context)) ?? [:]
     }
 
     /// Pads both ends so that the activity around a day's first and last fix,
@@ -2236,10 +2251,12 @@ enum TimelineExporter {
 
         switch format {
         case .rawFixesCSV:
+            let interval = DateInterval(start: move.timelineStartDate,
+                                        end: max(move.timelineStartDate, move.endDate))
             return RawLocationFixExporter.csvData(samples: move.samples).map {
                 TimelineExportPayload(data: $0, filename: "\(fileStem)-raw-fixes.csv", contentType: .commaSeparatedText,
-                    motionInterval: DateInterval(start: move.timelineStartDate,
-                                                 end: max(move.timelineStartDate, move.endDate)))
+                    motionInterval: interval,
+                    motionEvidence: storedMotion(during: interval, context: move.modelContext))
             }
         case .gpx:
             guard points.count > 1 else { return nil }
@@ -2885,6 +2902,7 @@ struct ContentView_Previews: PreviewProvider {
             MoveSegment.self,
             LocationSample.self,
             MovesDeviceProfile.self,
+            MotionEvidenceDay.self,
             configurations: configuration
         )
 

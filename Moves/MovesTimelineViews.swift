@@ -1355,7 +1355,8 @@ private struct TimelineEntryContextMenu: View {
             ) {
                 ShareLink(
                     item: TimelineShareFile(data: payload.data, filename: payload.filename,
-                                            motionInterval: payload.motionInterval),
+                                            motionInterval: payload.motionInterval,
+                                            motionEvidence: payload.motionEvidence),
                     preview: SharePreview(payload.filename)
                 ) {
                     Label("Export \(format.title)", systemImage: "doc.badge.arrow.up")

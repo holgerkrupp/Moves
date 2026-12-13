@@ -422,7 +422,8 @@ struct MovesSettingsView: View {
         }
 
         Task {
-            let data = await RawLocationFixExporter.addingMotion(to: payload.data, during: payload.motionInterval)
+            let data = await RawLocationFixExporter.addingMotion(to: payload.data, during: payload.motionInterval,
+                                                                  stored: payload.motionEvidence)
             exportDocument = TimelineExportDocument(data: data)
             exportContentType = payload.contentType
             exportFilename = payload.filename

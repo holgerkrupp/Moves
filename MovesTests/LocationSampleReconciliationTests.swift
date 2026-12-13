@@ -1852,3 +1852,134 @@ final class SparseSignificantChangeDayTests: XCTestCase {
     }
 
 }
+
+@MainActor
+final class MotionEvidenceTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_057_000)
+
+    private func interval(_ from: TimeInterval, _ to: TimeInterval, _ mode: TransportMode = .cycling,
+                          confidence: Int = 3) -> MotionActivityInterval {
+        MotionActivityInterval(startDate: start.addingTimeInterval(from), endDate: start.addingTimeInterval(to),
+                               mode: mode, confidence: confidence)
+    }
+
+    private func repository(_ context: ModelContext, device: String = "phone") -> SwiftDataTimelineRepository {
+        SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: device)
+    }
+
+    private func makeContext() throws -> ModelContext {
+        ModelContext(try MovesTimelineStore.makeContainer(isStoredInMemoryOnly: true))
+    }
+
+    private func keep(_ observed: [MotionActivityInterval], in context: ModelContext,
+                      device: String = "phone", from: TimeInterval = -86_400, to: TimeInterval = 172_800) throws -> MotionEvidence {
+        try repository(context, device: device).motionEvidence(
+            recording: observed, from: start.addingTimeInterval(from), to: start.addingTimeInterval(to))
+    }
+
+    func testOverlappingOutOfOrderQueriesMergeIdempotently() throws {
+        let context = try makeContext()
+        _ = try keep([interval(300, 600)], in: context)
+        _ = try keep([interval(0, 400)], in: context)
+        let merged = try keep([interval(0, 400)], in: context).intervals(for: "phone")
+        XCTAssertEqual(merged, [interval(0, 600)])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<MotionEvidenceDay>()), 1)
+    }
+
+    func testExpiredOrDeniedQueryKeepsStoredEvidenceAfterRelaunch() throws {
+        let url = URL.temporaryDirectory.appending(path: "\\(UUID().uuidString).store")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = [interval(0, 353), interval(353, 605, .unknown, confidence: 1)]
+        do {
+            let container = try MovesTimelineStore.makeContainer(cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none, storeURL: url)
+            _ = try keep(original, in: ModelContext(container))
+        }
+        let container = try MovesTimelineStore.makeContainer(cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none, storeURL: url)
+        XCTAssertEqual(try keep([], in: ModelContext(container)).intervals(for: "phone"), original)
+    }
+
+    func testAnotherDeviceReplaysSyncedEvidenceButNeverItsOwn() throws {
+        let context = try makeContext()
+        _ = try keep([interval(0, 600)], in: context)
+        let onTablet = try keep([interval(0, 600, .automotive)], in: context, device: "tablet")
+        XCTAssertEqual(onTablet.intervals(for: "phone"), [interval(0, 600)])
+        XCTAssertEqual(onTablet.intervals(for: "tablet"), [interval(0, 600, .automotive)])
+        XCTAssertEqual(onTablet.intervals(for: "watch"), [])
+    }
+
+    func testEvidenceSpanningUTCMidnightIsSplitAndRestored() throws {
+        let context = try makeContext()
+        let midnight = MotionEvidenceCodec.dayStart(containing: start.addingTimeInterval(86_400))
+        let offset = midnight.timeIntervalSince(start)
+        let evidence = try keep([interval(offset - 60, offset + 60)], in: context)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<MotionEvidenceDay>()), 2)
+        XCTAssertEqual(evidence.intervals(for: "phone"), [interval(offset - 60, offset + 60)])
+    }
+
+    func testDeletingADayRemovesItsEvidenceAndUndoRestoresIt() throws {
+        let context = try makeContext()
+        let day = DayTimeline(dayStart: Calendar.current.startOfDay(for: start))
+        context.insert(day)
+        try context.save()
+        _ = try keep([interval(0, 600)], in: context)
+        let undo = UndoManager()
+        try TimelineDeletion.delete(day: day, in: context, undoManager: undo)
+        XCTAssertEqual(try keep([], in: context).intervals(for: "phone"), [])
+        undo.undo()
+        XCTAssertEqual(try keep([], in: context).intervals(for: "phone"), [interval(0, 600)])
+    }
+
+    func testStoreCreatedWithoutMotionEvidenceOpensUnchanged() throws {
+        let url = URL.temporaryDirectory.appending(path: "\\(UUID().uuidString).store")
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            let schema = Schema(MovesTimelineStore.authoritativeModelTypes.filter { $0 != MotionEvidenceDay.self })
+            let container = try ModelContainer(
+                for: schema, configurations: [ModelConfiguration(schema: schema, url: url, cloudKitDatabase: .none)])
+            let context = ModelContext(container)
+            context.insert(DayTimeline(dayStart: start))
+            try context.save()
+        }
+        let container = try MovesTimelineStore.makeContainer(cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none, storeURL: url)
+        let context = ModelContext(container)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<DayTimeline>()), 1)
+        XCTAssertEqual(try keep([], in: context).intervals(for: "phone"), [])
+    }
+
+    func testBusyDayStaysSmall() {
+        let dayStart = MotionEvidenceCodec.dayStart(containing: start)
+        let busy = (0..<500).map { index in
+            interval(Double(index * 60), Double(index * 60 + 60), index.isMultiple(of: 2) ? .walking : .stationary)
+        }
+        XCTAssertLessThan(MotionEvidenceCodec.encode(busy, dayStart: dayStart).count, 20_000)
+    }
+
+    func testStoredEvidenceAppearsInExportForExpiredHistoryOnly() throws {
+        let csv = Data("header\\r\\n".utf8)
+        let stored = ["phone": [interval(0, 60), interval(600, 660)]]
+        let text = try XCTUnwrap(String(data: RawLocationFixExporter.mergingStored(
+            stored, before: start.addingTimeInterval(300), localDevice: "phone", into: csv), encoding: .utf8))
+        XCTAssertEqual(text.components(separatedBy: "coreMotion").count - 1, 1)
+    }
+
+    /// Replays the sparse bicycle return after Core Motion history has expired.
+    func testReconstructionAfterExpiryReproducesTheCyclingDecision() async throws {
+        let context = try makeContext()
+        let repository = repository(context)
+        let departed = OutAndBackFixture.start.addingTimeInterval(OutAndBackFixture.departure)
+        let samples = OutAndBackFixture.locations().filter { $0.timestamp >= departed }.map {
+            LocationSample(location: $0, source: .significantChange, dedupeKey: "\\($0.timestamp)",
+                           deviceIdentifier: "phone")
+        }
+        let archive: MotionEvidenceArchive = { try repository.motionEvidence(recording: $0, from: $1, to: $2) }
+        let live = await LocationSampleReconciliation().reconstruct(
+            samples: samples, visits: [], motionClassifier: OutAndBackClassifier(),
+            allowsRouteCorroboration: false, motionArchive: archive)
+        let replayed = await LocationSampleReconciliation().reconstruct(
+            samples: samples, visits: [], motionClassifier: SampleWalkingClassifier(),
+            allowsRouteCorroboration: false, motionArchive: archive)
+        XCTAssertTrue(live.contains { $0.transportMode == .cycling })
+        XCTAssertEqual(replayed.map(\.transportMode), live.map(\.transportMode))
+        XCTAssertEqual(replayed.map(\.startDate), live.map(\.startDate))
+    }
+}

@@ -60,6 +60,14 @@ same-device fix at that place supports it. It is shown as an approximate stay
 until the system reports the real departure. Sparse or stopped location fixes
 and step counts do not override well-supported motion activity such as cycling.
 
+## Motion history
+
+iOS keeps motion activity for about seven days. Moves keeps a compact copy of
+the activity transitions it could read, per device and day, in the same iCloud
+timeline store. Repairing an older day, or a day recorded on another device,
+uses that copy. Deleting a day deletes it. Without motion permission nothing is
+kept, and already discarded history cannot be recovered.
+
 ## Raw location fix export
 
 **Raw Location Fixes (.csv)** exports retained OS `LocationSample` observations,
@@ -71,9 +79,10 @@ CSV rows preserve stored coordinates, altitude, horizontal accuracy, speed, sour
 installation identifier, and UTC timestamps (with Unix seconds for full stored
 precision). Negative accuracy/speed values retain the system's unavailable sentinel.
 With motion access, iPhone exports also include rows with `record_type` `motion`:
-the activity flags and confidence Core Motion reports for the exporting device, at
-the time each state began. iOS keeps about seven days of this history, so export
-soon after the day in question. Mac exports contain location rows only.
+the activity flags and confidence, at the time each state began. iOS keeps about
+seven days of this history; older rows come from the compact copy Moves kept (see
+Motion history below), which has one activity per row. Mac exports contain
+location rows only.
 
 Imports, Health geometry, route matching, interpolation, and flight connectors do
 not contribute rows. Export does not reconstruct discarded observations and is

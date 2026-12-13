@@ -35,6 +35,111 @@ struct MotionActivityInterval: Sendable, Equatable, Codable {
     let confidence: Int
 }
 
+/// Motion evidence available for one reconstruction, separated by installation
+/// so one phone's history never classifies another phone's travel.
+struct MotionEvidence: Sendable {
+    var byDevice: [String: [MotionActivityInterval]]
+    var localDeviceIdentifier: String
+
+    /// Legacy records without an installation belong to this device.
+    func isLocal(_ device: String) -> Bool { device.isEmpty || device == localDeviceIdentifier }
+    func intervals(for device: String) -> [MotionActivityInterval] {
+        byDevice[device.isEmpty ? localDeviceIdentifier : device] ?? []
+    }
+}
+
+/// Records what Core Motion just reported and returns everything known.
+typealias MotionEvidenceArchive = @MainActor ([MotionActivityInterval], _ start: Date, _ end: Date) throws -> MotionEvidence
+
+/// Compact, versioned storage form of observed motion intervals, bucketed by
+/// UTC day so that travelling across time zones cannot move evidence.
+enum MotionEvidenceCodec {
+    static let schemaVersion = 1
+    /// Far above any real day; bounds a single synced record to about 100 KB.
+    static let maximumIntervalsPerDay = 4_000
+    static let dayLength: TimeInterval = 24 * 60 * 60
+
+    static func dayStart(containing date: Date) -> Date {
+        Date(timeIntervalSince1970: (date.timeIntervalSince1970 / dayLength).rounded(.down) * dayLength)
+    }
+
+    private struct Entry: Codable {
+        let offset: Int, duration: Int, mode: String, confidence: Int
+        init(offset: Int, duration: Int, mode: String, confidence: Int) {
+            (self.offset, self.duration, self.mode, self.confidence) = (offset, duration, mode, confidence)
+        }
+        init(from decoder: Decoder) throws {
+            var values = try decoder.unkeyedContainer()
+            offset = try values.decode(Int.self)
+            duration = try values.decode(Int.self)
+            mode = try values.decode(String.self)
+            confidence = try values.decode(Int.self)
+        }
+        func encode(to encoder: Encoder) throws {
+            var values = encoder.unkeyedContainer()
+            try values.encode(offset)
+            try values.encode(duration)
+            try values.encode(mode)
+            try values.encode(confidence)
+        }
+    }
+
+    static func encode(_ intervals: [MotionActivityInterval], dayStart: Date) -> Data {
+        let entries = intervals.prefix(maximumIntervalsPerDay).map {
+            Entry(offset: Int(($0.startDate.timeIntervalSince(dayStart) * 1_000).rounded()),
+                  duration: Int(($0.endDate.timeIntervalSince($0.startDate) * 1_000).rounded()),
+                  mode: $0.mode.rawValue, confidence: $0.confidence)
+        }
+        return (try? JSONEncoder().encode(entries)) ?? Data()
+    }
+
+    static func decode(_ data: Data, dayStart: Date) -> [MotionActivityInterval] {
+        guard let entries = try? JSONDecoder().decode([Entry].self, from: data) else { return [] }
+        return entries.map {
+            let start = dayStart.addingTimeInterval(Double($0.offset) / 1_000)
+            return MotionActivityInterval(startDate: start, endDate: start.addingTimeInterval(Double($0.duration) / 1_000),
+                                          mode: TransportMode(rawValue: $0.mode) ?? .unknown, confidence: $0.confidence)
+        }
+    }
+
+    /// `observed` wins wherever it covers time; stored evidence outside it stays.
+    /// Repeating the same query changes nothing, and an expired (empty) query
+    /// can never erase what was already kept.
+    static func merge(_ stored: [MotionActivityInterval], with observed: [MotionActivityInterval]) -> [MotionActivityInterval] {
+        func milliseconds(_ date: Date) -> Date {
+            Date(timeIntervalSince1970: (date.timeIntervalSince1970 * 1_000).rounded() / 1_000)
+        }
+        func piece(_ interval: MotionActivityInterval, _ start: Date, _ end: Date) -> MotionActivityInterval {
+            MotionActivityInterval(startDate: start, endDate: end, mode: interval.mode, confidence: interval.confidence)
+        }
+        func normalized(_ intervals: [MotionActivityInterval]) -> [MotionActivityInterval] {
+            intervals.map { piece($0, milliseconds($0.startDate), milliseconds($0.endDate)) }
+                .filter { $0.endDate.timeIntervalSince($0.startDate) >= 0.5 }
+                .sorted { $0.startDate < $1.startDate }
+        }
+        let new = normalized(observed)
+        var combined = new
+        for old in normalized(stored) {
+            var cursor = old.startDate
+            for interval in new where interval.endDate > cursor && interval.startDate < old.endDate {
+                if interval.startDate > cursor { combined.append(piece(old, cursor, interval.startDate)) }
+                cursor = max(cursor, interval.endDate)
+            }
+            if cursor < old.endDate { combined.append(piece(old, cursor, old.endDate)) }
+        }
+        var result: [MotionActivityInterval] = []
+        for interval in normalized(combined) {
+            if let last = result.last, last.mode == interval.mode, last.confidence == interval.confidence,
+               interval.startDate.timeIntervalSince(last.endDate) < 0.5 {
+                result[result.count - 1] = piece(last, last.startDate, max(last.endDate, interval.endDate))
+            } else {
+                result.append(interval)
+            }
+        }
+        return result
+    }
+}
+
 /// Combines Core Motion history and GPS fixes into one transport candidate. It
 /// is deterministic from its inputs and shared by live, gap-fill and historical
 /// classification. A `.plane` result is only a candidate:
@@ -290,7 +395,8 @@ enum JourneyEvidenceSegmentation {
     static func windows(
         samples: [TimelineSampleSnapshot],
         visits: [TimelinePlaceSnapshot] = [],
-        motion: [MotionActivityInterval] = []
+        motion: [MotionActivityInterval] = [],
+        evidence: MotionEvidence? = nil
     ) -> [ReconstructedJourneyWindow] {
         var result: [ReconstructedJourneyWindow] = []
         for (device, deviceSamples) in Dictionary(grouping: samples, by: \.deviceIdentifier) {
@@ -300,6 +406,7 @@ enum JourneyEvidenceSegmentation {
                     && $0.horizontalAccuracy >= 0 && $0.source.isOSLocationFix
             }.sorted { $0.timestamp < $1.timestamp }
             guard points.count >= 2 else { continue }
+            let motion = evidence?.intervals(for: device) ?? motion
             let anchorIndices = points.indices.filter { points[$0].horizontalAccuracy <= 250 }
             guard anchorIndices.count >= 2 else {
                 let kind: JourneyWindowKind = points[points.count - 1].timestamp.timeIntervalSince(points[0].timestamp) > maximumUnobservedInterval
@@ -744,15 +851,24 @@ final class LocationSampleReconciliation {
     func reconstruct(
         samples: [LocationSample], visits: [VisitPlace], motionClassifier: MotionClassifier,
         allowsMotorizedRetry: Bool = false,
-        allowsRouteCorroboration: Bool = true
+        allowsRouteCorroboration: Bool = true,
+        motionArchive: MotionEvidenceArchive? = nil
     ) async -> [ReconstructedJourneyWindow] {
         let snapshots = samples.map(TimelineSampleSnapshot.init)
         guard let first = snapshots.min(by: { $0.timestamp < $1.timestamp }),
               let last = snapshots.max(by: { $0.timestamp < $1.timestamp }) else { return [] }
         let history = await motionClassifier.activityIntervals(from: first.timestamp, to: last.timestamp)
+        var archived: MotionEvidence?
+        do {
+            archived = try motionArchive?(history, first.timestamp, last.timestamp)
+        } catch {
+            print("Motion evidence unavailable: \(error.localizedDescription)")
+        }
+        let evidenceByDevice = archived
         let visitSnapshots = visits.filter { $0.provenance == .moves }.map(TimelinePlaceSnapshot.init)
         let windows = await Task.detached(priority: .utility) {
-            JourneyEvidenceSegmentation.windows(samples: snapshots, visits: visitSnapshots, motion: history)
+            JourneyEvidenceSegmentation.windows(samples: snapshots, visits: visitSnapshots, motion: history,
+                                                evidence: evidenceByDevice)
         }.value
         var result: [ReconstructedJourneyWindow] = []
         var motorizedProbes = 0
@@ -762,11 +878,17 @@ final class LocationSampleReconciliation {
         for window in windows {
             guard !Task.isCancelled else { return [] }
             guard window.kind == .movement else { result.append(window); continue }
+            let device = window.samples.first?.deviceIdentifier ?? ""
+            // The pedometer and live motion history only describe this device.
+            let isLocal = archived?.isLocal(device) ?? true
+            let motion = archived?.intervals(for: device) ?? history
             if window.isMotionOnlyRoundTrip {
                 // The bracketing fixes are both at the origin; classifying them
                 // would only measure the stay. Core Motion already named the mode.
                 var roundTrip = window
-                roundTrip.stepCount = await motionClassifier.stepCount(start: window.startDate, end: window.endDate)
+                if isLocal {
+                    roundTrip.stepCount = await motionClassifier.stepCount(start: window.startDate, end: window.endDate)
+                }
                 result.append(roundTrip)
                 continue
             }
@@ -779,14 +901,14 @@ final class LocationSampleReconciliation {
             )
             var decision: TransportEvidenceResolver.Decision?
             let evidence: MotionClassificationEvidence?
-            if history.isEmpty {
+            if motion.isEmpty && isLocal {
                 evidence = await motionClassifier.classifyEvidence(
                     start: window.startDate, end: window.endDate, locations: captured, timingConfidence: .low
                 )
             } else {
                 // Reuse the segmentation query instead of asking Core Motion again.
                 let resolved = TransportEvidenceResolver.resolve(
-                    motion: history, locations: captured, start: window.startDate, end: window.endDate
+                    motion: motion, locations: captured, start: window.startDate, end: window.endDate
                 )
                 decision = resolved
                 evidence = MotionClassificationEvidence(
@@ -836,7 +958,7 @@ final class LocationSampleReconciliation {
                     supportedModeByWindow[matchingKey] = supported
                 }
             }
-            let steps = await motionClassifier.stepCount(start: window.startDate, end: window.endDate)
+            let steps = isLocal ? await motionClassifier.stepCount(start: window.startDate, end: window.endDate) : nil
             let duration = window.endDate.timeIntervalSince(window.startDate)
             let distance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
             let resolved: TransportMode

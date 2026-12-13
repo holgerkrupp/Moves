@@ -556,6 +556,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private var pendingSampleReconciliationTask: Task<Void, Never>?
     private var pendingSampleReconciliationSamples: [LocationSample] = []
     private var lastSampleReconciliationAt: Date?
+    private var didArchiveRecentMotion = false
 
     init(
         repository: TimelineRepository,
@@ -690,7 +691,8 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
         let windows = await sampleReconciliation.reconstruct(
             samples: evidence.samples, visits: evidence.visits, motionClassifier: motionClassifier,
-            allowsMotorizedRetry: replacingExisting
+            allowsMotorizedRetry: replacingExisting,
+            motionArchive: { [repository] in try repository.motionEvidence(recording: $0, from: $1, to: $2) }
         )
         try Task.checkCancellation()
         reconstructionHasProvisionalModes = windows.contains { $0.kind == .movement && $0.confidence == .weak }
@@ -782,12 +784,30 @@ final class DefaultTimelineAssembler: TimelineAssembler {
             samples: betweenSamples
         )
 
-        let classifierEvidence = await motionClassifier.classifyEvidence(
-            start: startDate,
-            end: endDate,
-            locations: movementLocations,
-            timingConfidence: departureInference.confidence
-        )
+        let observedMotion = await motionClassifier.activityIntervals(from: startDate, to: endDate)
+        let motion = try repository.motionEvidence(recording: observedMotion, from: startDate, to: endDate)
+            .intervals(for: "")
+        let classifierEvidence: MotionClassificationEvidence?
+        if motion.isEmpty {
+            classifierEvidence = await motionClassifier.classifyEvidence(
+                start: startDate,
+                end: endDate,
+                locations: movementLocations,
+                timingConfidence: departureInference.confidence
+            )
+        } else {
+            // The synthetic place anchors carry no speed, so they stay geometry.
+            let decision = TransportEvidenceResolver.resolve(
+                motion: motion, locations: movementLocations, start: startDate, end: endDate
+            )
+            classifierEvidence = MotionClassificationEvidence(
+                motionCandidate: decision.mode,
+                observedSpeeds: movementLocations.map(\.speed),
+                directDistance: TransportEvidenceResolver.straightLineDistance(movementLocations),
+                elapsedTime: endDate.timeIntervalSince(startDate),
+                timingConfidence: departureInference.confidence
+            )
+        }
         let transportMode: TransportMode
         if let classifierEvidence {
             let directDistance = classifierEvidence.directDistance
@@ -926,12 +946,26 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     /// One coalesced replay per affected day, using the same contract as explicit
     /// recovery and visit updates. Raw fixes are already saved before inference.
     private func reconcileRecentSamples(_ triggerSamples: [LocationSample]) async {
+        await archiveRecentMotion()
         guard automaticallyFillsVisitGaps() else { return }
         for dayKey in Set(triggerSamples.map { DayTimeline.makeDayKey(for: $0.timestamp) }).sorted() {
             guard !Task.isCancelled else { return }
             do { _ = try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false) }
             catch { print("Recent journey reconstruction deferred: \(error.localizedDescription)") }
         }
+    }
+
+    /// Once per launch, on the back of an ordinary capture, keep whatever
+    /// motion history iOS still has. No extra wakeups or location tracking.
+    private func archiveRecentMotion() async {
+        guard !didArchiveRecentMotion else { return }
+        didArchiveRecentMotion = true
+        let end = Date.now
+        let start = end.addingTimeInterval(-7 * 24 * 60 * 60)
+        let observed = await motionClassifier.activityIntervals(from: start, to: end)
+        guard !observed.isEmpty else { return }
+        do { _ = try repository.motionEvidence(recording: observed, from: start, to: end) }
+        catch { print("Motion evidence not kept: \(error.localizedDescription)") }
     }
 
     private func movementLocations(
