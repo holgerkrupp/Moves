@@ -765,6 +765,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
                 samples: candidateSamples
             )
             previousPlace.departureDate = departureInference.date
+            previousPlace.departureIsInferred = true
         }
 
         let candidateStartDate = departureInference.date

@@ -877,6 +877,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
     let deviceIdentifier: String
     let arrivalDate: Date
     let departureDate: Date?
+    let departureIsInferred: Bool?
     let latitude: Double
     let longitude: Double
     let horizontalAccuracy: Double
@@ -896,6 +897,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
         deviceIdentifier = place.deviceIdentifier
         arrivalDate = place.arrivalDate
         departureDate = place.departureDate
+        departureIsInferred = place.departureIsInferred
         latitude = place.latitude
         longitude = place.longitude
         horizontalAccuracy = place.horizontalAccuracy
@@ -914,6 +916,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
     @MainActor func restore(in context: ModelContext) {
         guard context.existingPlace(id: id) == nil else { return }
         let place = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment)
+        place.departureIsInferred = departureIsInferred
         place.regularPlaceID = regularPlaceID
         place.regularPlaceName = regularPlaceName
         place.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual
@@ -1146,9 +1149,9 @@ private extension DeletedTimelineDay {
 }
 
 private struct DeletedTimelineDayPlace {
-    let id: UUID, deviceIdentifier: String, arrivalDate: Date, departureDate: Date?, latitude: Double, longitude: Double, horizontalAccuracy: Double, userLabel: String?, regularPlaceID: UUID?, regularPlaceName: String?, regularPlaceAssignmentIsManual: Bool?, autoLabel: String?, comment: String?, photoAssetIDsRawValue: String?, createdAt: Date
-    init(_ place: VisitPlace) { id = place.id; deviceIdentifier = place.deviceIdentifier; arrivalDate = place.arrivalDate; departureDate = place.departureDate; latitude = place.latitude; longitude = place.longitude; horizontalAccuracy = place.horizontalAccuracy; userLabel = place.userLabel; regularPlaceID = place.regularPlaceID; regularPlaceName = place.regularPlaceName; regularPlaceAssignmentIsManual = place.regularPlaceAssignmentIsManual; autoLabel = place.autoLabel; comment = place.comment; photoAssetIDsRawValue = place.photoAssetIDsRawValue; createdAt = place.createdAt }
-    func makeModel(day: DayTimeline) -> VisitPlace { let p = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment); p.regularPlaceID = regularPlaceID; p.regularPlaceName = regularPlaceName; p.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual; p.id = id; p.deviceIdentifier = deviceIdentifier; p.photoAssetIDsRawValue = photoAssetIDsRawValue; p.createdAt = createdAt; p.dayTimeline = day; return p }
+    let id: UUID, deviceIdentifier: String, arrivalDate: Date, departureDate: Date?, latitude: Double, longitude: Double, horizontalAccuracy: Double, userLabel: String?, regularPlaceID: UUID?, regularPlaceName: String?, regularPlaceAssignmentIsManual: Bool?, autoLabel: String?, comment: String?, photoAssetIDsRawValue: String?, createdAt: Date, departureIsInferred: Bool?
+    init(_ place: VisitPlace) { id = place.id; deviceIdentifier = place.deviceIdentifier; arrivalDate = place.arrivalDate; departureDate = place.departureDate; latitude = place.latitude; longitude = place.longitude; horizontalAccuracy = place.horizontalAccuracy; userLabel = place.userLabel; regularPlaceID = place.regularPlaceID; regularPlaceName = place.regularPlaceName; regularPlaceAssignmentIsManual = place.regularPlaceAssignmentIsManual; autoLabel = place.autoLabel; comment = place.comment; photoAssetIDsRawValue = place.photoAssetIDsRawValue; createdAt = place.createdAt; departureIsInferred = place.departureIsInferred }
+    func makeModel(day: DayTimeline) -> VisitPlace { let p = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment); p.regularPlaceID = regularPlaceID; p.regularPlaceName = regularPlaceName; p.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual; p.id = id; p.deviceIdentifier = deviceIdentifier; p.photoAssetIDsRawValue = photoAssetIDsRawValue; p.departureIsInferred = departureIsInferred; p.createdAt = createdAt; p.dayTimeline = day; return p }
 }
 
 private struct DeletedTimelineDayMove {
@@ -1173,6 +1176,9 @@ final class VisitPlace {
     @Attribute(hashModifier: "indexed")
     var arrivalDate: Date = Date.now
     var departureDate: Date? = nil
+    /// True when `departureDate` was derived from movement evidence instead of
+    /// observed. An authoritative departure replaces it and clears the flag.
+    var departureIsInferred: Bool? = nil
     var latitude: Double = 0
     var longitude: Double = 0
     var horizontalAccuracy: Double = 0
@@ -1836,6 +1842,7 @@ struct VisitPlaceSnapshot: Codable {
     var regularPlaceID: UUID? = nil
     var regularPlaceName: String? = nil
     var regularPlaceAssignmentIsManual: Bool? = nil
+    var departureIsInferred: Bool? = nil
 }
 
 struct MoveSegmentSnapshot: Codable {
@@ -2017,7 +2024,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     dayKey: place.dayTimeline?.dayKey,
                     regularPlaceID: place.regularPlaceID,
                     regularPlaceName: place.regularPlaceName,
-                    regularPlaceAssignmentIsManual: place.regularPlaceAssignmentIsManual
+                    regularPlaceAssignmentIsManual: place.regularPlaceAssignmentIsManual,
+                    departureIsInferred: place.departureIsInferred
                 )
             },
             moves: moves.map { move in
@@ -2095,6 +2103,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 autoLabel: placeSnapshot.autoLabel,
                 comment: placeSnapshot.comment
             )
+            place.departureIsInferred = placeSnapshot.departureIsInferred
             place.id = placeSnapshot.id
             place.deviceIdentifier = placeSnapshot.deviceIdentifier ?? ""
             place.createdAt = placeSnapshot.createdAt
@@ -2286,11 +2295,14 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 existing.longitude = visit.coordinate.longitude
                 existing.horizontalAccuracy = visit.horizontalAccuracy
                 existing.departureDate = departure
+                existing.departureIsInferred = nil
                 existing.provenance = .moves
                 if existing.autoLabel == "Inferred stop" || existing.autoLabel == "Possible stay" { existing.autoLabel = nil }
             }
+            // An arrival-only redelivery keeps whatever departure is already known.
             if let departure {
                 existing.departureDate = departure
+                existing.departureIsInferred = nil
             }
             existing.horizontalAccuracy = min(existing.horizontalAccuracy, visit.horizontalAccuracy)
             RegularPlaceMatcher.refreshAutomaticAssociation(of: existing, coordinate: visit.coordinate,
@@ -2437,6 +2449,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let startPlace: VisitPlace
         if let visit {
             visit.departureDate = firstLocation.timestamp
+            visit.departureIsInferred = nil
             startPlace = visit
         } else {
             startPlace = try routeEndpointPlace(
@@ -2694,7 +2707,23 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             if remaining.count == accepted.count { break }
             accepted = remaining
         }
-        guard !accepted.isEmpty else { return [] }
+        func hasExcursion(_ window: ReconstructedJourneyWindow) -> Bool {
+            (window.kind == .movement || window.kind == .unknown)
+                && (window.isMotionOnlyRoundTrip || Self.hasMeaningfulJourneyExcursion(window.routeSamples))
+        }
+        // A protected leg is never rewritten, but an endpoint it never had may
+        // still be filled (for example after it was linked to a saved place).
+        let unlinked = protectedMoves.compactMap { move -> (MoveSegment, ReconstructedJourneyWindow)? in
+            guard move.dedupeKey.hasPrefix("journey-v2|"), move.startPlace == nil || move.endPlace == nil,
+                  isEligibleForAutomaticContainmentReconciliation(move), !move.usesHighAccuracyRouteTracking,
+                  let window = ordered.first(where: {
+                      hasExcursion($0) && $0.samples.first?.deviceIdentifier == move.deviceIdentifier
+                          && abs($0.startDate.timeIntervalSince(move.startDate)) < 1
+                          && abs($0.endDate.timeIntervalSince(move.endDate)) < 1
+                  }) else { return nil }
+            return (move, window)
+        }
+        guard !accepted.isEmpty || !unlinked.isEmpty else { return [] }
         // Commit prior capture/editor work before establishing the rollback
         // boundary. A failed reconstruction must never roll back someone else's
         // pending samples or edits on this shared context.
@@ -2704,8 +2733,36 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         defer { recognitionDiagnostics.log() }
         var changedMoves: [MoveSegment] = []
         var hasChanges = false
+        var closedOriginDays = Set<String>()
         do {
             var places = existingPlaces
+            let movementWindows = accepted.filter(hasExcursion)
+            func openOrigin(for window: ReconstructedJourneyWindow,
+                            anchor: TimelineSampleSnapshot) throws -> VisitPlace? {
+                try openJourneyOrigin(matching: anchor, departure: window.startDate,
+                                      movementWindows: movementWindows, replaceableIDs: replaceableIDs)
+            }
+            func departureOrigin(for window: ReconstructedJourneyWindow,
+                                 first: TimelineSampleSnapshot) throws -> VisitPlace? {
+                guard let origin = try openOrigin(for: window, anchor: first) else {
+                    return journeyEndpoint(near: first, at: window.startDate, isDeparture: true, places: places)
+                }
+                if origin.departureDate != window.startDate {
+                    origin.departureDate = window.startDate
+                    origin.departureIsInferred = true
+                    closedOriginDays.insert(DayTimeline.makeDayKey(for: origin.arrivalDate))
+                    hasChanges = true
+                }
+                return origin
+            }
+            // A stay that is still open may have begun before the evidence
+            // window. Offer it to stationary windows so they do not duplicate it.
+            for window in accepted where window.kind == .stationary {
+                guard let anchor = window.routeSamples.min(by: { $0.horizontalAccuracy < $1.horizontalAccuracy }),
+                      let origin = try openOrigin(for: window, anchor: anchor),
+                      !places.contains(where: { $0.id == origin.id }) else { continue }
+                places.append(origin)
+            }
             for window in accepted where window.kind == .stationary {
                 guard let anchor = window.routeSamples.min(by: { $0.horizontalAccuracy < $1.horizontalAccuracy }),
                       anchor.horizontalAccuracy >= 0, anchor.horizontalAccuracy <= 250 else { continue }
@@ -2797,7 +2854,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             // this complete evidence window no longer supports any stay there;
             // actual visits, annotations, and protected linked routes survive.
             let stationary = accepted.filter { $0.kind == .stationary }
-            for inferred in places where inferred.provenance == .inferredLocationSamples {
+            for inferred in places where !accepted.isEmpty && inferred.provenance == .inferredLocationSamples {
                 guard !inferred.hasAuthoritativeRegularPlaceAssignment,
                       inferred.arrivalDate >= lower, (inferred.departureDate ?? inferred.arrivalDate) <= upper,
                       inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
@@ -2813,10 +2870,6 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 places.removeAll { $0.id == id }
                 modelContext.delete(inferred)
                 hasChanges = true
-            }
-            let movementWindows = accepted.filter {
-                ($0.kind == .movement || $0.kind == .unknown)
-                    && ($0.isMotionOnlyRoundTrip || Self.hasMeaningfulJourneyExcursion($0.routeSamples))
             }
             var usedMoveIDs = Set<UUID>()
             var claimedSampleKeys = Set<String>()
@@ -2841,8 +2894,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 let distance = zip(coordinates, coordinates.dropFirst()).reduce(0.0) {
                     $0 + Self.distanceMeters(from: $1.0, to: $1.1)
                 }
-                let startPlace = journeyEndpoint(near: first, at: window.startDate, isDeparture: true, places: places)
-                let endPlace = journeyEndpoint(near: last, at: window.endDate, isDeparture: false, places: places)
+                let startPlace = try departureOrigin(for: window, first: first)
+                var endPlace = journeyEndpoint(near: last, at: window.endDate, isDeparture: false, places: places)
+                if endPlace?.id == startPlace?.id { endPlace = nil }
                 let move = equivalent ?? MoveSegment(
                     dedupeKey: key, startDate: window.startDate, endDate: window.endDate,
                     transportMode: window.transportMode, distanceMeters: distance, stepCount: nil
@@ -2885,9 +2939,30 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 modelContext.delete(move)
                 hasChanges = true
             }
+            for (move, window) in unlinked {
+                guard let first = window.routeSamples.first, let last = window.routeSamples.last else { continue }
+                var linked = false
+                if move.startPlace == nil, let start = try departureOrigin(for: window, first: first),
+                   start.id != move.endPlace?.id {
+                    move.startPlace = start
+                    linked = true
+                }
+                if move.endPlace == nil,
+                   let end = journeyEndpoint(near: last, at: window.endDate, isDeparture: false, places: places),
+                   end.id != move.startPlace?.id {
+                    move.endPlace = end
+                    linked = true
+                }
+                if linked {
+                    changedMoves.append(move)
+                    hasChanges = true
+                }
+            }
             if hasChanges {
                 try modelContext.save()
-                let affectedDays = Set([dayKey] + accepted.map { DayTimeline.makeDayKey(for: $0.startDate) })
+                let affectedDays = closedOriginDays.union(
+                    [dayKey] + accepted.map { DayTimeline.makeDayKey(for: $0.startDate) }
+                )
                 for affectedDay in affectedDays { ExplorationIncrementalHooks.enqueueLiveDay(affectedDay) }
                 NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil,
                                                 userInfo: ["dayKeys": Array(affectedDays)])
@@ -3002,6 +3077,70 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             }
             return lhs.horizontalAccuracy < rhs.horizontalAccuracy
         }
+    }
+
+    /// The visit a movement left while it was still open (or closed only by an
+    /// earlier inference). Requires the same installation, an origin fix that
+    /// agrees with the visit, and nothing contradicting an uninterrupted stay.
+    private func openJourneyOrigin(
+        matching sample: TimelineSampleSnapshot, departure: Date,
+        movementWindows: [ReconstructedJourneyWindow], replaceableIDs: Set<UUID>
+    ) throws -> VisitPlace? {
+        guard sample.horizontalAccuracy >= 0, sample.horizontalAccuracy <= 250 else { return nil }
+        func agrees(_ place: VisitPlace, _ coordinate: CLLocationCoordinate2D, _ accuracy: Double) -> Bool {
+            Self.distanceMeters(from: place.coordinate, to: coordinate)
+                <= max(100, place.horizontalAccuracy + accuracy)
+        }
+        let device = sample.deviceIdentifier
+        var visitQuery = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.deviceIdentifier == device && $0.arrivalDate <= departure },
+            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+        )
+        visitQuery.fetchLimit = 8
+        // An unlabelled inferred stop at the same spot is derived from this stay.
+        let visits = try modelContext.fetch(visitQuery).filter {
+            !($0.provenance == .inferredLocationSamples && $0.userLabel == nil
+                && agrees($0, sample.coordinate, sample.horizontalAccuracy))
+        }
+        guard let origin = visits.first,
+              origin.departureDate == nil || origin.departureDate == .distantFuture
+                || origin.departureIsInferred == true,
+              agrees(origin, sample.coordinate, sample.horizontalAccuracy),
+              departure.timeIntervalSince(origin.arrivalDate) > 60,
+              sample.timestamp >= origin.arrivalDate.addingTimeInterval(-Self.placeDedupeArrivalWindow),
+              !visits.dropFirst().contains(where: {
+                  abs($0.arrivalDate.timeIntervalSince(origin.arrivalDate)) <= Self.placeDedupeArrivalWindow
+                      && agrees($0, sample.coordinate, sample.horizontalAccuracy)
+              }) else { return nil }
+
+        let after = origin.arrivalDate.addingTimeInterval(Self.placeDedupeArrivalWindow)
+        guard !movementWindows.contains(where: {
+            $0.samples.first?.deviceIdentifier == device && $0.startDate >= after && $0.startDate < departure
+        }) else { return nil }
+        var moveQuery = FetchDescriptor<MoveSegment>(
+            predicate: #Predicate {
+                $0.deviceIdentifier == device && $0.startDate < departure && $0.endDate > after
+            }
+        )
+        moveQuery.fetchLimit = 64
+        guard try modelContext.fetch(moveQuery).allSatisfy({ replaceableIDs.contains($0.id) }) else { return nil }
+
+        var sampleQuery = FetchDescriptor<LocationSample>(
+            predicate: #Predicate {
+                $0.deviceIdentifier == device && $0.timestamp > after && $0.timestamp < departure
+            },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        sampleQuery.fetchLimit = 4_000
+        let between = try modelContext.fetch(sampleQuery)
+        // A day without any observation is an unexplained gap, not a long stay.
+        guard between.count < 4_000,
+              departure.timeIntervalSince(between.first?.timestamp ?? origin.arrivalDate) <= 24 * 60 * 60,
+              between.allSatisfy({
+                  $0.horizontalAccuracy < 0 || $0.horizontalAccuracy > 250
+                      || agrees(origin, $0.coordinate, $0.horizontalAccuracy)
+              }) else { return nil }
+        return origin
     }
 
     /// Recovers sample-only days without inventing visits, departure times, or GPS points.
@@ -3537,9 +3676,11 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
     private func mergePlace(_ source: VisitPlace, into destination: VisitPlace,
                             definitions: [RegularPlaceDefinitionDTO]) {
-        if destination.departureDate == nil,
-           let incoming = source.departureDate {
+        if let incoming = source.departureDate,
+           destination.departureDate == nil
+            || (destination.departureIsInferred == true && source.departureIsInferred != true) {
             destination.departureDate = incoming
+            destination.departureIsInferred = source.departureIsInferred
         }
 
         if destination.userLabel?.isEmpty ?? true,
@@ -4015,6 +4156,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             }
             if departureNeedsRepair {
                 place.departureDate = earliestOutgoingStart
+                place.departureIsInferred = true
             }
 
             if place.dayTimeline == nil {

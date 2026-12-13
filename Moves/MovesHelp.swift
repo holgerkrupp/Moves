@@ -109,6 +109,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 ]),
                 .init("Visits and moves", paragraphs: [
                     "A visit represents time associated with a place. A move represents travel between places. Sparse system observations are not exact departure or arrival times, so inferred move timing can be approximate.",
+                    "If a visit is still open when a later trip clearly starts there, Moves closes it at the start of that trip and shows it as an approximate stay. A departure reported later by the system replaces the estimate. Transport estimates weigh the recorded motion activity, so a few slow or stopped location fixes do not turn a bicycle ride into a walk.",
                     "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations. Reconstructed routes can connect distinct captured fixes when no move exists; the path between sparse fixes is an estimate, not recorded GPS."
                 ]),
                 .init("Correcting a timeline", bullets: [

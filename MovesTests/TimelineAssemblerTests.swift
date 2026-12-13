@@ -4034,6 +4034,214 @@ final class TimelineAssemblerTests: XCTestCase {
         }
     }
 
+    // MARK: - Open intermediate visit reconciliation (#207)
+
+    func testOutAndBackClosesOpenIntermediateVisitAndLinksBothCyclingLegs() async throws {
+        let journey = try makeOpenVisitJourney()
+        try journey.append(OutAndBackFixture.locations(start: journey.start))
+        let originalID = journey.intermediate.id
+        journey.intermediate.userLabel = "Intermediate"
+        try journey.context.save()
+
+        try await journey.reconcile()
+
+        let moves = try journey.moves()
+        XCTAssertEqual(moves.map(\.transportMode), [.cycling, .cycling])
+        XCTAssertEqual(moves.first?.endPlace?.id, originalID)
+        XCTAssertEqual(moves.last?.startPlace?.id, originalID)
+        XCTAssertEqual(moves.last?.endPlace?.id, journey.homeAfter.id)
+        XCTAssertEqual(moves.last?.stepCount, 375)
+        XCTAssertEqual(journey.intermediate.id, originalID)
+        XCTAssertEqual(journey.intermediate.userLabel, "Intermediate")
+        XCTAssertEqual(journey.intermediate.arrivalDate, journey.at(OutAndBackFixture.arrival))
+        let departure = try XCTUnwrap(journey.intermediate.departureDate)
+        XCTAssertEqual(departure.timeIntervalSince(journey.intermediate.arrivalDate), 43 * 60, accuracy: 3 * 60)
+        XCTAssertNil(journey.homeAfter.departureDate, "The next stay remains open and valid")
+    }
+
+    func testRepeatedOpenVisitReconciliationIsIdempotent() async throws {
+        let journey = try makeOpenVisitJourney()
+        try journey.append(OutAndBackFixture.locations(start: journey.start))
+        try await journey.reconcile()
+        let moveIDs = try journey.moves().map(\.id)
+        let departure = journey.intermediate.departureDate
+        let placeCount = try journey.context.fetchCount(FetchDescriptor<VisitPlace>())
+        let sampleCount = try journey.context.fetchCount(FetchDescriptor<LocationSample>())
+
+        try await journey.reconcile()
+        try await journey.reconcile(replacingExisting: false)
+
+        XCTAssertEqual(try journey.moves().map(\.id), moveIDs)
+        XCTAssertEqual(journey.intermediate.departureDate, departure)
+        XCTAssertEqual(try journey.moves().last?.startPlace?.id, journey.intermediate.id)
+        XCTAssertEqual(try journey.context.fetchCount(FetchDescriptor<VisitPlace>()), placeCount)
+        XCTAssertEqual(try journey.context.fetchCount(FetchDescriptor<LocationSample>()), sampleCount)
+    }
+
+    func testLateCLVisitDepartureConvergesWithoutDuplicates() async throws {
+        let journey = try makeOpenVisitJourney()
+        try journey.append(OutAndBackFixture.locations(start: journey.start))
+        try await journey.reconcile()
+        let placeCount = try journey.context.fetchCount(FetchDescriptor<VisitPlace>())
+        let authoritative = journey.at(OutAndBackFixture.departure - 60)
+
+        let updated = try journey.repository.addOrUpdateVisit(from: MockVisit(
+            coordinate: journey.intermediate.coordinate, horizontalAccuracy: 20,
+            arrivalDate: journey.at(OutAndBackFixture.arrival), departureDate: authoritative
+        ))
+        try await journey.reconcile()
+
+        XCTAssertEqual(updated.id, journey.intermediate.id)
+        XCTAssertEqual(journey.intermediate.departureDate, authoritative)
+        XCTAssertEqual(try journey.context.fetchCount(FetchDescriptor<VisitPlace>()), placeCount)
+        XCTAssertEqual(try journey.moves().count, 2)
+        XCTAssertEqual(try journey.moves().last?.startPlace?.id, journey.intermediate.id)
+    }
+
+    func testOpenVisitIsClosedAcrossMidnight() async throws {
+        let day = Calendar.current.startOfDay(for: OutAndBackFixture.start)
+        let journey = try makeOpenVisitJourney(start: day.addingTimeInterval(24 * 3600 - 30 * 60))
+        try journey.append(OutAndBackFixture.locations(start: journey.start))
+
+        try await journey.reconcile(on: journey.at(OutAndBackFixture.departure))
+
+        let departure = try XCTUnwrap(journey.intermediate.departureDate)
+        XCTAssertEqual(departure.timeIntervalSince(journey.at(OutAndBackFixture.departure)), 0, accuracy: 3 * 60)
+        let returnMove = try XCTUnwrap(journey.moves().last)
+        XCTAssertEqual(returnMove.startPlace?.id, journey.intermediate.id)
+        XCTAssertEqual(returnMove.transportMode, .cycling)
+    }
+
+    func testOpenVisitStaysOpenWithoutSupportedOriginFix() async throws {
+        let journey = try makeOpenVisitJourney()
+        var fixes = OutAndBackFixture.locations(start: journey.start)
+        fixes[4] = OutAndBackFixture.location(meters: 1_700, speed: 0.3, at: journey.at(OutAndBackFixture.departure))
+        try journey.append(fixes)
+
+        try await journey.reconcile()
+
+        XCTAssertNil(journey.intermediate.departureDate)
+        XCTAssertFalse(try journey.moves().contains { $0.startPlace?.id == journey.intermediate.id })
+    }
+
+    func testOpenVisitIsNotClosedByAnotherDevice() async throws {
+        let journey = try makeOpenVisitJourney()
+        let fixes = OutAndBackFixture.locations(start: journey.start)
+        try journey.append(Array(fixes.prefix(4)))
+        let other = SwiftDataTimelineRepository(modelContext: journey.context, deviceIdentifier: "other-phone")
+        _ = try other.appendSamples(from: Array(fixes.dropFirst(4)), source: .significantChange)
+
+        try await journey.reconcile()
+
+        XCTAssertNil(journey.intermediate.departureDate)
+        XCTAssertFalse(try journey.moves().contains { $0.startPlace?.id == journey.intermediate.id })
+    }
+
+    func testOpenVisitIsNotLinkedAcrossAnInterveningVisit() async throws {
+        let journey = try makeOpenVisitJourney()
+        _ = try journey.repository.addOrUpdateVisit(from: MockVisit(
+            coordinate: OutAndBackFixture.coordinate(meters: 5_000), horizontalAccuracy: 20,
+            arrivalDate: journey.at(1_500), departureDate: journey.at(2_100)
+        ))
+        try journey.append(OutAndBackFixture.locations(start: journey.start))
+
+        try await journey.reconcile()
+
+        XCTAssertNil(journey.intermediate.departureDate)
+        XCTAssertFalse(try journey.moves().contains { $0.startPlace?.id == journey.intermediate.id })
+    }
+
+    func testOpenVisitReconciliationPreservesManualTransportMode() async throws {
+        let journey = try makeOpenVisitJourney()
+        try journey.append(OutAndBackFixture.locations(start: journey.start))
+        try await journey.reconcile()
+        let returnMove = try XCTUnwrap(journey.moves().last)
+        returnMove.setTransportMode(.automotive, provenance: .manual)
+        try journey.context.save()
+
+        try await journey.reconcile()
+
+        XCTAssertEqual(try journey.moves().count, 2)
+        XCTAssertEqual(try journey.moves().last?.id, returnMove.id)
+        XCTAssertEqual(returnMove.transportMode, .automotive)
+        XCTAssertEqual(returnMove.transportModeProvenance, .manual)
+    }
+
+    func testOpenVisitReconciliationPreservesImportedReturnRoute() async throws {
+        let journey = try makeOpenVisitJourney()
+        let samples = try journey.append(OutAndBackFixture.locations(start: journey.start))
+        let imported = MoveSegment(
+            dedupeKey: "imported-return", startDate: journey.at(OutAndBackFixture.departure),
+            endDate: journey.at(OutAndBackFixture.returnArrival), transportMode: .walking,
+            distanceMeters: 1_300, stepCount: nil
+        )
+        imported.deviceIdentifier = "fixture-phone"
+        imported.importedRouteData = Data([1])
+        imported.dayTimeline = samples.last?.dayTimeline
+        journey.context.insert(imported)
+        for sample in samples.suffix(4) { sample.moveSegment = imported }
+        try journey.context.save()
+
+        try await journey.reconcile()
+
+        XCTAssertEqual(imported.importedRouteData, Data([1]))
+        XCTAssertEqual(imported.transportMode, .walking)
+        XCTAssertEqual(imported.startDate, journey.at(OutAndBackFixture.departure))
+        XCTAssertEqual(imported.samples.count, 4)
+        XCTAssertEqual(try journey.moves().filter { $0.startDate >= imported.startDate }.map(\.id), [imported.id])
+    }
+
+    @MainActor
+    private struct OpenVisitJourney {
+        let context: ModelContext
+        let repository: SwiftDataTimelineRepository
+        let start: Date
+        let intermediate: VisitPlace
+        let homeAfter: VisitPlace
+
+        func at(_ offset: TimeInterval) -> Date { start.addingTimeInterval(offset) }
+
+        @discardableResult
+        func append(_ locations: [CLLocation]) throws -> [LocationSample] {
+            try repository.appendSamples(from: locations, source: .significantChange)
+        }
+
+        func moves() throws -> [MoveSegment] {
+            try context.fetch(FetchDescriptor<MoveSegment>(sortBy: [SortDescriptor(\.startDate)]))
+        }
+
+        /// The production selected-day path: bounded evidence, per-leg
+        /// reconstruction, then atomic persistence.
+        func reconcile(on date: Date? = nil, replacingExisting: Bool = true) async throws {
+            let dayKey = DayTimeline.makeDayKey(for: date ?? start)
+            let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
+            let windows = await LocationSampleReconciliation().reconstruct(
+                samples: evidence.samples, visits: evidence.visits,
+                motionClassifier: OutAndBackClassifier(start: start), allowsRouteCorroboration: false
+            )
+            _ = try repository.reconcileJourney(windows: windows, onDayWithKey: dayKey,
+                                                replacingExisting: replacingExisting)
+        }
+    }
+
+    private func makeOpenVisitJourney(start: Date? = nil) throws -> OpenVisitJourney {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
+        let start = start ?? Calendar.current.startOfDay(for: OutAndBackFixture.start).addingTimeInterval(12 * 3600)
+        func visit(meters: Double, arrival: TimeInterval, departure: TimeInterval?) throws -> VisitPlace {
+            try repository.addOrUpdateVisit(from: MockVisit(
+                coordinate: OutAndBackFixture.coordinate(meters: meters), horizontalAccuracy: 20,
+                arrivalDate: start.addingTimeInterval(arrival),
+                departureDate: departure.map { start.addingTimeInterval($0) } ?? .distantFuture
+            ))
+        }
+        _ = try visit(meters: 0, arrival: -3_600, departure: 0)
+        let intermediate = try visit(meters: 1_300, arrival: OutAndBackFixture.arrival, departure: nil)
+        let homeAfter = try visit(meters: 0, arrival: OutAndBackFixture.returnArrival, departure: nil)
+        return OpenVisitJourney(context: context, repository: repository, start: start,
+                                intermediate: intermediate, homeAfter: homeAfter)
+    }
+
     private func makeMultimodalPersistenceFixture() throws -> (
         context: ModelContext, repository: SwiftDataTimelineRepository, day: DayTimeline,
         samples: [LocationSample], loop: MoveSegment

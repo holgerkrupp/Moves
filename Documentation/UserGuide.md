@@ -53,6 +53,13 @@ supported inferred stays. Endpoint and latest-observation labels describe
 observations without manufacturing visits. Saved-area matching precedes address
 lookup; it works offline. macOS retains its browsing and Regular Places workflows.
 
+## Inferred departures and transport evidence
+
+A visit the system left open is closed at the start of a following trip when a
+same-device fix at that place supports it. It is shown as an approximate stay
+until the system reports the real departure. Sparse or stopped location fixes
+and step counts do not override well-supported motion activity such as cycling.
+
 ## Raw location fix export
 
 **Raw Location Fixes (.csv)** exports retained OS `LocationSample` observations,
