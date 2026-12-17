@@ -71,6 +71,34 @@ final class TimelineDayNavigationWorkerTests: XCTestCase {
         XCTAssertTrue(window.days.allSatisfy { $0.dayKey == DayTimeline.makeDayKey(for: $0.dayStart) })
     }
 
+    /// A shorter window after a reload crashed the pager, which still pointed at page 4.
+    func testWindowStaysFullWhenCenteredOnTheNewestOrOldestDay() async throws {
+        let container = try MovesTimelineStore.makeApplicationContainer(
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none
+        )
+        let context = ModelContext(container)
+        let calendar = Calendar(identifier: .gregorian)
+        let anchor = calendar.startOfDay(for: .now)
+        let dates = (0...10).map { calendar.date(byAdding: .day, value: -$0, to: anchor)! }
+        for date in dates {
+            context.insert(DayTimeline(dayStart: date))
+        }
+        try context.save()
+
+        let worker = TimelineDayNavigationWorker(modelContainer: container)
+        for (center, expected) in [
+            (0, [4, 3, 2, 1, 0]),
+            (1, [4, 3, 2, 1, 0]),
+            (5, [7, 6, 5, 4, 3]),
+            (9, [10, 9, 8, 7, 6]),
+            (10, [10, 9, 8, 7, 6])
+        ] {
+            let window = try await worker.window(around: dates[center], limit: 5)
+            XCTAssertEqual(window.days.map(\.dayStart), expected.map { dates[$0] }, "centered on \(center)")
+        }
+    }
+
     func testDateJumpWindowChoosesNearestStoredDayAndIsBounded() async throws {
         let container = try MovesTimelineStore.makeApplicationContainer(
             isStoredInMemoryOnly: true,

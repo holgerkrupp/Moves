@@ -115,24 +115,30 @@ actor TimelineDayNavigationWorker {
     }
 
     func window(around date: Date, limit: Int) throws -> TimelineDayNavigationWindow {
-        let olderCount = max(0, limit / 2)
-        let newerCount = max(0, limit - olderCount - 1)
+        // Either side may fill the whole window: a window that shrinks near the
+        // newest or oldest day leaves the pager scrolled past its last page.
+        // A fetch limit of 0 means unlimited, hence the lower bound.
+        let neighborCount = max(1, limit - 1)
         var older = FetchDescriptor<DayTimeline>(
             predicate: #Predicate { $0.dayStart < date },
             sortBy: [SortDescriptor(\.dayStart, order: .reverse)]
         )
-        older.fetchLimit = olderCount
+        older.fetchLimit = neighborCount
         var center = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayStart == date })
         center.fetchLimit = 1
         var newer = FetchDescriptor<DayTimeline>(
             predicate: #Predicate { $0.dayStart > date },
             sortBy: [SortDescriptor(\.dayStart, order: .forward)]
         )
-        newer.fetchLimit = newerCount
-        let olderRows = try modelContext.fetch(older).reversed()
+        newer.fetchLimit = neighborCount
+        let allOlderRows = try modelContext.fetch(older)
         let centerRows = try modelContext.fetch(center)
-        let newerRows = try modelContext.fetch(newer)
-        let days = (Array(olderRows) + centerRows + newerRows).map(TimelineDayNavigationMetadata.init)
+        let allNewerRows = try modelContext.fetch(newer)
+        let slots = max(0, limit - 1)
+        let newerCount = min(allNewerRows.count, slots - min(allOlderRows.count, limit / 2))
+        let olderRows = allOlderRows.prefix(slots - newerCount).reversed()
+        let newerRows = allNewerRows.prefix(newerCount)
+        let days = (Array(olderRows) + centerRows + Array(newerRows)).map(TimelineDayNavigationMetadata.init)
         let firstDate = days.first?.dayStart
         let lastDate = days.last?.dayStart
         return TimelineDayNavigationWindow(
