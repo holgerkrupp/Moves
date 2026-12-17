@@ -113,6 +113,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "A trip is not labelled as walking or running when accurate location fixes show sustained movement faster than a person on foot.",
                     "A walk of several minutes to or from a car or bicycle can appear as its own trip when motion history shows it and a location fix was recorded near the changeover.",
                     "When only the speed suggests a train, Moves asks Apple Maps whether there is public transport near the start and end of the trip, which sends those two coordinates to Apple. If one end has none, the trip is shown as a drive. Offline or failed lookups change nothing.",
+                    "If you have set the same motorized transport mode by hand on at least two earlier trips between two places, and chose it more often than any other mode, new automatic trips between those places use it.",
                     "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations. Reconstructed routes can connect distinct captured fixes when no move exists; the path between sparse fixes is an estimate, not recorded GPS."
                 ]),
                 .init("Correcting a timeline", bullets: [

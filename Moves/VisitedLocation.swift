@@ -3050,6 +3050,12 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                    })?.transportMode {
                     mode = previous
                 }
+                if window.kind == .movement, !window.isMotionOnlyRoundTrip {
+                    mode = try learnedTransportMode(
+                        replacing: mode, from: first.coordinate, to: last.coordinate,
+                        distanceMeters: distance, startDate: window.startDate, endDate: window.endDate
+                    )
+                }
                 usedMoveIDs.insert(move.id)
                 let oldKeys = Set(move.samples.map(Self.journeySampleKey))
                 let newKeys = Set(assigned.map(Self.journeySampleKey))
@@ -3370,6 +3376,13 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         samples: [LocationSample]
     ) throws -> Bool {
         guard endDate > startDate else { return false }
+        let locations = samples.sorted { $0.timestamp < $1.timestamp }.map(\.asLocation)
+        let path = [startPlace.coordinate] + locations.map(\.coordinate) + [endPlace.coordinate]
+        let distance = zip(path, path.dropFirst()).reduce(0.0) { $0 + Self.distanceMeters(from: $1.0, to: $1.1) }
+        let transportMode = try learnedTransportMode(
+            replacing: transportMode, from: startPlace.coordinate, to: endPlace.coordinate,
+            distanceMeters: distance, startDate: startDate, endDate: endDate
+        )
         let candidate = MoveSegment(
             dedupeKey: "containment-check",
             startDate: startDate,
@@ -3416,12 +3429,59 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             endPlace: endPlace,
             startDate: startDate,
             endDate: endDate,
-            transportMode: transportMode,
+            transportMode: learnedTransportMode(
+                replacing: transportMode, from: startPlace.coordinate, to: endPlace.coordinate,
+                distanceMeters: distanceMeters, startDate: startDate, endDate: endDate
+            ),
             distanceMeters: distanceMeters,
             stepCount: stepCount,
             samples: samples,
             saveImmediately: true
         )
+    }
+
+    /// An automatic motorized or unknown leg takes the mode the user has
+    /// repeatedly chosen for earlier trips between the same two places. It needs
+    /// at least two manual choices of one motorized mode, more than of any other.
+    private func learnedTransportMode(
+        replacing mode: TransportMode,
+        from start: CLLocationCoordinate2D, to end: CLLocationCoordinate2D,
+        distanceMeters: CLLocationDistance, startDate: Date, endDate: Date
+    ) throws -> TransportMode {
+        guard mode == .automotive || mode == .train || mode == .unknown else { return mode }
+        let endpointRadius: CLLocationDistance = 400
+        let duration = endDate.timeIntervalSince(startDate)
+        // Short hops and walking-pace legs say too little about the connection.
+        guard duration > 0, distanceMeters / duration >= 3,
+              Self.distanceMeters(from: start, to: end) >= 2 * endpointRadius else { return mode }
+        let manual = TransportModeProvenance.manual.rawValue
+        let minimumDistance = distanceMeters * 0.7
+        let maximumDistance = distanceMeters * 1.4
+        var descriptor = FetchDescriptor<MoveSegment>(
+            predicate: #Predicate {
+                $0.transportModeProvenanceRawValue == manual && $0.startDate < startDate
+                    && $0.distanceMeters >= minimumDistance && $0.distanceMeters <= maximumDistance
+            },
+            sortBy: [SortDescriptor(\.startDate, order: .reverse)]
+        )
+        descriptor.fetchLimit = 200
+        var counts: [TransportMode: Int] = [:]
+        for move in try modelContext.fetch(descriptor) {
+            let anchors = move.reconstructionAnchorsData
+                .flatMap { try? JSONDecoder().decode([RouteCoordinateStoragePoint].self, from: $0) }
+            guard let from = move.startPlace?.coordinate ?? anchors?.first?.coordinate,
+                  let to = move.endPlace?.coordinate ?? anchors?.last?.coordinate else { continue }
+            func near(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Bool {
+                Self.distanceMeters(from: a, to: b) <= endpointRadius
+            }
+            guard (near(from, start) && near(to, end)) || (near(from, end) && near(to, start)) else { continue }
+            counts[move.transportMode, default: 0] += 1
+        }
+        let motorized: Set<TransportMode> = [.automotive, .motorcycle, .train, .boat]
+        guard let best = counts.max(by: { $0.value < $1.value }),
+              motorized.contains(best.key), best.value >= 2,
+              counts.values.filter({ $0 == best.value }).count == 1 else { return mode }
+        return best.key
     }
 
     private func upsertMove(

@@ -70,6 +70,11 @@ which sends those two coordinates to Apple Maps. If both lookups succeed and one
 end has no public transport, the trip is shown as a drive. Offline or failed
 lookups change nothing.
 
+If you have set the same motorized mode (car, motorcycle, train or boat) by hand
+on at least two earlier trips between two places, and chose it more often than
+any other mode there, new automatic trips between those places in either
+direction use it. Your own edits, imports and Health workouts are never changed.
+
 ## Motion history
 
 iOS keeps motion activity for about seven days. Moves keeps a compact copy of

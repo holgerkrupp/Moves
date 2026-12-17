@@ -3880,6 +3880,92 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<LocationSample>()), snapshots.count)
     }
 
+    func testAutomaticMoveLearnsRepeatedManualModeForTheSameConnection() throws {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "phone")
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        func place(_ latitude: Double, _ date: Date) -> VisitPlace {
+            let place = VisitPlace(arrivalDate: date, departureDate: date.addingTimeInterval(60),
+                                   latitude: latitude, longitude: 10, horizontalAccuracy: 20)
+            place.deviceIdentifier = "phone"
+            context.insert(place)
+            return place
+        }
+        var manualMoves: [MoveSegment] = []
+        func addManual(_ mode: TransportMode, day: Double, reversed: Bool = false) throws {
+            let date = base.addingTimeInterval(day * 86_400)
+            let move = MoveSegment(dedupeKey: "manual-\(manualMoves.count)", startDate: date,
+                                   endDate: date.addingTimeInterval(1_200), transportMode: mode,
+                                   distanceMeters: 11_500, stepCount: nil)
+            move.setTransportMode(mode, provenance: .manual)
+            context.insert(move)
+            move.startPlace = place(reversed ? 50.1 : 50.001, date)
+            move.endPlace = place(reversed ? 50.001 : 50.1, date.addingTimeInterval(1_200))
+            manualMoves.append(move)
+            try context.save()
+        }
+        var day = 10.0
+        func record(_ mode: TransportMode, to latitude: Double = 50.1) throws -> MoveSegment {
+            let date = base.addingTimeInterval(day * 86_400)
+            day += 1
+            return try repository.upsertMove(
+                startPlace: place(50, date.addingTimeInterval(-60)), endPlace: place(latitude, date.addingTimeInterval(1_200)),
+                startDate: date, endDate: date.addingTimeInterval(1_200), transportMode: mode,
+                distanceMeters: 11_200, stepCount: nil, samples: [])
+        }
+
+        try addManual(.train, day: 0)
+        XCTAssertEqual(try record(.automotive).transportMode, .automotive, "One correction is not a habit")
+        try addManual(.train, day: 1, reversed: true)
+        let learned = try record(.automotive)
+        XCTAssertEqual(learned.transportMode, .train)
+        XCTAssertEqual(learned.transportModeProvenance, .automatic)
+        XCTAssertEqual(try record(.unknown).transportMode, .train)
+        XCTAssertEqual(try record(.cycling).transportMode, .cycling)
+        XCTAssertEqual(try record(.automotive, to: 50.11).transportMode, .automotive, "Different destination")
+        XCTAssertTrue(manualMoves.allSatisfy { $0.transportMode == .train && $0.transportModeProvenance == .manual })
+
+        try addManual(.cycling, day: 2)
+        try addManual(.cycling, day: 3)
+        XCTAssertEqual(try record(.automotive).transportMode, .automotive, "No single most common choice")
+        for offset in 4..<7 { try addManual(.plane, day: Double(offset)) }
+        XCTAssertEqual(try record(.automotive).transportMode, .automotive, "Plane is never learned")
+    }
+
+    func testReconstructedLegLearnsRepeatedManualMode() throws {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "phone")
+        let start = AccessWalkFixture.start
+        let snapshots = AccessWalkFixture.snapshots()
+        let coordinates = [try XCTUnwrap(snapshots.first).coordinate, try XCTUnwrap(snapshots.last).coordinate]
+        let distance = JourneyEvidenceSegmentation.location(snapshots[0])
+            .distance(from: JourneyEvidenceSegmentation.location(snapshots[snapshots.count - 1]))
+        for index in 0..<2 {
+            let date = start.addingTimeInterval(Double(index - 5) * 86_400)
+            let move = MoveSegment(dedupeKey: "manual-\(index)", startDate: date, endDate: date.addingTimeInterval(900),
+                                   transportMode: .motorcycle, distanceMeters: distance, stepCount: nil)
+            move.setTransportMode(.motorcycle, provenance: .manual)
+            move.reconstructionAnchorsData = try JSONEncoder().encode(coordinates.map(RouteCoordinateStoragePoint.init))
+            context.insert(move)
+        }
+        let day = DayTimeline(dayStart: Calendar.current.startOfDay(for: start))
+        context.insert(day)
+        for snapshot in snapshots {
+            let sample = LocationSample(location: JourneyEvidenceSegmentation.location(snapshot),
+                                        source: .significantChange, dedupeKey: snapshot.dedupeKey, deviceIdentifier: "phone")
+            sample.dayTimeline = day
+            context.insert(sample)
+        }
+        try context.save()
+        let window = ReconstructedJourneyWindow(kind: .movement, samples: snapshots, startDate: start,
+                                                endDate: start.addingTimeInterval(960),
+                                                transportMode: .automotive, confidence: .weak)
+        let changed = try repository.reconcileJourney(windows: [window], onDayWithKey: day.dayKey, replacingExisting: false)
+        XCTAssertEqual(changed.map(\.transportMode), [.motorcycle])
+        XCTAssertEqual(changed.map(\.transportModeProvenance), [.automatic])
+        XCTAssertTrue(try repository.reconcileJourney(windows: [window], onDayWithKey: day.dayKey, replacingExisting: false).isEmpty)
+    }
+
     func testJourneyReplayExtendsSupportedDwellAndRemovesOnlyUneditedObsoleteDwell() throws {
         let fixture = try makeMultimodalPersistenceFixture()
         let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
