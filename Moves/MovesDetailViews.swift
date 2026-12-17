@@ -99,12 +99,11 @@ struct PlaceMapDetailView: View {
                 deletePlace()
             }
 
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("This removes this place from the timeline. You can undo the deletion afterwards.")
         }
-        .alert("Could Not Delete Place", isPresented: $isShowingDeleteError) {
-            Button("OK", role: .cancel) {}
+        .alert("Could Not Delete", isPresented: $isShowingDeleteError) {
         } message: {
             Text(deleteErrorMessage)
         }
@@ -209,7 +208,6 @@ struct PlaceMapDetailView: View {
                     Label("Nearby places", systemImage: "building.2")
                 }
                 .buttonStyle(.bordered)
-                .accessibilityHint("Name this visit after a place from Apple Maps")
 
                 HStack(spacing: 8) {
                     QuickLabelButton(label: "Home") {
@@ -607,7 +605,7 @@ struct MoveMapDetailView: View {
                         } label: {
                             Image(systemName: "ticket.fill")
                         }
-                        .help("Open DEBUG flight ticket")
+                        .help(String("Open DEBUG flight ticket"))
                     }
 #endif
 
@@ -624,17 +622,15 @@ struct MoveMapDetailView: View {
                 deleteMove()
             }
 
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("This removes this move from the timeline. You can undo the deletion afterwards.")
         }
-        .alert("Could Not Delete Move", isPresented: $isShowingDeleteError) {
-            Button("OK", role: .cancel) {}
+        .alert("Could Not Delete", isPresented: $isShowingDeleteError) {
         } message: {
             Text(deleteErrorMessage)
         }
         .alert("Could Not Open Apple Health", isPresented: $isShowingHealthOpenError) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text("Apple Health could not be opened from this device.")
         }
@@ -654,7 +650,7 @@ struct MoveMapDetailView: View {
             Button("Choose Another Point") {
                 proposedSplit = nil
             }
-            Button("Cancel", role: .cancel) {
+            Button(role: .cancel) {
                 proposedSplit = nil
                 isSelectingSplitPoint = false
             }
@@ -664,7 +660,6 @@ struct MoveMapDetailView: View {
             }
         }
         .alert("Could Not Split Track", isPresented: $isShowingSplitError) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(splitErrorMessage)
         }
@@ -841,7 +836,7 @@ struct MoveMapDetailView: View {
                         .foregroundStyle(activeRenderedRoute.tint)
                 }
                 HStack(spacing: 10) {
-                    Text("\(DurationFormatter.text(for: segment.timelineDuration))   \(Measurement(value: max(routeDistance(for: routeCoordinates), 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))")
+                    Text(verbatim: "\(DurationFormatter.text(for: segment.timelineDuration))   \(Measurement(value: max(routeDistance(for: routeCoordinates), 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.primary.opacity(0.75))
 
@@ -1605,9 +1600,9 @@ struct FlightMergeView: View {
                                 Image(systemName: move.transportMode.symbolName)
                                     .frame(width: 22)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("\(move.startPlace?.displayTitle ?? "Unknown") → \(move.endPlace?.displayTitle ?? "Unknown")")
+                                    Text(verbatim: "\(move.startPlace?.displayTitle ?? "Unknown") → \(move.endPlace?.displayTitle ?? "Unknown")")
                                         .lineLimit(1)
-                                    Text("\(move.timelineStartDate.formatted(date: .abbreviated, time: .shortened))  •  \(DurationFormatter.extendedText(for: move.timelineDuration))  •  \(Measurement(value: max(move.distanceMeters, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))")
+                                    Text(verbatim: "\(move.timelineStartDate.formatted(date: .abbreviated, time: .shortened))  •  \(DurationFormatter.extendedText(for: move.timelineDuration))  •  \(Measurement(value: max(move.distanceMeters, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -1638,7 +1633,7 @@ struct FlightMergeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(role: .cancel) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Merge") { merge() }
@@ -1656,7 +1651,6 @@ struct FlightMergeView: View {
                 get: { errorMessage != nil },
                 set: { if !$0 { errorMessage = nil } }
             )) {
-                Button("OK", role: .cancel) {}
             } message: {
                 Text(errorMessage ?? "Unknown error")
             }
@@ -1794,7 +1788,7 @@ private struct FlightMatchingView: View {
                                     Text(match.confidence.formatted(.percent.precision(.fractionLength(0))))
                                         .font(.caption.weight(.semibold))
                                 }
-                                Text("\(match.candidate.origin.iataCode ?? match.candidate.origin.icaoCode) → \(match.candidate.destination.iataCode ?? match.candidate.destination.icaoCode)")
+                                Text(verbatim: "\(match.candidate.origin.iataCode ?? match.candidate.origin.icaoCode) → \(match.candidate.destination.iataCode ?? match.candidate.destination.icaoCode)")
                                     .font(.subheadline.weight(.medium))
                                 ForEach(match.evidence.prefix(3), id: \.signal) { evidence in
                                     Text(evidence.detail)
@@ -1927,7 +1921,7 @@ private struct MoveDetailsView: View {
             ScrollView {
                 LazyVStack(spacing: 14) {
                     SettingsCard(title: "Move") {
-                        Text("\(segment.startPlace?.displayTitle ?? "Unknown start") → \(segment.endPlace?.displayTitle ?? "Unknown destination")")
+                        Text(verbatim: "\(segment.startPlace?.displayTitle ?? "Unknown start") → \(segment.endPlace?.displayTitle ?? "Unknown destination")")
                             .font(.system(size: 18, weight: .bold, design: .rounded))
 
                         MoveDetailRow("Mode", segment.transportMode.title)
@@ -2042,7 +2036,7 @@ private struct MoveEndpointDetail: View {
             if let place {
                 Text(place.displayTitle)
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
-                Text("\(place.latitude.formatted(.number.precision(.fractionLength(6)))), \(place.longitude.formatted(.number.precision(.fractionLength(6))))")
+                Text(verbatim: "\(place.latitude.formatted(.number.precision(.fractionLength(6)))), \(place.longitude.formatted(.number.precision(.fractionLength(6))))")
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)

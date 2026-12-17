@@ -513,7 +513,7 @@ struct OpenVisitedPlaceIntent: OpenIntent {
 }
 
 struct StartRealRouteTrackingIntent: LiveActivityIntent {
-    static let title: LocalizedStringResource = "Start Real Route Tracking"
+    static let title: LocalizedStringResource = "Start Route Tracking"
     static let description = IntentDescription("Starts frequent GPS tracking for a limited time.")
     static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
     #if targetEnvironment(macCatalyst)
@@ -543,7 +543,7 @@ struct StartRealRouteTrackingIntent: LiveActivityIntent {
 }
 
 struct ToggleRealRouteTrackingIntent: LiveActivityIntent, PredictableIntent {
-    static let title: LocalizedStringResource = "Toggle Real Route Tracking"
+    static let title: LocalizedStringResource = "Toggle Route Tracking"
     static let description = IntentDescription("Starts real-route GPS tracking when it is off, or stops it when it is on.")
     static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
     #if targetEnvironment(macCatalyst)
@@ -554,7 +554,7 @@ struct ToggleRealRouteTrackingIntent: LiveActivityIntent, PredictableIntent {
         IntentPrediction(
             displayRepresentation: {
                 DisplayRepresentation(
-                    title: "Toggle route tracking",
+                    title: "Toggle Route Tracking",
                     subtitle: "Start or stop high-accuracy GPS tracking"
                 )
             }
@@ -577,7 +577,7 @@ struct ToggleRealRouteTrackingIntent: LiveActivityIntent, PredictableIntent {
 }
 
 struct StopRealRouteTrackingIntent: AppIntent {
-    static let title: LocalizedStringResource = "Stop Real Route Tracking"
+    static let title: LocalizedStringResource = "Stop Route Tracking"
     static let description = IntentDescription("Stops frequent GPS tracking and returns to low-energy tracking.")
     static let supportedModes: IntentModes = .background
     #if targetEnvironment(macCatalyst)

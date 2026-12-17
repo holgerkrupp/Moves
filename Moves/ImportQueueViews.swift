@@ -48,9 +48,9 @@ struct ImportQueueToolbarButton: View {
                     .lineLimit(1)
             }
         }
-        .accessibilityLabel("Import queue")
+        .accessibilityLabel("Import Queue")
         .accessibilityValue(queueAccessibilityValue)
-        .help("Import queue")
+        .help("Import Queue")
     }
 
     private var queueAccessibilityValue: String {
@@ -212,7 +212,6 @@ struct ImportQueueView: View {
                     set: { if !$0 { importErrorMessage = nil } }
                 )
             ) {
-                Button("OK", role: .cancel) { importErrorMessage = nil }
             } message: {
                 Text(importErrorMessage ?? "The selected files could not be opened.")
             }
@@ -290,7 +289,7 @@ private struct ImportQueueJobRow: View {
                 EmptyView()
             }
             if ![.completed, .cancelled].contains(job.state) {
-                Button("Cancel", systemImage: "xmark", role: .destructive, action: cancel)
+                Button("Stop Import", systemImage: "xmark", role: .destructive, action: cancel)
             }
         } label: {
             Image(systemName: "ellipsis.circle")
@@ -337,7 +336,7 @@ private extension ImportJobPhase {
     }
 }
 
-#Preview("Import queue") {
+#Preview("Import Queue") {
     let coordinator = ImportCoordinator(store: ImportQueueStore(fileURL: URL(fileURLWithPath: "/tmp/moves-preview-queue.json")))
     ImportQueueView(coordinator: coordinator)
         .frame(width: 420, height: 520)

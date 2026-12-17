@@ -1007,7 +1007,7 @@ struct ImportedRouteDataView: View {
         .onChange(of: minimumPoints) { _, _ in reload() }
         .onChange(of: searchText) { _, _ in reload() }
         .onChange(of: sortDescending) { _, _ in reload() }
-        .alert("Remove imported routes?", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
+        .alert("Remove imported data?", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
             Button("Remove", role: .destructive) {
                 let ids = confirmation == .selected ? selectedIDs : Set(store.routes.map(\.id))
                 do {
@@ -1021,12 +1021,11 @@ struct ImportedRouteDataView: View {
                 showingMessage = true
                 reload()
             }
-            Button("Cancel", role: .cancel) { confirmation = nil }
+            Button(role: .cancel) { confirmation = nil }
         } message: {
             Text("This also removes unused generated endpoint places and empty imported days. Non-imported samples are preserved.")
         }
         .alert("Imported Data", isPresented: $showingMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(message)
         }
@@ -2881,7 +2880,7 @@ struct RouteWatchFolderSettingsView: View {
             Button("Forget Folder", role: .destructive) {
                 manager.clearFolder()
             }
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("Moves will stop scanning this folder. Already imported timeline data will remain.")
         }
@@ -3077,7 +3076,7 @@ struct RouteFileImportOptionsView: View {
             .platformInlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(role: .cancel) { dismiss() }
                 }
             }
         }
@@ -3559,7 +3558,7 @@ struct RouteFileImportSettingsView: View {
                             }
                             .disabled(importer.state == .completed)
                             Button("Restart") { importer.restart() }
-                            Button("Cancel", role: .destructive) { importer.cancel() }
+                            Button("Stop Import", role: .destructive) { importer.cancel() }
                         }
                     }
 
@@ -3653,7 +3652,6 @@ struct RouteFileImportSettingsView: View {
             }
         }
         .alert("File Route Import", isPresented: $isShowingImportMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(importMessage)
         }
@@ -3667,12 +3665,11 @@ struct RouteFileImportSettingsView: View {
                 }
                 isShowingRemovalMessage = true
             }
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("This removes imported GPS samples, route moves that contain no remaining samples, and their unused generated endpoint places. Empty imported days are removed too. Samples recorded on devices or from Health are kept.")
         }
         .alert("Imported Route Data", isPresented: $isShowingRemovalMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(removalMessage)
         }
@@ -3802,7 +3799,6 @@ struct FailedRouteImportsView: View {
         .navigationTitle("Failed Imports")
         .platformInlineNavigationTitle()
         .alert("Failed Imports", isPresented: $isShowingMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(message)
         }
@@ -3820,7 +3816,7 @@ struct FailedRouteImportsView: View {
                 }
                 pendingDiscard = nil
             }
-            Button("Cancel", role: .cancel) { pendingDiscard = nil }
+            Button(role: .cancel) { pendingDiscard = nil }
         } message: {
             Text("The saved candidate will be deleted. Existing timeline data is not changed.")
         }
@@ -3950,7 +3946,7 @@ struct ImportedRouteDataManagementView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Divider()
-            Text("Manage imported data")
+            Text("Manage Imported Data")
                 .font(.headline)
             Toggle("Filter by date", isOn: $filterByDate)
             if filterByDate {

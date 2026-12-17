@@ -12,7 +12,7 @@ struct MovesRouteTrackingLiveActivityWidget: Widget {
                     .foregroundStyle(.teal)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Real route tracking")
+                    Text("Real Route Tracking")
                         .font(.headline)
                     Text(timerInterval: context.attributes.startedAt...context.state.endsAt, countsDown: false)
                         .font(.caption.monospacedDigit())
@@ -45,7 +45,7 @@ struct MovesRouteTrackingLiveActivityWidget: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     HStack {
-                        Text("Real route tracking")
+                        Text("Real Route Tracking")
                         Spacer()
                         Text(timerInterval: Date.now...context.state.endsAt, countsDown: true)
                             .monospacedDigit()

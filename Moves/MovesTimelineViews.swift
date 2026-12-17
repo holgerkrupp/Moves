@@ -603,12 +603,11 @@ struct DayTimelinePageContent: View {
                 }
             }
             Button("Delete", role: .destructive) { delete(entry: entry) }
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: { _ in
             Text("This removes the entry from the timeline. You can undo the deletion afterwards.")
         }
-        .alert("Could Not Delete Entry", isPresented: $isShowingDeletionError) {
-            Button("OK", role: .cancel) {}
+        .alert("Could Not Delete", isPresented: $isShowingDeletionError) {
         } message: {
             Text(deletionErrorMessage)
         }
@@ -880,7 +879,7 @@ struct DayTimelinePageContent: View {
     private var emptyTimelinePanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             if isLoadingPresentation {
-                ProgressView("Loading timeline…")
+                ProgressView("Loading…")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
             } else if let presentationLoadError {
                 Text("Couldn’t load this day’s timeline.")

@@ -860,7 +860,7 @@ private struct MovesMacSettingsView: View {
                     }
                 }
             }
-            .searchable(text: $searchText, placement: .sidebar, prompt: "Search")
+            .searchable(text: $searchText, placement: .sidebar)
             .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 260)
             .overlay {
                 if filteredSections.isEmpty {
@@ -883,7 +883,7 @@ private struct MovesMacSettingsView: View {
             settingsForm(title: section.title) {
                 MovesSyncDiagnosticsCard()
                 Section("Workspace") {
-                    Toggle("Show inspector", isOn: $showsInspector)
+                    Toggle("Show Inspector", isOn: $showsInspector)
                     Toggle("Select the latest recorded day when opening a window", isOn: $selectsLatestDay)
                 }
 
@@ -1417,7 +1417,7 @@ private struct MovesMacHelpView: View {
                     }
                 }
             }
-            .searchable(text: $searchText, placement: .sidebar, prompt: "Search help")
+            .searchable(text: $searchText, placement: .sidebar)
             .navigationSplitViewColumnWidth(min: 230, ideal: 285, max: 350)
             .overlay {
                 if filteredTopics.isEmpty {
@@ -1706,7 +1706,7 @@ private struct MovesMacBrowser: View {
                         systemImage: "sidebar.right"
                     )
                 }
-                .help(isInspectorPresented ? "Hide Inspector (⌥⌘I)" : "Show Inspector (⌥⌘I)")
+                .help(isInspectorPresented ? "Hide Inspector" : "Show Inspector")
             }
 
         }
@@ -1735,24 +1735,23 @@ private struct MovesMacBrowser: View {
         )
         .confirmationDialog("Delete Entry?", isPresented: $isConfirmingEntryDeletion, titleVisibility: .visible) {
             Button("Delete", role: .destructive, action: deleteSelectedEntry)
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("This removes the selected entry from the timeline. You can undo the deletion afterwards.")
         }
         .confirmationDialog("Delete Day?", isPresented: $isConfirmingDayDeletion, titleVisibility: .visible) {
             Button("Delete Day", role: .destructive, action: deleteSelectedDay)
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("This removes all places, moves, and location samples for the selected day. You can undo the deletion afterwards.")
         }
         .alert(
-            "Could Not Delete Data",
+            "Could Not Delete",
             isPresented: Binding(
                 get: { deletionErrorMessage != nil },
                 set: { if !$0 { deletionErrorMessage = nil } }
             )
         ) {
-            Button("OK", role: .cancel) { deletionErrorMessage = nil }
         } message: {
             Text(deletionErrorMessage ?? "The selected timeline data could not be deleted.")
         }
@@ -1836,7 +1835,6 @@ private struct MovesMacBrowser: View {
                 set: { if !$0 { importErrorMessage = nil } }
             )
         ) {
-            Button("OK", role: .cancel) { importErrorMessage = nil }
         } message: {
             Text(importErrorMessage ?? "The selected files could not be opened.")
         }
@@ -1855,7 +1853,6 @@ private struct MovesMacBrowser: View {
             isShowingExportMessage = true
         }
         .alert("Export", isPresented: $isShowingExportMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(exportMessage)
         }
@@ -2285,7 +2282,6 @@ private struct MacDayWorkspace: View {
             get: { transportModeSaveError != nil },
             set: { if !$0 { transportModeSaveError = nil } }
         )) {
-            Button("OK", role: .cancel) { transportModeSaveError = nil }
         } message: {
             Text(transportModeSaveError ?? "")
         }
@@ -2832,7 +2828,6 @@ private struct MacInspector: View {
             get: { transportModeSaveError != nil },
             set: { if !$0 { transportModeSaveError = nil } }
         )) {
-            Button("OK", role: .cancel) { transportModeSaveError = nil }
         } message: {
             Text(transportModeSaveError ?? "")
         }

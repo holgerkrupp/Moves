@@ -615,7 +615,7 @@ struct MovesStatisticsSearchView: View {
 
                 SettingsCard(title: "Most Visited Locations") {
                     if isLoadingSnapshot {
-                        ProgressView("Loading visit history…")
+                        ProgressView("Loading…")
                             .frame(maxWidth: .infinity, minHeight: 150)
                     } else if snapshot.locations.isEmpty {
                         ContentUnavailableView(
@@ -1292,7 +1292,7 @@ private struct StatisticsPlaceDestination: View {
         if let place = modelContext.existingPlace(id: placeID) {
             PlaceMapDetailView(place: place)
         } else {
-            ContentUnavailableView("Visit No Longer Available", systemImage: "mappin.slash")
+            ContentUnavailableView("Visit Unavailable", systemImage: "mappin.slash")
         }
     }
 }
@@ -1385,14 +1385,14 @@ private struct ConnectionJourneyRow: View {
                 .foregroundStyle(MovesPalette.move)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(journey.originTitle) → \(journey.destinationTitle)")
+                Text(verbatim: "\(journey.originTitle) → \(journey.destinationTitle)")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 Text(journey.startDate.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("\(MovesStatisticsFormatting.duration(journey.duration)) · \(MovesStatisticsFormatting.distance(journey.distanceMeters)) · \(journey.isDirect ? "Direct" : "\(journey.legs.count) legs")")
+                Text(verbatim: "\(MovesStatisticsFormatting.duration(journey.duration)) · \(MovesStatisticsFormatting.distance(journey.distanceMeters)) · \(journey.isDirect ? "Direct" : "\(journey.legs.count) legs")")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
@@ -1453,12 +1453,12 @@ private struct LocationSelectionView: View {
                     ContentUnavailableView.search(text: searchText)
                 }
             }
-            .searchable(text: $searchText, prompt: "Search locations")
+            .searchable(text: $searchText)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(role: .cancel) { dismiss() }
                 }
             }
         }
@@ -1482,7 +1482,7 @@ private struct ConnectionJourneyDetailView: View {
         ScrollView {
             LazyVStack(spacing: 14) {
                 SettingsCard(title: "Journey") {
-                    Text("\(journey.originTitle) → \(journey.destinationTitle)")
+                    Text(verbatim: "\(journey.originTitle) → \(journey.destinationTitle)")
                         .font(.system(size: 18, weight: .bold, design: .rounded))
                     Text(journey.startDate.formatted(date: .complete, time: .shortened))
                         .foregroundStyle(.secondary)
@@ -1504,10 +1504,10 @@ private struct ConnectionJourneyDetailView: View {
                                     .foregroundStyle(MovesPalette.move)
                                     .frame(width: 24)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("\(leg.startPlace?.displayTitle ?? "Unknown") → \(leg.endPlace?.displayTitle ?? "Unknown")")
+                                    Text(verbatim: "\(leg.startPlace?.displayTitle ?? "Unknown") → \(leg.endPlace?.displayTitle ?? "Unknown")")
                                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                                         .foregroundStyle(.primary)
-                                    Text("\(MovesStatisticsFormatting.duration(leg.timelineDuration)) · \(MovesStatisticsFormatting.distance(leg.distanceMeters)) · \(leg.transportMode.title)")
+                                    Text(verbatim: "\(MovesStatisticsFormatting.duration(leg.timelineDuration)) · \(MovesStatisticsFormatting.distance(leg.distanceMeters)) · \(leg.transportMode.title)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -1560,7 +1560,6 @@ private struct ConnectionJourneyDetailView: View {
         .navigationTitle("Connection")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Could Not Update Statistics", isPresented: $isShowingError) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(errorMessage)
         }

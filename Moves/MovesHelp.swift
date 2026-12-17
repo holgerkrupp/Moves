@@ -336,7 +336,7 @@ struct MovesHelpIndexView: View {
  #else
         .listStyle(.sidebar)
  #endif
-        .searchable(text: $searchText, prompt: "Search documentation")
+        .searchable(text: $searchText)
         .navigationTitle("Documentation")
  #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -359,7 +359,7 @@ struct MovesHelpTopicView: View {
                             VStack(alignment: .leading, spacing: 9) {
                                 ForEach(Array(section.bullets.enumerated()), id: \.offset) { index, bullet in
                                     HStack(alignment: .firstTextBaseline, spacing: 9) {
-                                        Text("\(index + 1).")
+                                        Text(verbatim: "\(index + 1).")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.secondary)
                                         Text(localizedHelp(bullet)).helpBodyText()

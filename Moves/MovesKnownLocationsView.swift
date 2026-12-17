@@ -120,7 +120,7 @@ struct RegularPlacesSettingsView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { isCreating = true } label: { Image(systemName: "plus") }
-                    .accessibilityLabel("Add Regular Place")
+                    .accessibilityLabel("Create Regular Place")
             }
         }
         .sheet(isPresented: $isCreating) {
@@ -373,7 +373,7 @@ struct KnownLocationEditorView: View {
             titleVisibility: .visible
         ) {
             Button("Delete", role: .destructive, action: delete)
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("Recorded visits remain in your timeline. Only the saved name and proximity area are removed.")
         }
@@ -383,7 +383,7 @@ struct KnownLocationEditorView: View {
             } else if pendingDeletionID != nil {
                 Button("Retry Visit Updates") { Task { await reconcileDeletion() } }
             }
-            Button("OK", role: .cancel) {}
+            Button(role: .close) {}
         } message: {
             Text(errorMessage)
         }

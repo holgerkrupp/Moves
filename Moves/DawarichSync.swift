@@ -1394,7 +1394,7 @@ struct LocationServiceSettingsView: View {
             titleVisibility: .visible
         ) {
             Button("Upload All History") { Task { await syncManager.syncAllHistory(service) } }
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("Every mapped route and location point stored in Moves will be sent to \(service.title). Repeating this action may create duplicate points if the server does not deduplicate them.")
         }
@@ -1404,12 +1404,11 @@ struct LocationServiceSettingsView: View {
             titleVisibility: .visible
         ) {
             Button("Disconnect", role: .destructive) { disconnect() }
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("The saved server and credentials will be removed. Data already uploaded to \(service.title) is not deleted.")
         }
         .alert(service.title, isPresented: $isShowingAlert) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(alertMessage)
         }

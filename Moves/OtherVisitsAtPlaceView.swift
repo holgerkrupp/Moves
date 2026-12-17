@@ -42,7 +42,7 @@ struct OtherVisitsAtPlaceView: View {
     var body: some View {
         List {
             if visits.isEmpty, isLoading {
-                ProgressView("Loading visits…")
+                ProgressView("Loading…")
                     .frame(maxWidth: .infinity)
                     .listRowSeparator(.hidden)
             } else if visits.isEmpty, let loadError {
@@ -51,7 +51,7 @@ struct OtherVisitsAtPlaceView: View {
                 } description: {
                     Text(loadError)
                 } actions: {
-                    Button("Try Again") { Task { await loadNextPage() } }
+                    Button("Retry") { Task { await loadNextPage() } }
                 }
                 .listRowSeparator(.hidden)
             } else if visits.isEmpty, didLoad {
@@ -263,7 +263,7 @@ private struct OtherVisitRow: View {
                 .lineLimit(2)
             HStack(spacing: 8) {
                 Text(visit.arrivalDate.formatted(date: .abbreviated, time: .shortened))
-                Text("·")
+                Text(verbatim: "·")
                 Text(durationText)
             }
             .font(.subheadline)
@@ -304,9 +304,9 @@ private struct VisitPlaceByIDView: View {
                     .font(.title2.weight(.semibold))
                 Text(place.arrivalDate.formatted(date: .complete, time: .shortened))
                 if let departure = place.departureDate {
-                    Text("Duration: \(Int(max(0, departure.timeIntervalSince(place.arrivalDate)) / 60)) min")
+                    Text(Duration.seconds(max(0, departure.timeIntervalSince(place.arrivalDate))), format: .units(allowed: [.hours, .minutes], width: .abbreviated))
                 }
-                Text("\(place.latitude), \(place.longitude)").foregroundStyle(.secondary)
+                Text(verbatim: "\(place.latitude), \(place.longitude)").foregroundStyle(.secondary)
                 if let comment = place.comment, !comment.isEmpty { Text(comment) }
             }
             .padding()

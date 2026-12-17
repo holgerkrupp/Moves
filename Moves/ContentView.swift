@@ -780,7 +780,7 @@ struct ContentView: View {
             Button("Enable tracking") {
                 multiDevicePresenceManager.choose(.tracking, captureManager: captureManager)
             }
-            Button("Not now") {
+            Button("Not Now") {
                 multiDevicePresenceManager.choose(.management, captureManager: captureManager)
             }
         } message: {
@@ -788,34 +788,31 @@ struct ContentView: View {
         }
         .confirmationDialog("Reconstruct Day?", isPresented: $isConfirmingJourneyReconstruction, titleVisibility: .visible) {
             Button("Reconstruct Day") { reconstructSelectedDay() }
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown. Railway matching can send rounded map areas to OpenStreetMap via Overpass; individual fixes, timestamps, and device identifiers are not sent.")
         }
         .alert("Repair Timeline", isPresented: $isShowingGapFillResult) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(gapFillResultMessage)
         }
         .alert(
-            "Couldn’t Import Route File",
+            "Couldn’t Import Route Files",
             isPresented: Binding(
                 get: { routeImportOpenError != nil },
                 set: { if !$0 { routeImportOpenError = nil } }
             )
         ) {
-            Button("OK", role: .cancel) { routeImportOpenError = nil }
         } message: {
             Text(routeImportOpenError ?? "The route file could not be opened.")
         }
         .confirmationDialog("Delete Day?", isPresented: $isConfirmingDayDeletion, titleVisibility: .visible) {
             Button("Delete Day", role: .destructive) { deleteSelectedDay() }
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("This removes all places, moves, and location samples for the selected day. You can undo the deletion afterwards.")
         }
-        .alert("Could Not Delete Day", isPresented: $isShowingDayDeletionError) {
-            Button("OK", role: .cancel) {}
+        .alert("Could Not Delete", isPresented: $isShowingDayDeletionError) {
         } message: {
             Text(dayDeletionErrorMessage)
         }
@@ -2760,7 +2757,7 @@ private struct RouteTrackingToolbarButton: View {
             .accessibilityLabel(
                 isRunning
                     ? "Real route tracking, \(routeTrackingCountdownText(for: remainingSeconds)) remaining"
-                    : "Real route tracking"
+                    : "Real Route Tracking"
             )
             .accessibilityHint("Tap to open settings. Touch and hold to start tracking.")
             .accessibilityAddTraits(.isButton)
@@ -2778,7 +2775,7 @@ private struct RouteTrackingToolbarButton: View {
                     : .default,
                 value: isPulsing
             )
-            .help("Real route tracking")
+            .help("Real Route Tracking")
         }
     }
 

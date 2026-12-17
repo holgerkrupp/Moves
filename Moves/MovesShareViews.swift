@@ -730,7 +730,7 @@ struct MovesShareGalleryView: View {
                     Button {
                         moveSelectedPeriod(by: -1)
                     } label: {
-                        Label("", systemImage: "chevron.left")
+                        Label(String(""), systemImage: "chevron.left")
                     }
                     .buttonStyle(.bordered)
                     .accessibilityLabel("Move to previous \(selectedPeriod.singularTitle.lowercased())")
@@ -751,14 +751,14 @@ struct MovesShareGalleryView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(selectedPeriod == .forever)
-                    .accessibilityLabel("Jump to date")
+                    .accessibilityLabel("Jump to Date")
 
                     Spacer(minLength: 8)
 
                     Button {
                         moveSelectedPeriod(by: 1)
                     } label: {
-                        Label("", systemImage: "chevron.right")
+                        Label(String(""), systemImage: "chevron.right")
                     }
                     .buttonStyle(.bordered)
                     .accessibilityLabel("Move to next \(selectedPeriod.singularTitle.lowercased())")
@@ -881,7 +881,7 @@ struct MovesShareGalleryView: View {
                     Image(systemName: "square.and.arrow.up")
                 }
                 .disabled(!canShareSelection)
-                .accessibilityLabel(selectedDesigns.count == 1 ? "Share Selected Image" : "Share Selected Images")
+                .accessibilityLabel("Share Selected Images")
             }
         }
         .task(id: renderSignature) {
@@ -2281,7 +2281,7 @@ private struct MovesShareCard: View {
         color: Color
     ) -> some View {
         HStack(spacing: scaled(17, minimum: 10)) {
-            Text("\(rank)")
+            Text(verbatim: "\(rank)")
                 .font(.system(size: scaled(25, minimum: 16), weight: .black, design: .rounded))
                 .frame(width: scaled(42, minimum: 26))
 

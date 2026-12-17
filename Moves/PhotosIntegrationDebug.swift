@@ -1170,7 +1170,7 @@ struct PhotosIntegrationDebugView: View {
                                 Text(verbatim: "\(candidate.assetIDs.count) photos")
                                     .foregroundStyle(.secondary)
                             }
-                            Text("\(candidate.latitude, specifier: "%.5f"), \(candidate.longitude, specifier: "%.5f")")
+                            Text(verbatim: String(format: "%.5f, %.5f", candidate.latitude, candidate.longitude))
                                 .font(.footnote.monospaced())
                                 .foregroundStyle(.secondary)
                             Text(verbatim: "\(Int(candidate.duration / 60)) min visit")

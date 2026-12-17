@@ -155,7 +155,6 @@ struct AppIconPickerView: View {
             }
         }
         .alert("App Icon", isPresented: $store.isShowingError) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(store.errorMessage ?? "")
         }

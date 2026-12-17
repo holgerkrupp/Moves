@@ -358,27 +358,23 @@ struct MovesSettingsView: View {
                 runHistoricalDeduplication()
             }
 
-            Button("Cancel", role: .cancel) {}
+            Button(role: .cancel) {}
         } message: {
             Text("Moves will merge old duplicate places and moves. For duplicate stays at the same location/time, it keeps the one that best fits surrounding moves (or the longer stay if there is no move context). A snapshot is saved first so you can undo.")
         }
         .alert("Export", isPresented: $isShowingExportMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(exportMessage)
         }
         .alert("Data Maintenance", isPresented: $isShowingMaintenanceMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(maintenanceMessage)
         }
         .alert("Route File Import", isPresented: $isShowingRouteImportMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(routeImportMessage)
         }
         .alert("Daily iCloud Backup", isPresented: $isShowingDailyBackupMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(dailyBackupMessage)
         }
@@ -578,7 +574,7 @@ private struct StartupPerformanceDebugView: View {
 
     var body: some View {
         List {
-            Section("Last Launch") {
+            Section(String("Last Launch")) {
                 metric("App init → interactive Timeline", interval: "appInit", to: "firstTimelineInteractive")
                 metric("Container open", interval: "modelContainerOpenStart", to: "modelContainerOpenEnd")
                 metric("Initial bounded day window", interval: "initialTimelineWindowLoadStart", to: "initialTimelineWindowLoadEnd")
@@ -594,7 +590,7 @@ private struct StartupPerformanceDebugView: View {
                 }
             }
 
-            Section("Structural Checks") {
+            Section(String("Structural Checks")) {
                 structuralCheck("Initial recent-day load is bounded", count: "dayTimelineRecentWindowFetch", maximum: 1)
                 structuralCheck("Today fallback reloads", count: "dayTimelineExplicitWindowReload", maximum: 0)
                 structuralCheck("Presence startup owner", count: "devicePresenceRefresh", maximum: 1)
@@ -602,13 +598,13 @@ private struct StartupPerformanceDebugView: View {
                 structuralCheck("Today move fetch", count: "todayMoveFetch", maximum: 1)
                 structuralCheck("Today place fetch", count: "todayPlaceFetch", maximum: 1)
                 structuralCheck("Today sample fetch", count: "todayLocationSampleFetch", maximum: 1)
-                Text("Counters reset automatically at process launch. Open this screen after Today first becomes interactive.")
+                Text(verbatim: "Counters reset automatically at process launch. Open this screen after Today first becomes interactive.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Large History Fixture") {
-                Text("Creates 10,000 synthetic day records in a temporary in-memory store, then measures the same bounded newest-days query used by the Timeline pager and a day-key lookup. No personal timeline data is read or changed.")
+            Section(String("Large History Fixture")) {
+                Text(verbatim: "Creates 10,000 synthetic day records in a temporary in-memory store, then measures the same bounded newest-days query used by the Timeline pager and a day-key lookup. No personal timeline data is read or changed.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -616,21 +612,21 @@ private struct StartupPerformanceDebugView: View {
                     Task { await runBenchmark() }
                 } label: {
                     if isRunningBenchmark {
-                        Label("Measuring…", systemImage: "hourglass")
+                        Label(String("Measuring…"), systemImage: "hourglass")
                     } else {
-                        Label("Run 10,000-day check", systemImage: "play.fill")
+                        Label(String("Run 10,000-day check"), systemImage: "play.fill")
                     }
                 }
                 .disabled(isRunningBenchmark)
 
                 if let benchmark {
-                    LabeledContent("Fixture records", value: benchmark.recordCount.formatted())
-                    LabeledContent("Bounded pager rows", value: benchmark.boundedRowCount.formatted())
-                    LabeledContent("Fixture insert + save", value: benchmark.fixtureWriteMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
-                    LabeledContent("Newest 60 query", value: benchmark.boundedQueryMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
-                    LabeledContent("Warm newest 60 query", value: benchmark.warmBoundedQueryMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
-                    LabeledContent("Day-key lookup", value: benchmark.dayKeyQueryMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
-                    Label(benchmark.passed ? "Bounded result passed" : "Bounded result failed", systemImage: benchmark.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    LabeledContent(String("Fixture records"), value: benchmark.recordCount.formatted())
+                    LabeledContent(String("Bounded pager rows"), value: benchmark.boundedRowCount.formatted())
+                    LabeledContent(String("Fixture insert + save"), value: benchmark.fixtureWriteMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
+                    LabeledContent(String("Newest 60 query"), value: benchmark.boundedQueryMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
+                    LabeledContent(String("Warm newest 60 query"), value: benchmark.warmBoundedQueryMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
+                    LabeledContent(String("Day-key lookup"), value: benchmark.dayKeyQueryMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
+                    Label(benchmark.passed ? String("Bounded result passed") : String("Bounded result failed"), systemImage: benchmark.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
                         .foregroundStyle(benchmark.passed ? .green : .red)
                 }
                 if let benchmarkError {
@@ -638,14 +634,14 @@ private struct StartupPerformanceDebugView: View {
                 }
             }
 
-            Section("Schema Index Review") {
-                Text("The benchmark records baseline query timings without changing the CloudKit-backed schema. Add an index only after repeated device measurements show a material win and the production migration path is verified.")
+            Section(String("Schema Index Review")) {
+                Text(verbatim: "The benchmark records baseline query timings without changing the CloudKit-backed schema. Add an index only after repeated device measurements show a material win and the production migration path is verified.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
             Section {
-                Button("Reset startup measurements", role: .destructive) {
+                Button(String("Reset startup measurements"), role: .destructive) {
                     for event in Self.events {
                         UserDefaults.standard.removeObject(forKey: "Moves.startup.counter.\(event)")
                         UserDefaults.standard.removeObject(forKey: "Moves.startup.time.\(event)")
@@ -653,7 +649,7 @@ private struct StartupPerformanceDebugView: View {
                 }
             }
         }
-        .navigationTitle("Startup Performance")
+        .navigationTitle(String("Startup Performance"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -670,7 +666,7 @@ private struct StartupPerformanceDebugView: View {
         let count = UserDefaults.standard.integer(forKey: "Moves.startup.counter.\(event)")
         let passed = count <= maximum
         return LabeledContent {
-            Label("\(count) / \(maximum)", systemImage: passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+            Label(String("\(count) / \(maximum)"), systemImage: passed ? "checkmark.circle.fill" : "xmark.circle.fill")
                 .foregroundStyle(passed ? .green : .red)
         } label: {
             Text(title)
@@ -930,9 +926,9 @@ private struct SettingsExportDetailView: View {
                     Toggle("Back up yesterday every night", isOn: $dailyBackupIsEnabled)
                     if dailyBackupIsEnabled {
                         Picker("Format", selection: $dailyBackupFormat) {
-                            Text("GPX (.gpx)").tag("gpx")
-                            Text("GeoJSON (.geojson)").tag("geoJSON")
-                            Text("CSV (.csv)").tag("csv")
+                            Text(verbatim: "GPX (.gpx)").tag("gpx")
+                            Text(verbatim: "GeoJSON (.geojson)").tag("geoJSON")
+                            Text(verbatim: "CSV (.csv)").tag("csv")
                         }
                         Toggle("Organize in year/month folders", isOn: $dailyBackupUsesMonthlyFolders)
                         SettingsActionRow(
@@ -1035,7 +1031,7 @@ private struct SettingsImportDetailView: View {
                                 routeFileImporter.isImporting ? importCoordinator.pauseRouteImport() : importCoordinator.resumeRouteImport()
                             }
                             Button("Restart") { routeFileImporter.restart() }
-                            Button("Cancel", role: .destructive) { importCoordinator.cancelRouteImport() }
+                            Button("Stop Import", role: .destructive) { importCoordinator.cancelRouteImport() }
                         }
                     }
                 }
@@ -1273,7 +1269,7 @@ private struct CloudKitSyncStatusCard: View {
         details: MovesSyncDiagnostics.ErrorDetails
     ) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(title): \(details.disposition.title)")
+            Text(verbatim: "\(title): \(details.disposition.title)")
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(details.disposition == .retryable ? .orange : .red)
             Text(details.message)
@@ -1473,7 +1469,6 @@ private struct HealthWorkoutRouteImportSettingsView: View {
             }
         }
         .alert("Apple Health Routes", isPresented: $isShowingImportMessage) {
-            Button("OK", role: .cancel) {}
         } message: {
             Text(importMessage)
         }

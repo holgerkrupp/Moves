@@ -80,7 +80,7 @@ struct MovesSmallWidget: View {
                 Image("M")
                     .foregroundStyle(Color("MovesRouteTracking"))
                 Spacer()
-                Text("\(snapshot.visitedLocationCount)")
+                Text(verbatim: "\(snapshot.visitedLocationCount)")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
             }
@@ -165,7 +165,7 @@ struct MovesLargeWidget: View {
                 Text(distanceText(snapshot.totalDistanceMeters))
                     .font(.system(size: 38, weight: .bold, design: .rounded))
                 Spacer()
-                Label("\(snapshot.visitedLocationCount)", systemImage: "mappin.and.ellipse")
+                Label(String(snapshot.visitedLocationCount), systemImage: "mappin.and.ellipse")
                     .font(.headline)
             }
 
@@ -266,7 +266,7 @@ struct MovesRectangularAccessory: View {
                 .font(.caption.weight(.semibold))
             Text("\(distanceText(snapshot.totalDistanceMeters)) · \(snapshot.visitedLocationCount) places")
             if let metric = snapshot.primaryTransportMetric {
-                Text("\(metric.title) \(distanceText(metric.distanceMeters))")
+                Text(verbatim: "\(metric.title) \(distanceText(metric.distanceMeters))")
                     .foregroundStyle(.secondary)
             }
         }
