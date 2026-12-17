@@ -112,6 +112,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "If a visit is still open when a later trip clearly starts there, Moves closes it at the start of that trip and shows it as an approximate stay. A departure reported later by the system replaces the estimate. Transport estimates weigh the recorded motion activity, so a few slow or stopped location fixes do not turn a bicycle ride into a walk.",
                     "A trip is not labelled as walking or running when accurate location fixes show sustained movement faster than a person on foot.",
                     "A walk of several minutes to or from a car or bicycle can appear as its own trip when motion history shows it and a location fix was recorded near the changeover.",
+                    "When only the speed suggests a train, Moves asks Apple Maps whether there is public transport near the start and end of the trip, which sends those two coordinates to Apple. If one end has none, the trip is shown as a drive. Offline or failed lookups change nothing.",
                     "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations. Reconstructed routes can connect distinct captured fixes when no move exists; the path between sparse fixes is an estimate, not recorded GPS."
                 ]),
                 .init("Correcting a timeline", bullets: [

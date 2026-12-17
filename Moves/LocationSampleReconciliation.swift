@@ -1,5 +1,6 @@
 import Foundation
 import CoreLocation
+import MapKit
 
 enum JourneyWindowKind: Sendable, Equatable { case movement, stationary, unknown, unobserved }
 enum JourneyWindowConfidence: Sendable, Equatable { case weak, supported }
@@ -428,6 +429,76 @@ enum TransportEvidenceResolver {
     static func straightLineDistance(_ locations: [CLLocation]) -> CLLocationDistance {
         guard let first = locations.first, let last = locations.last else { return 0 }
         return first.distance(from: last)
+    }
+}
+
+/// Second opinion on a train that was inferred from speed alone: a train needs
+/// public transport at both ends, so a fast highway drive can be told apart.
+@MainActor
+final class TransitStopEvidence {
+    /// `true`/`false` for a completed lookup, `nil` when it could not be made.
+    typealias Search = @MainActor (CLLocationCoordinate2D) async -> Bool?
+
+    static let shared = TransitStopEvidence()
+
+    static let searchRadius: CLLocationDistance = 600
+    /// Above this the leg is left alone, whatever is around its endpoints.
+    static let maximumDowngradeSpeed: CLLocationSpeed = 55
+    private static let maximumRequestsPerWindow = 8
+    private static let requestWindow: TimeInterval = 10 * 60
+    private static let maximumCachedAreas = 256
+
+    private let search: Search
+    private let now: () -> Date
+    private var cache: [String: Bool] = [:]
+    private var recentRequests: [Date] = []
+
+    init(search: @escaping Search = TransitStopEvidence.mapKitSearch, now: @escaping () -> Date = { .now }) {
+        self.search = search
+        self.now = now
+    }
+
+    /// Returns `.automotive` only when both lookups succeeded and at least one
+    /// endpoint has no public transport nearby. Everything else keeps `mode`.
+    func refine(_ mode: TransportMode, from start: CLLocation, to end: CLLocation,
+                averageSpeed: CLLocationSpeed) async -> TransportMode {
+        guard mode == .train, averageSpeed.isFinite, averageSpeed < Self.maximumDowngradeSpeed else { return mode }
+        for endpoint in [start, end] {
+            // A fix taken at speed is somewhere along the line, not where the
+            // journey began or ended, so a missing station there says nothing.
+            guard CLLocationCoordinate2DIsValid(endpoint.coordinate),
+                  endpoint.horizontalAccuracy >= 0, endpoint.horizontalAccuracy <= 250,
+                  endpoint.speed < 10 else { return mode }
+        }
+        guard let atStart = await hasStops(near: start.coordinate),
+              let atEnd = await hasStops(near: end.coordinate), !Task.isCancelled else { return mode }
+        return atStart && atEnd ? mode : .automotive
+    }
+
+    private func hasStops(near coordinate: CLLocationCoordinate2D) async -> Bool? {
+        let key = "\((coordinate.latitude * 1_000).rounded())|\((coordinate.longitude * 1_000).rounded())"
+        if let cached = cache[key] { return cached }
+        let date = now()
+        recentRequests.removeAll { date.timeIntervalSince($0) >= Self.requestWindow }
+        guard !Task.isCancelled, recentRequests.count < Self.maximumRequestsPerWindow else { return nil }
+        recentRequests.append(date)
+        guard let found = await search(coordinate) else { return nil }
+        if cache.count >= Self.maximumCachedAreas { cache.removeAll() }
+        cache[key] = found
+        return found
+    }
+
+    static func mapKitSearch(near coordinate: CLLocationCoordinate2D) async -> Bool? {
+        let request = MKLocalPointsOfInterestRequest(center: coordinate, radius: searchRadius)
+        request.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
+        do {
+            return try await !MKLocalSearch(request: request).start().mapItems.isEmpty
+        } catch let error as MKError where error.code == .placemarkNotFound {
+            // MapKit reports a completed search without results this way.
+            return false
+        } catch {
+            return nil
+        }
     }
 }
 
@@ -984,9 +1055,11 @@ final class LocationSampleReconciliation {
     private let configuration: Configuration
     private var motorizedAttemptsByDay: [String: Int] = [:]
     private var supportedModeByWindow: [String: TransportMode] = [:]
+    private let transitStopEvidence: TransitStopEvidence
 
-    init(configuration: Configuration = Configuration()) {
+    init(configuration: Configuration = Configuration(), transitStopEvidence: TransitStopEvidence? = nil) {
         self.configuration = configuration
+        self.transitStopEvidence = transitStopEvidence ?? .shared
     }
 
     #if os(iOS)
@@ -1101,6 +1174,16 @@ final class LocationSampleReconciliation {
                     if supportedModeByWindow.count >= 128 { supportedModeByWindow.removeAll() }
                     supportedModeByWindow[matchingKey] = supported
                 }
+            }
+            if allowsRouteCorroboration, mode == .train, !motorizedCorroborated,
+               !motion.contains(where: { $0.mode == .train }),
+               let origin = captured.first, let destination = captured.last {
+                let speeds = locations.map(\.speed).filter { $0 >= 0 }
+                let mean = speeds.isEmpty ? 0 : speeds.reduce(0, +) / Double(speeds.count)
+                mode = await transitStopEvidence.refine(
+                    mode, from: origin, to: destination,
+                    averageSpeed: max(mean, interval > 0 ? observedDistance / interval : 0)
+                )
             }
             let steps = isLocal ? await motionClassifier.stepCount(start: window.startDate, end: window.endDate) : nil
             let duration = window.endDate.timeIntervalSince(window.startDate)

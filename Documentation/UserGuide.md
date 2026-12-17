@@ -64,6 +64,12 @@ movement beyond about 25 km/h over at least a kilometre. When motion history
 shows a walk of several minutes before or after a drive or ride, and a location
 fix was recorded near the changeover, the walk becomes its own trip.
 
+A train estimate based only on speed is checked against Apple Maps: Moves looks
+for public transport within about 600 m of where the trip started and ended,
+which sends those two coordinates to Apple Maps. If both lookups succeed and one
+end has no public transport, the trip is shown as a drive. Offline or failed
+lookups change nothing.
+
 ## Motion history
 
 iOS keeps motion activity for about seven days. Moves keeps a compact copy of

@@ -1199,6 +1199,73 @@ final class AccessEgressSplitTests: XCTestCase {
     }
 }
 
+@MainActor
+final class TransitStopEvidenceTests: XCTestCase {
+    private func fix(_ latitude: Double, speed: Double = 0) -> CLLocation {
+        CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: 10), altitude: 0,
+                   horizontalAccuracy: 20, verticalAccuracy: -1, course: -1, speed: speed, timestamp: .now)
+    }
+
+    /// Latitudes below 51 have a stop, 51 to 52 have none, anything else fails.
+    private func evidence(onSearch: @escaping @MainActor () -> Void = {}) -> TransitStopEvidence {
+        TransitStopEvidence(search: { coordinate in
+            onSearch()
+            return coordinate.latitude < 51 ? true : (coordinate.latitude < 52 ? false : nil)
+        })
+    }
+
+    func testTrainWithoutAStopAtEitherEndBecomesAutomotive() async {
+        let subject = evidence()
+        var mode = await subject.refine(.train, from: fix(50), to: fix(51.5), averageSpeed: 35)
+        XCTAssertEqual(mode, .automotive)
+        mode = await subject.refine(.train, from: fix(51.2), to: fix(50.5), averageSpeed: 35)
+        XCTAssertEqual(mode, .automotive)
+    }
+
+    func testStopsAtBothEndsKeepTrain() async {
+        let mode = await evidence().refine(.train, from: fix(50), to: fix(50.5), averageSpeed: 35)
+        XCTAssertEqual(mode, .train)
+    }
+
+    func testFailedLookupKeepsTrainAndIsNotCached() async {
+        var searches = 0
+        let subject = evidence { searches += 1 }
+        var mode = await subject.refine(.train, from: fix(53), to: fix(51.5), averageSpeed: 35)
+        XCTAssertEqual(mode, .train)
+        mode = await subject.refine(.train, from: fix(51.5), to: fix(53), averageSpeed: 35)
+        XCTAssertEqual(mode, .train)
+        XCTAssertEqual(searches, 3)
+    }
+
+    func testFastLegsMovingEndpointsAndOtherModesAreNotLookedUp() async {
+        var searches = 0
+        let subject = evidence { searches += 1 }
+        var mode = await subject.refine(.train, from: fix(51.1), to: fix(51.5), averageSpeed: 60)
+        XCTAssertEqual(mode, .train)
+        mode = await subject.refine(.train, from: fix(51.1, speed: 30), to: fix(51.5), averageSpeed: 35)
+        XCTAssertEqual(mode, .train)
+        mode = await subject.refine(.cycling, from: fix(51.1), to: fix(51.5), averageSpeed: 6)
+        XCTAssertEqual(mode, .cycling)
+        XCTAssertEqual(searches, 0)
+    }
+
+    func testRequestsAreCachedAndBounded() async {
+        var searches = 0
+        let subject = evidence { searches += 1 }
+        for _ in 0..<3 {
+            _ = await subject.refine(.train, from: fix(50), to: fix(50.5), averageSpeed: 35)
+        }
+        XCTAssertEqual(searches, 2)
+        for index in 0..<10 {
+            _ = await subject.refine(.train, from: fix(50.01 + Double(index) / 100), to: fix(50), averageSpeed: 35)
+        }
+        XCTAssertEqual(searches, 8)
+        // With the budget used up there is no evidence, so the result stands.
+        let mode = await subject.refine(.train, from: fix(51.7), to: fix(50), averageSpeed: 35)
+        XCTAssertEqual(mode, .train)
+    }
+}
+
 /// A real significant-change day (2026-12-11): home overnight, a drive to a
 /// supermarket at 10:40, a stay there, and a drive home at 11:25.
 final class SparseSignificantChangeDayTests: XCTestCase {
