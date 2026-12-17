@@ -60,7 +60,9 @@ same-device fix at that place supports it. It is shown as an approximate stay
 until the system reports the real departure. Sparse or stopped location fixes
 and step counts do not override well-supported motion activity such as cycling.
 A trip is not labelled walking or running when accurate fixes show sustained
-movement beyond about 25 km/h over at least a kilometre.
+movement beyond about 25 km/h over at least a kilometre. When motion history
+shows a walk of several minutes before or after a drive or ride, and a location
+fix was recorded near the changeover, the walk becomes its own trip.
 
 ## Motion history
 

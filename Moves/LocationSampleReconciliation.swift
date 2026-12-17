@@ -618,7 +618,9 @@ enum JourneyEvidenceSegmentation {
                     transportMode: .unknown, confidence: .weak))
             }
             for window in joiningContiguousStays(deviceWindows) {
-                result.append(contentsOf: splitObservedSpeedRegime(window))
+                for piece in splitObservedSpeedRegime(window) {
+                    result.append(contentsOf: splitAtSustainedModeChanges(piece, motion: motion))
+                }
             }
         }
         return result.sorted {
@@ -673,6 +675,102 @@ enum JourneyEvidenceSegmentation {
             ReconstructedJourneyWindow(kind: .movement, samples: Array(window.samples[rawBoundary...]),
                 startDate: boundary.timestamp, endDate: window.endDate, transportMode: .unknown, confidence: .weak)
         ]
+    }
+
+    /// Separates a sustained access or egress walk from the ride or drive it
+    /// adjoins. A boundary is only ever an observed fix close to the Core Motion
+    /// transition; without one, or if either side would not stand as a leg of
+    /// its own, the window stays whole.
+    static func splitAtSustainedModeChanges(
+        _ window: ReconstructedJourneyWindow, motion: [MotionActivityInterval]
+    ) -> [ReconstructedJourneyWindow] {
+        guard window.kind == .movement, !window.isMotionOnlyRoundTrip else { return [window] }
+        struct Phase {
+            var isFoot: Bool
+            var start: Date, end: Date
+            var active: [TransportMode: TimeInterval]
+            var total: TimeInterval { active.values.reduce(0, +) }
+            mutating func absorb(_ other: Phase) {
+                end = max(end, other.end)
+                active.merge(other.active, uniquingKeysWith: +)
+            }
+        }
+        func merged(_ phases: [Phase], maximumGap: TimeInterval) -> [Phase] {
+            phases.reduce(into: []) { result, phase in
+                if let last = result.last, last.isFoot == phase.isFoot,
+                   phase.start.timeIntervalSince(last.end) < maximumGap {
+                    result[result.count - 1].absorb(phase)
+                } else {
+                    result.append(phase)
+                }
+            }
+        }
+        let observed = motion.sorted { $0.startDate < $1.startDate }.compactMap { interval -> Phase? in
+            let isFoot: Bool
+            switch interval.mode {
+            case .walking, .running: isFoot = true
+            case .automotive, .cycling: isFoot = false
+            default: return nil
+            }
+            let lower = max(window.startDate, interval.startDate), upper = min(window.endDate, interval.endDate)
+            guard interval.confidence >= 2, upper > lower else { return nil }
+            return Phase(isFoot: isFoot, start: lower, end: upper, active: [interval.mode: upper.timeIntervalSince(lower)])
+        }
+        // Drop flicker first, so it cannot interrupt the phase around it. Traffic
+        // lights and other short stops are gaps within one vehicle phase.
+        let runs = merged(merged(observed, maximumGap: 3 * 60).filter { $0.total >= 60 }, maximumGap: 5 * 60)
+        let phases = runs.filter {
+            $0.total >= ($0.isFoot ? 3 * 60 : 4 * 60) && $0.total >= $0.end.timeIntervalSince($0.start) * 0.5
+        }
+        guard phases.count >= 2 else { return [window] }
+
+        let anchors = window.routeSamples.filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }
+        var boundaries: [TimelineSampleSnapshot] = []
+        var modes = [phases[0]]
+        for (previous, next) in zip(phases, phases.dropFirst()) where previous.isFoot != next.isFoot {
+            guard next.start.timeIntervalSince(previous.end) <= 5 * 60 else { return [window] }
+            // The fix nearest to where the vehicle starts or stops.
+            let reference = previous.isFoot ? next.start : previous.end
+            guard let anchor = anchors.filter({
+                $0.timestamp >= previous.end.addingTimeInterval(-60) && $0.timestamp <= next.start.addingTimeInterval(60)
+            }).min(by: {
+                abs($0.timestamp.timeIntervalSince(reference)) < abs($1.timestamp.timeIntervalSince(reference))
+            }) else { return [window] }
+            boundaries.append(anchor)
+            modes.append(next)
+        }
+        guard !boundaries.isEmpty else { return [window] }
+
+        var pieces: [ReconstructedJourneyWindow] = []
+        var lowerIndex = 0
+        var startDate = window.startDate
+        for index in 0...boundaries.count {
+            let upperIndex: Int, endDate: Date
+            if index < boundaries.count {
+                guard let found = window.samples.firstIndex(where: { $0.id == boundaries[index].id }) else { return [window] }
+                (upperIndex, endDate) = (found, boundaries[index].timestamp)
+            } else {
+                (upperIndex, endDate) = (window.samples.count - 1, window.endDate)
+            }
+            guard upperIndex > lowerIndex else { return [window] }
+            let phase = modes[index]
+            let piece = ReconstructedJourneyWindow(
+                kind: .movement, samples: Array(window.samples[lowerIndex...upperIndex]),
+                startDate: startDate, endDate: endDate,
+                transportMode: phase.active.max {
+                    $0.value != $1.value ? $0.value < $1.value : $0.key.rawValue < $1.key.rawValue
+                }?.key ?? .unknown,
+                confidence: .weak
+            )
+            let route = piece.routeSamples.map(location)
+            let duration = endDate.timeIntervalSince(startDate)
+            guard duration >= 3 * 60, let first = route.first, let last = route.last,
+                  route.contains(where: { first.distance(from: $0) >= 150 }),
+                  !phase.isFoot || first.distance(from: last) / duration <= 3.5 else { return [window] }
+            pieces.append(piece)
+            (lowerIndex, startDate) = (upperIndex, endDate)
+        }
+        return pieces
     }
 
     private static func stayIntervals(points: [TimelineSampleSnapshot], visits: [TimelinePlaceSnapshot]) -> [DateInterval] {

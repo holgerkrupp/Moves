@@ -3853,6 +3853,33 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), count)
     }
 
+    func testAccessWalkSplitReplacesTheUnsplitLegAndReplaysIdempotently() throws {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "phone")
+        let day = DayTimeline(dayStart: Calendar.current.startOfDay(for: AccessWalkFixture.start))
+        context.insert(day)
+        let snapshots = AccessWalkFixture.snapshots()
+        for snapshot in snapshots {
+            let sample = LocationSample(location: JourneyEvidenceSegmentation.location(snapshot),
+                                        source: .significantChange, dedupeKey: snapshot.dedupeKey, deviceIdentifier: "phone")
+            sample.dayTimeline = day
+            context.insert(sample)
+        }
+        try context.save()
+        let whole = AccessWalkFixture.window()
+        _ = try repository.reconcileJourney(windows: [whole], onDayWithKey: day.dayKey, replacingExisting: false)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
+        let split = JourneyEvidenceSegmentation.splitAtSustainedModeChanges(whole, motion: AccessWalkFixture.motion())
+        XCTAssertEqual(split.count, 2)
+        _ = try repository.reconcileJourney(windows: split, onDayWithKey: day.dayKey, replacingExisting: false)
+        let moves = try context.fetch(FetchDescriptor<MoveSegment>(sortBy: [SortDescriptor(\.startDate)]))
+        XCTAssertEqual(moves.map(\.transportMode), [.walking, .automotive])
+        let replay = try repository.reconcileJourney(windows: split, onDayWithKey: day.dayKey, replacingExisting: false)
+        XCTAssertTrue(replay.isEmpty)
+        XCTAssertEqual(Set(try context.fetch(FetchDescriptor<MoveSegment>()).map(\.id)), Set(moves.map(\.id)))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<LocationSample>()), snapshots.count)
+    }
+
     func testJourneyReplayExtendsSupportedDwellAndRemovesOnlyUneditedObsoleteDwell() throws {
         let fixture = try makeMultimodalPersistenceFixture()
         let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)

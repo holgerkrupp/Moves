@@ -1123,6 +1123,82 @@ final class TransportSpeedPlausibilityTests: XCTestCase {
     }
 }
 
+/// A six minute walk to the car followed by a ten minute drive, in one window.
+enum AccessWalkFixture {
+    static let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    static func snapshots(omitting omitted: ClosedRange<Double>? = nil) -> [TimelineSampleSnapshot] {
+        let times = stride(from: 0.0, through: 960, by: 60).filter { omitted?.contains($0) != true }
+        return times.map { seconds in
+            let meters = seconds <= 360 ? seconds * 1.3 : 468 + (seconds - 360) * 14
+            return TimelineSampleSnapshot(
+                dedupeKey: "access-\(Int(seconds))", deviceIdentifier: "phone",
+                timestamp: start.addingTimeInterval(seconds), latitude: 50 + meters / 111_320, longitude: 10,
+                altitude: 0, horizontalAccuracy: 15, speed: seconds <= 360 ? 1.3 : 14,
+                sourceRawValue: LocationSampleSource.significantChange.rawValue, moveID: nil
+            )
+        }
+    }
+
+    static func motion(_ intervals: [(Double, Double, TransportMode)] = [(0, 360, .walking), (360, 960, .automotive)]) -> [MotionActivityInterval] {
+        intervals.map {
+            MotionActivityInterval(startDate: start.addingTimeInterval($0.0), endDate: start.addingTimeInterval($0.1),
+                                   mode: $0.2, confidence: 3)
+        }
+    }
+
+    static func window(_ samples: [TimelineSampleSnapshot] = snapshots()) -> ReconstructedJourneyWindow {
+        ReconstructedJourneyWindow(kind: .movement, samples: samples, startDate: start,
+                                   endDate: start.addingTimeInterval(960), transportMode: .unknown, confidence: .weak)
+    }
+}
+
+final class AccessEgressSplitTests: XCTestCase {
+    private func split(_ window: ReconstructedJourneyWindow,
+                       _ motion: [(Double, Double, TransportMode)]) -> [ReconstructedJourneyWindow] {
+        JourneyEvidenceSegmentation.splitAtSustainedModeChanges(window, motion: AccessWalkFixture.motion(motion))
+    }
+
+    private func split(_ motion: [(Double, Double, TransportMode)]) -> [ReconstructedJourneyWindow] {
+        split(AccessWalkFixture.window(), motion)
+    }
+
+    func testSustainedWalkBeforeDriveSplitsAtAnObservedFix() {
+        let windows = split([(0, 345, .walking), (345, 375, .stationary), (375, 960, .automotive)])
+        XCTAssertEqual(windows.map(\.transportMode), [.walking, .automotive])
+        let boundary = AccessWalkFixture.start.addingTimeInterval(360)
+        XCTAssertEqual(windows.map(\.endDate), [boundary, AccessWalkFixture.window().endDate])
+        XCTAssertEqual(windows.last?.startDate, boundary)
+        XCTAssertEqual(windows.first?.samples.last?.id, windows.last?.samples.first?.id)
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(AccessWalkFixture.snapshots().map(\.id)))
+    }
+
+    func testPiecesAreStableWhenSplitAgain() {
+        let motion: [(Double, Double, TransportMode)] = [(0, 360, .walking), (360, 960, .automotive)]
+        for piece in split(motion) {
+            XCTAssertEqual(split(piece, motion).count, 1)
+        }
+    }
+
+    func testNoFixNearTheTransitionKeepsOneWindow() {
+        let samples = AccessWalkFixture.snapshots(omitting: 250...500)
+        XCTAssertEqual(split(AccessWalkFixture.window(samples), [(0, 360, .walking), (360, 960, .automotive)]).count, 1)
+    }
+
+    func testShortWalkDoesNotSplit() {
+        XCTAssertEqual(split([(0, 120, .walking), (120, 960, .automotive)]).count, 1)
+    }
+
+    func testTrafficLightAndMotionFlickerDoNotSplit() {
+        XCTAssertEqual(split([(0, 400, .automotive), (400, 490, .stationary), (490, 535, .walking), (535, 960, .automotive)]).count, 1)
+        XCTAssertEqual(split([(0, 960, .automotive)]).count, 1)
+    }
+
+    func testWalkingLabelOverFastMovementDoesNotSplit() {
+        XCTAssertEqual(split([(0, 660, .walking), (660, 960, .automotive)]).count, 1)
+    }
+}
+
 /// A real significant-change day (2026-12-11): home overnight, a drive to a
 /// supermarket at 10:40, a stay there, and a drive home at 11:25.
 final class SparseSignificantChangeDayTests: XCTestCase {

@@ -3022,7 +3022,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     return samplesByKey[sampleKey]
                 }
                 let coordinates = window.routeSamples.map(\.coordinate)
-                let anchors = try JSONEncoder().encode(coordinates.map(RouteCoordinateStoragePoint.init))
+                // Compared with the stored bytes below, so key order must be stable.
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                let anchors = try encoder.encode(coordinates.map(RouteCoordinateStoragePoint.init))
                 let distance = zip(coordinates, coordinates.dropFirst()).reduce(0.0) {
                     $0 + Self.distanceMeters(from: $1.0, to: $1.1)
                 }
