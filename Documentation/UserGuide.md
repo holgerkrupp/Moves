@@ -53,6 +53,16 @@ supported inferred stays. Endpoint and latest-observation labels describe
 observations without manufacturing visits. Saved-area matching precedes address
 lookup; it works offline. macOS retains its browsing and Regular Places workflows.
 
+## Points of interest at stays
+
+On iPhone and iPad, a timeline stay of 10 minutes or more can show the name and
+category icon of a nearby point of interest, or "Near ..." when several places
+are plausible. Nothing is shown when no place is close. Moves sends the
+coordinates of the stay to Apple Maps for this and caches the answer on the
+device (empty answers for a week; failed lookups not at all). Visits with your
+own label and stays at or next to a Regular Place are not looked up. The
+suggestion is display only and does not change the visit.
+
 ## Inferred departures and transport evidence
 
 A visit the system left open is closed at the start of a following trip when a

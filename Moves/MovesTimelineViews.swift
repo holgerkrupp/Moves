@@ -948,7 +948,8 @@ struct DayTimelinePageContent: View {
                         StorylineRow(
                             presentation: row.presentation,
                             isFirst: index == 0,
-                            isLast: index == lastIndex
+                            isLast: index == lastIndex,
+                            pointOfInterestQuery: pointOfInterestQuery(for: row.entry)
                         )
                         .contentShape(Rectangle())
                     }
@@ -1015,7 +1016,12 @@ struct DayTimelinePageContent: View {
             NavigationLink {
                 TimelinePlaceDetailByIDView(id: place.id)
             } label: {
-                StorylineRow(presentation: row.presentation, isFirst: isFirst, isLast: isLast)
+                StorylineRow(
+                    presentation: row.presentation,
+                    isFirst: isFirst,
+                    isLast: isLast,
+                    pointOfInterestQuery: pointOfInterestQuery(for: row.entry)
+                )
             }
             .buttonStyle(.plain)
 
@@ -1036,6 +1042,14 @@ struct DayTimelinePageContent: View {
         case .sample, .rawFix:
             StorylineRow(presentation: row.presentation, isFirst: isFirst, isLast: isLast)
         }
+    }
+
+    private func pointOfInterestQuery(for entry: TimelineEntry) -> StayPointOfInterestQuery? {
+        guard case .place(let place) = entry else { return nil }
+        return StayPointOfInterestQuery(
+            place: place,
+            regularPlaces: regularPlaceModels.map(RegularPlaceDefinitionDTO.init)
+        )
     }
 
     private var provisionalSampleLookupKey: String {
@@ -4381,6 +4395,9 @@ struct StorylineRow: View {
     let presentation: TimelineRowPresentation
     let isFirst: Bool
     let isLast: Bool
+    var pointOfInterestQuery: StayPointOfInterestQuery? = nil
+
+    @State private var pointOfInterest: StayPointOfInterestSuggestion?
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -4436,12 +4453,44 @@ struct StorylineRow: View {
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                 }
+
+                if let pointOfInterest, pointOfInterestQuery != nil {
+                    StayPointOfInterestLine(suggestion: pointOfInterest)
+                }
             }
             .padding(.leading, 8)
             .padding(.top, 8)
             .padding(.bottom, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: pointOfInterestQuery) {
+            guard let query = pointOfInterestQuery else {
+                pointOfInterest = nil
+                return
+            }
+            let points = await NearbyPointOfInterestLookup.shared.pointsOfInterest(near: query.coordinate)
+            guard !Task.isCancelled else { return }
+            pointOfInterest = points.flatMap(query.suggestion(from:))
+        }
+    }
+}
+
+private struct StayPointOfInterestLine: View {
+    let suggestion: StayPointOfInterestSuggestion
+
+    var body: some View {
+        Label {
+            if suggestion.isUnambiguous {
+                Text(suggestion.pointOfInterest.name)
+            } else {
+                Text("Near \(suggestion.pointOfInterest.name)")
+            }
+        } icon: {
+            Image(systemName: suggestion.pointOfInterest.symbolName)
+                .accessibilityHidden(true)
+        }
+        .font(.system(size: 12, weight: .semibold, design: .rounded))
+        .foregroundStyle(.secondary)
     }
 }
 

@@ -150,6 +150,9 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "Moves checks saved areas locally before looking up an address. Supported inferred stays can acquire or refresh a Regular Place name when repaired; broad or ambiguous observations may remain unnamed. Your manual visit labels and deliberate assignments are preserved.",
                     "On iPhone and iPad, Repair Timeline → Reconstruct from Recorded Fixes can recheck inferred stays for the selected day. A Regular Place name on a movement endpoint or latest observation describes that location; it does not create a visit."
                 ]),
+                .init("Places nearby", paragraphs: [
+                    "On iPhone and iPad, a stay of 10 minutes or more can show a point of interest from Apple Maps in the timeline, or “Near …” when several places are plausible. To find it, Moves sends the coordinates of the stay to Apple Maps and caches the answer on this device. Visits you labelled and stays at your Regular Places are not looked up. The suggestion is not saved as the visit’s name."
+                ]),
                 .init("Other visits here", paragraphs: [
                     "The place detail screen can show other visits associated with the same place, helping you compare dates and correct labels. Changing a saved place definition may affect how visits are recognized."
                 ])

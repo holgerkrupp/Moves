@@ -1,6 +1,7 @@
 import CoreLocation
 import SwiftData
 import XCTest
+import os
 @testable import Moves
 
 final class RegularPlaceQueryWorkerTests: XCTestCase {
@@ -524,5 +525,105 @@ final class RegularPlaceQueryWorkerTests: XCTestCase {
         let schema = Schema([DayTimeline.self, VisitPlace.self, KnownLocation.self, MoveSegment.self, LocationSample.self])
         let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
         return try ModelContainer(for: schema, configurations: [configuration])
+    }
+}
+
+final class NearbyPointOfInterestTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func query(
+        minutes: Double = 45,
+        accuracy: Double = 20,
+        userLabel: String? = nil,
+        regularPlaces: [KnownLocation] = []
+    ) -> StayPointOfInterestQuery? {
+        let visit = VisitPlace(
+            arrivalDate: now.addingTimeInterval(-minutes * 60), departureDate: now,
+            latitude: 53.55, longitude: 9.99, horizontalAccuracy: accuracy
+        )
+        visit.userLabel = userLabel
+        return StayPointOfInterestQuery(
+            place: TimelinePlaceSnapshot(visit),
+            regularPlaces: regularPlaces.map(RegularPlaceDefinitionDTO.init),
+            now: now
+        )
+    }
+
+    private func point(_ name: String, metersNorth: Double) -> NearbyPointOfInterest {
+        NearbyPointOfInterest(name: name, categoryRawValue: nil,
+                              latitude: 53.55 + metersNorth / 111_320, longitude: 9.99)
+    }
+
+    func testOnlyLongUnnamedStaysAwayFromRegularPlacesAreEligible() {
+        XCTAssertNotNil(query())
+        XCTAssertNil(query(minutes: 9))
+        XCTAssertNil(query(accuracy: 500))
+        XCTAssertNil(query(userLabel: "Office"))
+        let home = KnownLocation(name: "Home", latitude: 53.5509, longitude: 9.99, radiusMeters: 120)
+        XCTAssertNil(query(regularPlaces: [home]))
+        let far = KnownLocation(name: "Far", latitude: 53.60, longitude: 9.99, radiusMeters: 120)
+        XCTAssertNotNil(query(regularPlaces: [far]))
+    }
+
+    func testSuggestionSelection() throws {
+        let query = try XCTUnwrap(query())
+        XCTAssertNil(query.suggestion(from: []))
+        XCTAssertNil(query.suggestion(from: [point("Far", metersNorth: 200)]))
+
+        let clear = query.suggestion(from: [point("Cinema", metersNorth: 58), point("Trattoria", metersNorth: 10)])
+        XCTAssertEqual(clear?.pointOfInterest.name, "Trattoria")
+        XCTAssertEqual(clear?.isUnambiguous, true)
+
+        let crowded = query.suggestion(from: [point("Bakery", metersNorth: 25), point("Trattoria", metersNorth: 10)])
+        XCTAssertEqual(crowded?.pointOfInterest.name, "Trattoria")
+        XCTAssertEqual(crowded?.isUnambiguous, false)
+    }
+
+    func testResultsArePersistedAndEmptyResultsExpireSooner() async {
+        let fileURL = URL.temporaryDirectory.appending(path: "poi-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let cafe = point("Cafe", metersNorth: 10)
+        let here = CLLocationCoordinate2D(latitude: 53.55, longitude: 9.99)
+        let empty = CLLocationCoordinate2D(latitude: 54, longitude: 9.99)
+        let first = NearbyPointOfInterestLookup(fileURL: fileURL, requestInterval: 0, now: { [now] in now }) {
+            $0.latitude < 53.9 ? [cafe] : []
+        }
+        _ = await first.pointsOfInterest(near: here)
+        _ = await first.pointsOfInterest(near: empty)
+
+        // A failing search only answers from what the first instance persisted.
+        func offline(after interval: TimeInterval) -> NearbyPointOfInterestLookup {
+            let date = now.addingTimeInterval(interval)
+            return NearbyPointOfInterestLookup(fileURL: fileURL, requestInterval: 0, now: { date }) { _ in nil }
+        }
+        let soon = offline(after: 60)
+        var points = await soon.pointsOfInterest(near: here)
+        XCTAssertEqual(points, [cafe])
+        points = await soon.pointsOfInterest(near: empty)
+        XCTAssertEqual(points, [])
+
+        let later = offline(after: NearbyPointOfInterestLookup.emptyResultLifetime + 1)
+        points = await later.pointsOfInterest(near: here)
+        XCTAssertEqual(points, [cafe])
+        points = await later.pointsOfInterest(near: empty)
+        XCTAssertNil(points)
+    }
+
+    func testFailuresAreNotCachedAndCacheIsBounded() async {
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let lookup = NearbyPointOfInterestLookup(fileURL: nil, maximumAreas: 1, requestInterval: 0) { _ in
+            calls.withLock { $0 += 1; return $0 == 1 ? nil : [] }
+        }
+        let first = CLLocationCoordinate2D(latitude: 50, longitude: 10)
+        let second = CLLocationCoordinate2D(latitude: 51, longitude: 10)
+        var points = await lookup.pointsOfInterest(near: first)
+        XCTAssertNil(points)
+        points = await lookup.pointsOfInterest(near: first)
+        XCTAssertEqual(points, [])
+        _ = await lookup.pointsOfInterest(near: first)
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+        _ = await lookup.pointsOfInterest(near: second)
+        _ = await lookup.pointsOfInterest(near: first)
+        XCTAssertEqual(calls.withLock { $0 }, 4)
     }
 }

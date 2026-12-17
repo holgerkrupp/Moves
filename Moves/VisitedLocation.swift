@@ -131,6 +131,218 @@ actor CLGeocoderPlaceNameResolver: PlaceNameResolver {
     }
 }
 
+/// A point of interest from Apple Maps. Derived presentation data only: it is
+/// cached on this device and never stored on a visit.
+struct NearbyPointOfInterest: Codable, Sendable, Hashable, Identifiable {
+    let name: String
+    let categoryRawValue: String?
+    let latitude: Double
+    let longitude: Double
+
+    var id: String { "\(name)|\(latitude)|\(longitude)" }
+
+    func distance(from coordinate: CLLocationCoordinate2D) -> CLLocationDistance {
+        CLLocation(latitude: latitude, longitude: longitude).distance(
+            from: CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        )
+    }
+
+    var symbolName: String {
+        guard let categoryRawValue else { return "mappin.and.ellipse" }
+        switch MKPointOfInterestCategory(rawValue: categoryRawValue) {
+        case .restaurant: return "fork.knife"
+        case .cafe, .bakery: return "cup.and.saucer.fill"
+        case .brewery, .winery, .nightlife, .distillery: return "wineglass.fill"
+        case .foodMarket, .store: return "bag.fill"
+        case .hotel: return "bed.double.fill"
+        case .park, .nationalPark, .campground, .hiking: return "tree.fill"
+        case .beach: return "beach.umbrella.fill"
+        case .museum, .castle, .fortress, .landmark, .nationalMonument: return "building.columns.fill"
+        case .theater, .movieTheater, .musicVenue: return "theatermasks.fill"
+        case .library, .school, .university: return "book.fill"
+        case .hospital, .pharmacy: return "cross.case.fill"
+        case .fitnessCenter, .stadium: return "figure.run"
+        case .gasStation: return "fuelpump.fill"
+        case .airport: return "airplane"
+        default: return "mappin.and.ellipse"
+        }
+    }
+}
+
+/// What a timeline row may say about the surroundings of a stay.
+struct StayPointOfInterestSuggestion: Equatable, Sendable {
+    let pointOfInterest: NearbyPointOfInterest
+    /// False when several places are plausible; the row then says "Near …".
+    let isUnambiguous: Bool
+}
+
+/// The coordinates of a stay that is eligible for a point-of-interest lookup.
+struct StayPointOfInterestQuery: Hashable, Sendable {
+    static let minimumStay: TimeInterval = 10 * 60
+    static let maximumAccuracy: CLLocationAccuracy = 200
+
+    let latitude: Double
+    let longitude: Double
+    let accuracy: CLLocationAccuracy
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    /// Nil for short stays, named visits and anything at a Regular Place, so
+    /// those coordinates are never sent to Apple Maps.
+    init?(place: TimelinePlaceSnapshot, regularPlaces: [RegularPlaceDefinitionDTO], now: Date = .now) {
+        guard (place.departureDate ?? now).timeIntervalSince(place.arrivalDate) >= Self.minimumStay,
+              (place.userLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              place.regularPlaceID == nil,
+              (place.regularPlaceName ?? "").isEmpty,
+              CLLocationCoordinate2DIsValid(place.coordinate),
+              place.horizontalAccuracy.isFinite,
+              place.horizontalAccuracy <= Self.maximumAccuracy else { return nil }
+        let accuracy = max(place.horizontalAccuracy, 0)
+        let location = CLLocation(latitude: place.latitude, longitude: place.longitude)
+        guard !regularPlaces.contains(where: {
+            location.distance(from: CLLocation(latitude: $0.latitude, longitude: $0.longitude))
+                <= max($0.radiusMeters, 0) + accuracy
+        }) else { return nil }
+        latitude = place.latitude
+        longitude = place.longitude
+        self.accuracy = accuracy
+    }
+
+    func suggestion(from candidates: [NearbyPointOfInterest]) -> StayPointOfInterestSuggestion? {
+        let radius = min(120, max(60, accuracy + 30))
+        let ranked = candidates
+            .map { (point: $0, distance: $0.distance(from: coordinate)) }
+            .filter { $0.distance <= radius }
+            .sorted { $0.distance < $1.distance }
+        guard let nearest = ranked.first else { return nil }
+        let runnerUp = ranked.first { $0.point.name != nearest.point.name }
+        let isUnambiguous = nearest.distance <= 50
+            && runnerUp.map { $0.distance - nearest.distance >= 35 } ?? true
+        return StayPointOfInterestSuggestion(pointOfInterest: nearest.point, isUnambiguous: isUnambiguous)
+    }
+}
+
+/// Throttled Apple Maps point-of-interest lookups with a bounded, device-local cache.
+actor NearbyPointOfInterestLookup {
+    /// An empty array is a completed lookup without results, nil a failed one.
+    typealias Search = @Sendable (CLLocationCoordinate2D) async -> [NearbyPointOfInterest]?
+
+    static let shared = NearbyPointOfInterestLookup(
+        fileURL: URL.cachesDirectory.appending(path: "NearbyPointsOfInterest.json")
+    )
+
+    static let searchRadius: CLLocationDistance = 250
+    static let resultLifetime: TimeInterval = 90 * 24 * 60 * 60
+    static let emptyResultLifetime: TimeInterval = 7 * 24 * 60 * 60
+    private static let maximumPointsPerArea = 25
+
+    private struct Entry: Codable {
+        let fetchedAt: Date
+        let points: [NearbyPointOfInterest]
+    }
+
+    private let search: Search
+    private let now: @Sendable () -> Date
+    private let fileURL: URL?
+    private let maximumAreas: Int
+    private let requestInterval: TimeInterval
+    private var cache: [String: Entry]?
+    private var lastRequest = Date.distantPast
+
+    init(
+        fileURL: URL?,
+        maximumAreas: Int = 500,
+        requestInterval: TimeInterval = 1.5,
+        now: @escaping @Sendable () -> Date = { .now },
+        search: @escaping Search = { await NearbyPointOfInterestLookup.mapKitSearch(near: $0) }
+    ) {
+        self.fileURL = fileURL
+        self.maximumAreas = maximumAreas
+        self.requestInterval = requestInterval
+        self.now = now
+        self.search = search
+    }
+
+    /// Points of interest around `coordinate`, or nil if they could not be looked up.
+    func pointsOfInterest(near coordinate: CLLocationCoordinate2D) async -> [NearbyPointOfInterest]? {
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return nil }
+        let key = String(format: "%.4f|%.4f", coordinate.latitude, coordinate.longitude)
+        while true {
+            if let cached = cachedPoints(for: key) { return cached }
+            let wait = requestInterval - now().timeIntervalSince(lastRequest)
+            guard wait > 0 else { break }
+            // Cancelled callers (scrolled-away rows) leave without using a slot.
+            do { try await Task.sleep(for: .seconds(min(wait, requestInterval))) } catch { return nil }
+        }
+        guard !Task.isCancelled else { return nil }
+        lastRequest = now()
+        guard let found = await search(coordinate) else { return nil }
+        let points = Array(
+            found.sorted { $0.distance(from: coordinate) < $1.distance(from: coordinate) }
+                .prefix(Self.maximumPointsPerArea)
+        )
+        store(points, for: key)
+        return points
+    }
+
+    private func cachedPoints(for key: String) -> [NearbyPointOfInterest]? {
+        if cache == nil {
+            cache = fileURL
+                .flatMap { try? Data(contentsOf: $0) }
+                .flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+        }
+        guard let entry = cache?[key] else { return nil }
+        let lifetime = entry.points.isEmpty ? Self.emptyResultLifetime : Self.resultLifetime
+        guard now().timeIntervalSince(entry.fetchedAt) < lifetime else {
+            cache?[key] = nil
+            return nil
+        }
+        return entry.points
+    }
+
+    private func store(_ points: [NearbyPointOfInterest], for key: String) {
+        var entries = cache ?? [:]
+        entries[key] = Entry(fetchedAt: now(), points: points)
+        while entries.count > maximumAreas,
+              let oldest = entries.min(by: { $0.value.fetchedAt < $1.value.fetchedAt }) {
+            entries[oldest.key] = nil
+        }
+        cache = entries
+        if let fileURL, let data = try? JSONEncoder().encode(entries) {
+            // Only a cache: if the write fails, the area is looked up again later.
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    @MainActor
+    static func mapKitSearch(near coordinate: CLLocationCoordinate2D) async -> [NearbyPointOfInterest]? {
+        let request = MKLocalPointsOfInterestRequest(center: coordinate, radius: searchRadius)
+        request.pointOfInterestFilter = MKPointOfInterestFilter(
+            excluding: [.atm, .evCharger, .mailbox, .parking, .publicTransport, .restroom]
+        )
+        do {
+            let items = try await MKLocalSearch(request: request).start().mapItems
+            return items.compactMap { item in
+                guard let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty else { return nil }
+                return NearbyPointOfInterest(
+                    name: name,
+                    categoryRawValue: item.pointOfInterestCategory?.rawValue,
+                    latitude: item.location.coordinate.latitude,
+                    longitude: item.location.coordinate.longitude
+                )
+            }
+        } catch let error as MKError where error.code == .placemarkNotFound {
+            // MapKit reports a completed search without results this way.
+            return []
+        } catch {
+            return nil
+        }
+    }
+}
+
 enum TransportMode: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case stationary
     case walking
