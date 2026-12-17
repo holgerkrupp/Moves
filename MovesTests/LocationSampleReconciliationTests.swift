@@ -1055,6 +1055,74 @@ enum SanitizedSparseJourneyFixture {
 }
 
 
+final class TransportSpeedPlausibilityTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    /// Accurate fixes every 30 s along a meridian, moving at `speed` m/s.
+    private func track(speed: Double, count: Int = 21) -> [CLLocation] {
+        (0..<count).map { index in
+            fix(seconds: Double(index) * 30, meters: Double(index) * 30 * speed, speed: speed)
+        }
+    }
+
+    private func fix(seconds: Double, meters: Double, speed: Double, accuracy: Double = 15) -> CLLocation {
+        CLLocation(coordinate: CLLocationCoordinate2D(latitude: 50 + meters / 111_320, longitude: 10),
+                   altitude: 0, horizontalAccuracy: accuracy, verticalAccuracy: -1, course: -1,
+                   speed: speed, timestamp: start.addingTimeInterval(seconds))
+    }
+
+    private func resolve(_ locations: [CLLocation], motion: [(TransportMode, Double, Double)]) -> TransportEvidenceResolver.Decision {
+        TransportEvidenceResolver.resolve(
+            motion: motion.map {
+                MotionActivityInterval(startDate: start.addingTimeInterval($0.1), endDate: start.addingTimeInterval($0.2),
+                                       mode: $0.0, confidence: 3)
+            },
+            locations: locations, start: start, end: start.addingTimeInterval(600))
+    }
+
+    func testWalkingLabelAtDrivingSpeedFallsBackToSupportedAutomotive() {
+        let decision = resolve(track(speed: 14), motion: [(.walking, 0, 450), (.automotive, 450, 600)])
+        XCTAssertEqual(decision.mode, .automotive)
+        XCTAssertEqual(decision.source, .speedPlausibility)
+    }
+
+    func testRunningLabelWithoutVehicleMotionUsesGPS() {
+        let decision = resolve(track(speed: 20), motion: [(.running, 0, 600)])
+        XCTAssertEqual(decision.mode, .automotive)
+        XCTAssertTrue(decision.exceedsHumanSpeed)
+    }
+
+    func testFastWalkingLabelFallsBackToSupportedCycling() {
+        let decision = resolve(track(speed: 9), motion: [(.walking, 0, 450), (.cycling, 450, 600)])
+        XCTAssertEqual(decision.mode, .cycling)
+    }
+
+    func testRealWalkAndRunKeepTheirLabels() {
+        XCTAssertEqual(resolve(track(speed: 1.4), motion: [(.walking, 0, 600)]).mode, .walking)
+        XCTAssertEqual(resolve(track(speed: 4.5), motion: [(.running, 0, 600)]).mode, .running)
+    }
+
+    func testSingleOutlierFixDoesNotOverrideWalking() {
+        var locations = track(speed: 1.4)
+        locations[10] = fix(seconds: 300, meters: 6_000, speed: 60)
+        XCTAssertEqual(resolve(locations, motion: [(.walking, 0, 600)]).mode, .walking)
+    }
+
+    func testCoarseFixesAndShortSprintsDoNotOverrideWalking() {
+        let coarse = track(speed: 14).map {
+            CLLocation(coordinate: $0.coordinate, altitude: 0, horizontalAccuracy: 180,
+                       verticalAccuracy: -1, course: -1, speed: -1, timestamp: $0.timestamp)
+        }
+        XCTAssertFalse(resolve(coarse, motion: [(.walking, 0, 600)]).exceedsHumanSpeed)
+        XCTAssertNil(TransportEvidenceResolver.sustainedSpeedBeyondHumanRange(
+            track(speed: 9, count: 4), start: start, end: start.addingTimeInterval(600)))
+    }
+
+    func testSupportedCyclingIsUntouched() {
+        XCTAssertEqual(resolve(track(speed: 9), motion: [(.cycling, 0, 600)]).mode, .cycling)
+    }
+}
+
 /// A real significant-change day (2026-12-11): home overnight, a drive to a
 /// supermarket at 10:40, a stay there, and a drive home at 11:25.
 final class SparseSignificantChangeDayTests: XCTestCase {

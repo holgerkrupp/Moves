@@ -59,6 +59,8 @@ A visit the system left open is closed at the start of a following trip when a
 same-device fix at that place supports it. It is shown as an approximate stay
 until the system reports the real departure. Sparse or stopped location fixes
 and step counts do not override well-supported motion activity such as cycling.
+A trip is not labelled walking or running when accurate fixes show sustained
+movement beyond about 25 km/h over at least a kilometre.
 
 ## Motion history
 

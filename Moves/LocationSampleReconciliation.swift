@@ -146,11 +146,13 @@ enum MotionEvidenceCodec {
 /// `AutomaticPlaneResolver` remains the sole plane decision-maker.
 enum TransportEvidenceResolver {
     struct Decision: Sendable, Equatable {
-        enum Source: String, Sendable { case motion, gps, sustainedWalkingCorrection, insufficient }
+        enum Source: String, Sendable { case motion, gps, sustainedWalkingCorrection, speedPlausibility, insufficient }
         let mode: TransportMode
         let source: Source
         let motionCoverage: Double   // fraction of the leg with a positive (non-unknown) motion label
         let excludedSpeedCount: Int  // speeds not treated as movement samples
+        /// Motion called the leg walking or running, but the fixes rule that out.
+        var exceedsHumanSpeed = false
     }
 
     private static let minimumDistanceForNonStationaryOverride: CLLocationDistance = 450
@@ -227,6 +229,17 @@ enum TransportEvidenceResolver {
             mode = .unknown
         }
 
+        var exceedsHumanSpeed = false
+        if source == .motion, mode == .walking || mode == .running,
+           let speed = sustainedSpeedBeyondHumanRange(locations, start: start, end: end) {
+            // Core Motion can keep reporting steps or a walk aboard a vehicle.
+            exceedsHumanSpeed = true
+            source = .speedPlausibility
+            mode = ranked.first {
+                ($0 == .automotive || ($0 == .cycling && speed <= 14)) && reliable[$0, default: 0] >= 60
+            } ?? ([.cycling, .automotive, .train, .plane].contains(gps) ? gps : .unknown)
+        }
+
         let refined = refinedLongDistanceCandidate(for: mode, fallback: gps, locations: movement)
         if refined != mode {
             mode = refined
@@ -234,7 +247,40 @@ enum TransportEvidenceResolver {
         }
         return Decision(mode: mode, source: mode == .unknown ? .insufficient : source,
                         motionCoverage: min(covered / duration, 1),
-                        excludedSpeedCount: locations.count - speeds.count)
+                        excludedSpeedCount: locations.count - speeds.count,
+                        exceedsHumanSpeed: exceedsHumanSpeed)
+    }
+
+    /// Net speed of the fastest stretch of consecutive accurate fixes that is
+    /// beyond walking or running: at least 7 m/s (25 km/h) after subtracting
+    /// position uncertainty, for 90 s and 1 km, over two or more hops. Boundary
+    /// fixes are ignored because their leg times may be inferred, and a single
+    /// stray fix cannot qualify because it has no net displacement.
+    static func sustainedSpeedBeyondHumanRange(_ locations: [CLLocation], start: Date, end: Date) -> Double? {
+        let minimumSpeed = 7.0
+        func separation(_ a: CLLocation, _ b: CLLocation) -> CLLocationDistance {
+            max(0, a.distance(from: b) - a.horizontalAccuracy - b.horizontalAccuracy)
+        }
+        var fixes: [CLLocation] = []
+        for fix in locations.sorted(by: { $0.timestamp < $1.timestamp })
+        where fix.horizontalAccuracy >= 0 && fix.horizontalAccuracy <= 100
+            && fix.timestamp > start.addingTimeInterval(1) && fix.timestamp < end.addingTimeInterval(-1) {
+            // Very short hops are dominated by jitter.
+            if let previous = fixes.last, fix.timestamp.timeIntervalSince(previous.timestamp) < 15 { continue }
+            fixes.append(fix)
+        }
+        var best: Double?
+        var runStart = 0
+        for index in fixes.indices.dropFirst() {
+            let previous = fixes[index - 1], fix = fixes[index]
+            let hop = separation(previous, fix) / fix.timestamp.timeIntervalSince(previous.timestamp)
+            guard hop >= minimumSpeed, hop <= 400 else { runStart = index; continue }
+            let elapsed = fix.timestamp.timeIntervalSince(fixes[runStart].timestamp)
+            let net = separation(fixes[runStart], fix)
+            guard index - runStart >= 2, elapsed >= 90, net >= 1_000, net / elapsed >= minimumSpeed else { continue }
+            best = max(best ?? 0, net / elapsed)
+        }
+        return best
     }
 
     /// Every fix stays as geometry, timed inside the leg. Only speeds captured
@@ -962,7 +1008,7 @@ final class LocationSampleReconciliation {
             let duration = window.endDate.timeIntervalSince(window.startDate)
             let distance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
             let resolved: TransportMode
-            if mode == .unknown, let steps, steps >= 50, duration > 0,
+            if mode == .unknown, let steps, steps >= 50, duration > 0, decision?.exceedsHumanSpeed != true,
                distance / duration < 2.8, distance / duration > 0.3 {
                 resolved = .walking
             } else { resolved = mode == .stationary ? .unknown : mode }
