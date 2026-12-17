@@ -579,6 +579,17 @@ final class NearbyPointOfInterestTests: XCTestCase {
         XCTAssertEqual(crowded?.isUnambiguous, false)
     }
 
+    func testClosestListIsSortedDeduplicatedAndLimited() {
+        let here = CLLocationCoordinate2D(latitude: 53.55, longitude: 9.99)
+        let points = [point("Cinema", metersNorth: 90), point("Cafe", metersNorth: 60),
+                      point("Bakery", metersNorth: 30), point("Cafe", metersNorth: 15)]
+        XCTAssertEqual(NearbyPointOfInterest.closest(points, to: here).map(\.name), ["Cafe", "Bakery", "Cinema"])
+        XCTAssertEqual(NearbyPointOfInterest.closest(points, to: here, limit: 2).map(\.name), ["Cafe", "Bakery"])
+        let restaurant = NearbyPointOfInterest(name: "X", categoryRawValue: "MKPOICategoryFoodMarket",
+                                               latitude: 0, longitude: 0)
+        XCTAssertEqual(restaurant.categoryTitle, "Food Market")
+    }
+
     func testResultsArePersistedAndEmptyResultsExpireSooner() async {
         let fileURL = URL.temporaryDirectory.appending(path: "poi-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: fileURL) }

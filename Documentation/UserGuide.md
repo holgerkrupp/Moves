@@ -63,6 +63,12 @@ device (empty answers for a week; failed lookups not at all). Visits with your
 own label and stays at or next to a Regular Place are not looked up. The
 suggestion is display only and does not change the visit.
 
+Place details have a Nearby places list with the closest points of interest
+(name, category, distance). Opening it sends the visit's coordinates to Apple
+Maps unless the answer is already cached; this includes labelled visits and
+Regular Places, since the lookup is requested explicitly. Tapping a place sets
+it as that visit's label through the normal label editing.
+
 ## Inferred departures and transport evidence
 
 A visit the system left open is closed at the start of a following trip when a

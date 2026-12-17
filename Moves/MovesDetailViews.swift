@@ -200,6 +200,17 @@ struct PlaceMapDetailView: View {
                 .buttonStyle(.bordered)
                 .accessibilityHint("Browse other visits to this place")
 
+                NavigationLink {
+                    NearbyPlacesView(coordinate: place.coordinate) { name in
+                        draftLabel = name
+                        saveLabel()
+                    }
+                } label: {
+                    Label("Nearby places", systemImage: "building.2")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityHint("Name this visit after a place from Apple Maps")
+
                 HStack(spacing: 8) {
                     QuickLabelButton(label: "Home") {
                         draftLabel = "Home"
@@ -321,6 +332,94 @@ struct PlaceMapDetailView: View {
             modelContext.rollback()
             deleteErrorMessage = error.localizedDescription
             isShowingDeleteError = true
+        }
+    }
+}
+
+/// Looks up points of interest only once the user opens this list.
+private struct NearbyPlacesView: View {
+    @Environment(\.dismiss) private var dismiss
+    let coordinate: CLLocationCoordinate2D
+    let onSelect: (String) -> Void
+
+    @State private var points: [NearbyPointOfInterest]?
+    @State private var didFail = false
+    @State private var attempt = 0
+
+    var body: some View {
+        List {
+            if let points, !points.isEmpty {
+                Section {
+                    ForEach(points) { point in
+                        Button {
+                            onSelect(point.name)
+                            dismiss()
+                        } label: {
+                            NearbyPlaceRow(point: point, distance: point.distance(from: coordinate))
+                        }
+                    }
+                } footer: {
+                    Text("Tap a place to use it as this visit’s label. Places are provided by Apple Maps.")
+                }
+            }
+        }
+        .overlay {
+            if didFail {
+                ContentUnavailableView {
+                    Label("Couldn’t Load Places", systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text("Apple Maps could not be reached. Try again later.")
+                } actions: {
+                    Button("Retry") { attempt += 1 }
+                }
+            } else if let points {
+                if points.isEmpty {
+                    ContentUnavailableView("No Places Nearby", systemImage: "mappin.slash")
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .navigationTitle("Nearby places")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: attempt) {
+            didFail = false
+            let found = await NearbyPointOfInterestLookup.shared.pointsOfInterest(near: coordinate)
+            guard !Task.isCancelled else { return }
+            if let found {
+                points = NearbyPointOfInterest.closest(found, to: coordinate)
+            } else {
+                didFail = true
+            }
+        }
+    }
+}
+
+private struct NearbyPlaceRow: View {
+    let point: NearbyPointOfInterest
+    let distance: CLLocationDistance
+
+    var body: some View {
+        HStack {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(point.name)
+                        .foregroundStyle(Color.primary)
+                    if let category = point.categoryTitle {
+                        Text(category)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } icon: {
+                Image(systemName: point.symbolName)
+                    .accessibilityHidden(true)
+            }
+            Spacer(minLength: 8)
+            Text(Measurement(value: distance, unit: UnitLength.meters),
+                 format: .measurement(width: .abbreviated, usage: .road))
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

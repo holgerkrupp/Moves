@@ -147,6 +147,28 @@ struct NearbyPointOfInterest: Codable, Sendable, Hashable, Identifiable {
         )
     }
 
+    /// The closest points for a pick list, one entry per name.
+    static func closest(
+        _ points: [NearbyPointOfInterest],
+        to coordinate: CLLocationCoordinate2D,
+        limit: Int = 10
+    ) -> [NearbyPointOfInterest] {
+        var names = Set<String>()
+        return Array(
+            points.sorted { $0.distance(from: coordinate) < $1.distance(from: coordinate) }
+                .filter { names.insert($0.name).inserted }
+                .prefix(limit)
+        )
+    }
+
+    var categoryTitle: String? {
+        guard let categoryRawValue else { return nil }
+        let words = categoryRawValue
+            .replacing("MKPOICategory", with: "")
+            .replacing(/([a-z])([A-Z])/) { "\($0.1) \($0.2)" }
+        return words.isEmpty ? nil : words
+    }
+
     var symbolName: String {
         guard let categoryRawValue else { return "mappin.and.ellipse" }
         switch MKPointOfInterestCategory(rawValue: categoryRawValue) {
