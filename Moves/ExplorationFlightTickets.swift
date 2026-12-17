@@ -105,10 +105,10 @@ struct ExplorationFlightTicketDebugView: View {
                 ExplorationFlightTicketCard(ticket: ticket)
                     .padding()
             } else {
-                ProgressView("Preparing ticket…")
+                ProgressView(String("Preparing ticket…"))
             }
         }
-        .navigationTitle("Flight Ticket")
+        .navigationTitle(String("Flight Ticket"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -153,7 +153,7 @@ private struct ExplorationFlightTicketCard: View {
         let ink = Color(red: recipe.inkRed, green: recipe.inkGreen, blue: recipe.inkBlue)
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Label("Moves Flight Keepsake", systemImage: "airplane")
+                Label(String("Moves Flight Keepsake"), systemImage: "airplane")
                     .font(.headline)
                 Spacer()
                 Text(recipe.decorativeSerial)
@@ -169,7 +169,7 @@ private struct ExplorationFlightTicketCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(metadata.displayName.isEmpty ? "Identified flight" : metadata.displayName)
                         .font(.headline)
-                    Text("Confirmed flight metadata · (metadata.provenance.rawValue)")
+                    Text(verbatim: "Confirmed flight metadata · (metadata.provenance.rawValue)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -183,7 +183,7 @@ private struct ExplorationFlightTicketCard: View {
             if let distance = ticket.facts.distanceMeters {
                 detail("Recorded distance", Measurement(value: max(distance, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))
             }
-            Text("Decorative keepsake — not a boarding pass. No airline, airport, booking, gate, seat, barcode, or passenger data was invented.")
+            Text(verbatim: "Decorative keepsake — not a boarding pass. No airline, airport, booking, gate, seat, barcode, or passenger data was invented.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

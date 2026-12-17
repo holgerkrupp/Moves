@@ -37,14 +37,14 @@ struct ExplorationPreparationDebugView: View {
 
     var body: some View {
         List {
-            Section("Preparation") {
-                Toggle("Enable hidden preparation", isOn: $preparationIsEnabled)
+            Section(String("Preparation")) {
+                Toggle(String("Enable hidden preparation"), isOn: $preparationIsEnabled)
                     .onChange(of: preparationIsEnabled) { _, enabled in
                         if enabled {
                             ExplorationPreparationBackgroundTask.schedule()
                         }
                     }
-                Text("This switch is DEBUG-only. It enables bounded background preparation for testing and never exposes Exploration navigation in a release build.")
+                Text(verbatim: "This switch is DEBUG-only. It enables bounded background preparation for testing and never exposes Exploration navigation in a release build.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -54,7 +54,7 @@ struct ExplorationPreparationDebugView: View {
                     }
                 } label: {
                     Label(
-                        isRunningSlice ? "Running preparation slice…" : "Run one preparation slice",
+                        isRunningSlice ? String("Running preparation slice…") : String("Run one preparation slice"),
                         systemImage: "play.fill"
                     )
                 }
@@ -63,7 +63,7 @@ struct ExplorationPreparationDebugView: View {
                 Button {
                     startCatchUp()
                 } label: {
-                    Label(isRunningCatchUp ? "Catch-up running…" : "Prepare historical map now", systemImage: "bolt.fill")
+                    Label(isRunningCatchUp ? String("Catch-up running…") : String("Prepare historical map now"), systemImage: "bolt.fill")
                 }
                 .disabled(isRunningSlice || isRunningCatchUp || isResetting || isRebuildingCache)
 
@@ -71,11 +71,11 @@ struct ExplorationPreparationDebugView: View {
                     Button(role: .cancel) {
                         catchUpTask?.cancel()
                     } label: {
-                        Label("Stop catch-up", systemImage: "stop.fill")
+                        Label(String("Stop catch-up"), systemImage: "stop.fill")
                     }
                 }
 
-                Text("Processes at most one bounded DayTimeline work unit. This does not enable automatic background scheduling.")
+                Text(verbatim: "Processes at most one bounded DayTimeline work unit. This does not enable automatic background scheduling.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -92,7 +92,7 @@ struct ExplorationPreparationDebugView: View {
 
                     if let fraction = statistics.progressFraction {
                         ProgressView(value: fraction)
-                            .accessibilityLabel("Preparation progress")
+                            .accessibilityLabel(String("Preparation progress"))
                             .accessibilityValue(processedText(for: statistics))
                     }
 
@@ -112,11 +112,11 @@ struct ExplorationPreparationDebugView: View {
                         }
                         ForEach(queueSnapshot.recentFailures, id: \.id) { item in
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Last failure · \(item.dayKey) · \(item.lane.title) · attempt \(item.attempts)")
+                                Text(verbatim: "Last failure · \(item.dayKey) · \(item.lane.title) · attempt \(item.attempts)")
                                 Text(item.lastError ?? "Unknown error")
                                     .foregroundStyle(.secondary)
                                 if let retry = item.nextEligibleAt {
-                                    Text("Retry eligible \(retry.formatted(date: .abbreviated, time: .shortened))")
+                                    Text(verbatim: "Retry eligible \(retry.formatted(date: .abbreviated, time: .shortened))")
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -124,17 +124,17 @@ struct ExplorationPreparationDebugView: View {
                         }
                     }
                 } else {
-                    Text("No preparation checkpoint has been written yet.")
+                    Text(verbatim: "No preparation checkpoint has been written yet.")
                         .foregroundStyle(.secondary)
                 }
             }
 
-            Section("Background scheduler") {
+            Section(String("Background scheduler")) {
                 let defaults = UserDefaults.standard
                 Button {
                     copyDiagnosticReport()
                 } label: {
-                    Label(diagnosticCopied ? "Diagnostic report copied" : "Copy sanitized diagnostic report", systemImage: "doc.on.doc")
+                    Label(diagnosticCopied ? String("Diagnostic report copied") : String("Copy sanitized diagnostic report"), systemImage: "doc.on.doc")
                 }
                 if let data = defaults.data(forKey: "Moves.exploration.preparation.lastStage"),
                    let event = try? JSONDecoder().decode(ExplorationStageDebugRecord.self, from: data) {
@@ -197,7 +197,7 @@ struct ExplorationPreparationDebugView: View {
 #endif
             }
 
-            Section("Projection") {
+            Section(String("Projection")) {
                 if let statistics {
                     if let startedAt = statistics.checkpoint.startedAt {
                         debugRow("Started", startedAt.formatted(date: .abbreviated, time: .shortened))
@@ -217,16 +217,16 @@ struct ExplorationPreparationDebugView: View {
                     } else if statistics.remainingDayCount == 0, statistics.checkpoint.totalDayCount != nil {
                         debugRow("Projected finish", "Complete")
                     } else {
-                        Text("A finish projection appears after the first completed day.")
+                        Text(verbatim: "A finish projection appears after the first completed day.")
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Text("The projection starts when the first preparation slice runs.")
+                    Text(verbatim: "The projection starts when the first preparation slice runs.")
                         .foregroundStyle(.secondary)
                 }
             }
 
-            Section("Checkpoint") {
+            Section(String("Checkpoint")) {
                 if let statistics {
                     debugRow("Prepared shards", statistics.checkpoint.preparedShardCount.formatted())
                     debugRow("Last update", statistics.checkpoint.updatedAt.formatted(date: .abbreviated, time: .standard))
@@ -239,12 +239,12 @@ struct ExplorationPreparationDebugView: View {
                 }
             }
 
-            Section("Danger zone") {
+            Section(String("Danger zone")) {
                 Button {
                     Task { await rebuildCache() }
                 } label: {
                     Label(
-                        isRebuildingCache ? "Rebuilding cache…" : "Rebuild merged cache",
+                        isRebuildingCache ? String("Rebuilding cache…") : String("Rebuild merged cache"),
                         systemImage: "arrow.triangle.2.circlepath"
                     )
                 }
@@ -254,23 +254,23 @@ struct ExplorationPreparationDebugView: View {
                     isConfirmingReset = true
                 } label: {
                     Label(
-                        isResetting ? "Deleting…" : "Delete all preparation data",
+                        isResetting ? String("Deleting…") : String("Delete all preparation data"),
                         systemImage: "trash"
                     )
                 }
                 .disabled(isResetting || isRunningSlice || isRunningCatchUp)
 
-                Text("Deletes source shards, the merged cache, and the preparation checkpoint. Moves history is not deleted.")
+                Text(verbatim: "Deletes source shards, the merged cache, and the preparation checkpoint. Moves history is not deleted.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Fog import testing") {
+            Section(String("Fog import testing")) {
                 Button {
                     isShowingFogImporter = true
                 } label: {
                     Label(
-                        isImportingFog ? "Importing Fog data…" : "Import Fog of the World data…",
+                        isImportingFog ? String("Importing Fog data…") : String("Import Fog of the World data…"),
                         systemImage: "square.and.arrow.down"
                     )
                 }
@@ -286,19 +286,19 @@ struct ExplorationPreparationDebugView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text("Imports revealed bitmap coverage only. It does not create routes, visits, dates, or trips.")
+                Text(verbatim: "Imports revealed bitmap coverage only. It does not create routes, visits, dates, or trips.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Fog export testing") {
-                Toggle("Include flight layer", isOn: $includeFlightsInFogExport)
+            Section(String("Fog export testing")) {
+                Toggle(String("Include flight layer"), isOn: $includeFlightsInFogExport)
 
                 Button {
                     exportFogData(asFWSS: false)
                 } label: {
                     Label(
-                        isExportingFog ? "Preparing Fog export…" : "Export Fog Sync archive…",
+                        isExportingFog ? String("Preparing Fog export…") : String("Export Fog Sync archive…"),
                         systemImage: "square.and.arrow.up"
                     )
                 }
@@ -308,18 +308,18 @@ struct ExplorationPreparationDebugView: View {
                     exportFogData(asFWSS: true)
                 } label: {
                     Label(
-                        isExportingFog ? "Preparing Fog export…" : "Export Fog FWSS snapshot…",
+                        isExportingFog ? String("Preparing Fog export…") : String("Export Fog FWSS snapshot…"),
                         systemImage: "archivebox"
                     )
                 }
                 .disabled(isExportingFog)
 
-                Text("Exports canonical blocks directly into Fog-compatible Sync or FWSS structures. Moves provenance and dates are not included; FWSS metadata is generated from the exported coverage.")
+                Text(verbatim: "Exports canonical blocks directly into Fog-compatible Sync or FWSS structures. Moves provenance and dates are not included; FWSS metadata is generated from the exported coverage.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("Exploration Prep")
+        .navigationTitle(String("Exploration Prep"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -327,18 +327,18 @@ struct ExplorationPreparationDebugView: View {
             await refreshLoop()
         }
         .confirmationDialog(
-            "Delete all Exploration preparation data?",
+            String("Delete all Exploration preparation data?"),
             isPresented: $isConfirmingReset,
             titleVisibility: .visible
         ) {
-            Button("Delete All", role: .destructive) {
+            Button(String("Delete All"), role: .destructive) {
                 Task {
                     await resetAll()
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button(String("Cancel"), role: .cancel) {}
         } message: {
-            Text("This removes all prepared shards, merged blocks, and progress. Your Moves timeline remains untouched.")
+            Text(verbatim: "This removes all prepared shards, merged blocks, and progress. Your Moves timeline remains untouched.")
         }
         .fileImporter(
             isPresented: $isShowingFogImporter,

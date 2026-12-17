@@ -392,11 +392,11 @@ struct ExplorationPreparedMapDebugView: View {
         ZStack(alignment: .bottom) {
             ExplorationFogMapRepresentable(region: initialRegion, includeFlights: includeFlights, satellite: satellite)
             VStack(alignment: .trailing, spacing: 8) {
-                Toggle("Include flights", isOn: $includeFlights)
+                Toggle(String("Include flights"), isOn: $includeFlights)
                     .toggleStyle(.switch)
-                Picker("Map style", selection: $satellite) {
-                    Text("Standard").tag(false)
-                    Text("Satellite").tag(true)
+                Picker(String("Map style"), selection: $satellite) {
+                    Text(verbatim: "Standard").tag(false)
+                    Text(verbatim: "Satellite").tag(true)
                 }
                 .pickerStyle(.segmented)
             }
@@ -416,7 +416,7 @@ struct ExplorationPreparedMapDebugView: View {
                     .allowsHitTesting(false)
             }
         }
-        .navigationTitle("Prepared Fog Map")
+        .navigationTitle(String("Prepared Fog Map"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif

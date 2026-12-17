@@ -1120,60 +1120,60 @@ struct PhotosIntegrationDebugView: View {
                     .foregroundStyle(coordinator.isAuthorized ? .green : .secondary)
 
                 if !coordinator.isAuthorized {
-                    Button("Enable Photos Metadata Access") {
+                    Button(String("Enable Photos Metadata Access")) {
                         coordinator.requestAccess()
                     }
                 }
             } header: {
-                Text("Explicit access")
+                Text(verbatim: "Explicit access")
             } footer: {
-                Text("Moves reads PhotoKit metadata only. It does not download originals, and enabling this debug tool never changes Photos.")
+                Text(verbatim: "Moves reads PhotoKit metadata only. It does not download originals, and enabling this debug tool never changes Photos.")
             }
 
-            Section("Photos → Moves") {
-                Button("Scan Photo Locations") {
+            Section(String("Photos → Moves")) {
+                Button(String("Scan Photo Locations")) {
                     coordinator.scanVisits()
                 }
                 .disabled(!coordinator.isAuthorized || coordinator.isWorking)
 
                 if let visitScan = coordinator.visitScan {
-                    LabeledContent("Assets scanned", value: visitScan.scannedAssetCount.formatted())
-                    LabeledContent("Assets with locations", value: visitScan.locatedAssetCount.formatted())
-                    LabeledContent("Candidate Visits", value: visitScan.candidates.count.formatted())
+                    LabeledContent(String("Assets scanned"), value: visitScan.scannedAssetCount.formatted())
+                    LabeledContent(String("Assets with locations"), value: visitScan.locatedAssetCount.formatted())
+                    LabeledContent(String("Candidate Visits"), value: visitScan.candidates.count.formatted())
 
                     if !visitScan.candidates.isEmpty {
-                        Button("Import Candidate Visits") {
+                        Button(String("Import Candidate Visits")) {
                             coordinator.importVisits(context: modelContext)
                         }
                         .disabled(coordinator.isWorking)
                     }
                 }
 
-                Button("Delete All Photo-Imported Visits", role: .destructive) {
+                Button(String("Delete All Photo-Imported Visits"), role: .destructive) {
                     coordinator.shouldConfirmDeleteImportedVisits = true
                 }
                 .disabled(coordinator.isWorking)
 
-                Text("This deletes visits created by Apple Photos. Existing Moves visits enriched during import are preserved.")
+                Text(verbatim: "This deletes visits created by Apple Photos. Existing Moves visits enriched during import are preserved.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
             if let visitScan = coordinator.visitScan, !visitScan.candidates.isEmpty {
-                Section("Candidate Visit Preview") {
+                Section(String("Candidate Visit Preview")) {
                     ForEach(Array(visitScan.candidates.prefix(100))) { candidate in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text(candidate.startDate.formatted(date: .abbreviated, time: .shortened))
                                     .font(.headline)
                                 Spacer()
-                                Text("\(candidate.assetIDs.count) photos")
+                                Text(verbatim: "\(candidate.assetIDs.count) photos")
                                     .foregroundStyle(.secondary)
                             }
                             Text("\(candidate.latitude, specifier: "%.5f"), \(candidate.longitude, specifier: "%.5f")")
                                 .font(.footnote.monospaced())
                                 .foregroundStyle(.secondary)
-                            Text("\(Int(candidate.duration / 60)) min visit")
+                            Text(verbatim: "\(Int(candidate.duration / 60)) min visit")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -1181,7 +1181,7 @@ struct PhotosIntegrationDebugView: View {
                     }
 
                     if visitScan.candidates.count > 100 {
-                        Text("Showing the first 100 of \(visitScan.candidates.count) candidate visits.")
+                        Text(verbatim: "Showing the first 100 of \(visitScan.candidates.count) candidate visits.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -1189,58 +1189,58 @@ struct PhotosIntegrationDebugView: View {
             }
 
             if let progress = coordinator.visitImportProgress {
-                Section("Importing Visits") {
+                Section(String("Importing Visits")) {
                     ProgressView(value: progress.fractionCompleted)
                     LabeledContent(
-                        "Progress",
+                        String("Progress"),
                         value: "\(progress.completedCount.formatted()) of \(progress.totalCount.formatted())"
                     )
-                    LabeledContent("New visits", value: progress.importedCount.formatted())
-                    LabeledContent("Enriched visits", value: progress.enrichedCount.formatted())
+                    LabeledContent(String("New visits"), value: progress.importedCount.formatted())
+                    LabeledContent(String("Enriched visits"), value: progress.enrichedCount.formatted())
                     if let currentCandidate = progress.currentCandidate {
-                        Text("Next: \(currentCandidate.startDate.formatted(date: .abbreviated, time: .shortened))")
+                        Text(verbatim: "Next: \(currentCandidate.startDate.formatted(date: .abbreviated, time: .shortened))")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            Section("Moves → Photos") {
-                Button("Prepare Location Preview") {
+            Section(String("Moves → Photos")) {
+                Button(String("Prepare Location Preview")) {
                     coordinator.prepareLocationPreview(container: modelContext.container)
                 }
                 .disabled(!coordinator.isAuthorized || coordinator.isWorking)
 
                 if let preview = coordinator.locationPreview {
-                    LabeledContent("Assets scanned", value: preview.scannedAssetCount.formatted())
-                    LabeledContent("Already located", value: preview.alreadyLocatedCount.formatted())
-                    LabeledContent("Proposed locations", value: preview.proposals.count.formatted())
-                    LabeledContent("Skipped / ambiguous", value: preview.skippedCount.formatted())
+                    LabeledContent(String("Assets scanned"), value: preview.scannedAssetCount.formatted())
+                    LabeledContent(String("Already located"), value: preview.alreadyLocatedCount.formatted())
+                    LabeledContent(String("Proposed locations"), value: preview.proposals.count.formatted())
+                    LabeledContent(String("Skipped / ambiguous"), value: preview.skippedCount.formatted())
 
                     ForEach(PhotoLocationConfidence.allCases, id: \.self) { confidence in
                         LabeledContent(confidence.title, value: (preview.confidenceCounts[confidence] ?? 0).formatted())
                     }
 
-                    Toggle("Add written assets to Moves album", isOn: $coordinator.markWrittenAssetsInAlbum)
-                    Button("Review and Write Proposed Locations") {
+                    Toggle(String("Add written assets to Moves album"), isOn: $coordinator.markWrittenAssetsInAlbum)
+                    Button(String("Review and Write Proposed Locations")) {
                         coordinator.shouldConfirmLocationWrite = true
                     }
                     .disabled(preview.proposals.isEmpty || coordinator.isWorking)
                 }
             }
 
-            Section("Audit") {
-                Button("Undo Last Moves Photo Write", role: .destructive) {
+            Section(String("Audit")) {
+                Button(String("Undo Last Moves Photo Write"), role: .destructive) {
                     coordinator.undoLastWrite()
                 }
                 .disabled(coordinator.isWorking)
 
-                Text("Undo only clears locations that still exactly match what Moves wrote. Later edits in Photos are preserved.")
+                Text(verbatim: "Undo only clears locations that still exactly match what Moves wrote. Later edits in Photos are preserved.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("Photos Debug")
+        .navigationTitle(String("Photos Debug"))
         .overlay {
             if coordinator.isWorking {
                 ProgressView()
@@ -1249,28 +1249,28 @@ struct PhotosIntegrationDebugView: View {
             }
         }
         .confirmationDialog(
-            "Write Photo Locations?",
+            String("Write Photo Locations?"),
             isPresented: $coordinator.shouldConfirmLocationWrite,
             titleVisibility: .visible
         ) {
-            Button("Write Proposed Locations") {
+            Button(String("Write Proposed Locations")) {
                 coordinator.writeLocations()
             }
-            Button("Cancel", role: .cancel) {}
+            Button(String("Cancel"), role: .cancel) {}
         } message: {
-            Text("Only photos without existing locations will be changed. The preview will be written in one PhotoKit operation and audited for safe undo.")
+            Text(verbatim: "Only photos without existing locations will be changed. The preview will be written in one PhotoKit operation and audited for safe undo.")
         }
         .confirmationDialog(
-            "Delete Photo-Imported Visits?",
+            String("Delete Photo-Imported Visits?"),
             isPresented: $coordinator.shouldConfirmDeleteImportedVisits,
             titleVisibility: .visible
         ) {
-            Button("Delete All Photo-Imported Visits", role: .destructive) {
+            Button(String("Delete All Photo-Imported Visits"), role: .destructive) {
                 coordinator.deleteAllImportedVisits(context: modelContext)
             }
-            Button("Cancel", role: .cancel) {}
+            Button(String("Cancel"), role: .cancel) {}
         } message: {
-            Text("Only visits created by the Apple Photos importer will be deleted. Existing Moves visits are kept.")
+            Text(verbatim: "Only visits created by the Apple Photos importer will be deleted. Existing Moves visits are kept.")
         }
     }
 }

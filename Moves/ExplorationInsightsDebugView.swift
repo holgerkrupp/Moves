@@ -182,7 +182,7 @@ struct ExplorationInsightsDebugView: View {
     var body: some View {
         List {
             if let snapshot {
-                Section("Exploration statistics") {
+                Section(String("Exploration statistics")) {
                     metric("Revealed cells", snapshot.revealedCells.formatted())
                     metric("Explored area", areaText(snapshot.standardAreaSquareMeters))
                     metric("Flight area (separate)", areaText(snapshot.flightAreaSquareMeters))
@@ -192,7 +192,7 @@ struct ExplorationInsightsDebugView: View {
                     metric("Dated sources", snapshot.datedSourceCount.formatted())
                 }
 
-                Section("Evidence") {
+                Section(String("Evidence")) {
                     ForEach(ExplorationLayer.allCases, id: \.self) { layer in
                         metric(layerName(layer), snapshot.layerCells[layer, default: 0].formatted())
                     }
@@ -204,11 +204,11 @@ struct ExplorationInsightsDebugView: View {
                     }
                 }
 
-                Section("Countries") {
+                Section(String("Countries")) {
                     NavigationLink {
                         ExplorationManualTravelDebugView()
                     } label: {
-                        Label("Edit manual travel evidence", systemImage: "pencil.and.list.clipboard")
+                        Label(String("Edit manual travel evidence"), systemImage: "pencil.and.list.clipboard")
                     }
                     NavigationLink {
                         ExplorationPassportDebugView(stamps: ExplorationPassportBuilder.stamps(
@@ -223,7 +223,7 @@ struct ExplorationInsightsDebugView: View {
                             lastEvidenceDate: snapshot.lastEvidenceDate
                         ))
                     } label: {
-                        Label("Open country passport", systemImage: "book.closed.fill")
+                        Label(String("Open country passport"), systemImage: "book.closed.fill")
                     }
                     NavigationLink {
                         ExplorationCountryMapDebugView(
@@ -232,7 +232,7 @@ struct ExplorationInsightsDebugView: View {
                             countryNames: snapshot.countryNames
                         )
                     } label: {
-                        Label("Open visited-country map", systemImage: "globe.europe.africa.fill")
+                        Label(String("Open visited-country map"), systemImage: "globe.europe.africa.fill")
                     }
                     metric("Countries with evidence", snapshot.countryCellCounts.count.formatted())
                     metric("UN member countries", snapshot.unMemberCountryCount.formatted())
@@ -240,7 +240,7 @@ struct ExplorationInsightsDebugView: View {
                     metric("Regions with evidence", snapshot.regionCellCounts.count.formatted())
                     metric("Manual travel records", snapshot.manualTravelEvidenceCount.formatted())
                     if snapshot.countryCellCounts.isEmpty {
-                        Text("Country attribution is not ready yet, or the offline boundary dataset was unavailable during the last rebuild.")
+                        Text(verbatim: "Country attribution is not ready yet, or the offline boundary dataset was unavailable during the last rebuild.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
@@ -271,16 +271,16 @@ struct ExplorationInsightsDebugView: View {
                             }
                         }
                         if snapshot.countryCellCounts.count > 10 {
-                            Text("Showing the ten largest entries in this debug summary.")
+                            Text(verbatim: "Showing the ten largest entries in this debug summary.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
 
-                Section("Continents") {
+                Section(String("Continents")) {
                     if snapshot.continentCellCounts.isEmpty {
-                        Text("No continent attribution is available yet.")
+                        Text(verbatim: "No continent attribution is available yet.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
@@ -297,22 +297,22 @@ struct ExplorationInsightsDebugView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        Text("Country and continent grouping is a presentation policy layered over the canonical raster; it does not change cell addresses.")
+                        Text(verbatim: "Country and continent grouping is a presentation policy layered over the canonical raster; it does not change cell addresses.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Section("Policy") {
-                    Toggle("Include flight in normal coverage", isOn: $includeFlight)
-                    Text("Flight evidence remains stored separately. The toggle only changes the derived coverage total and future statistics.")
+                Section(String("Policy")) {
+                    Toggle(String("Include flight in normal coverage"), isOn: $includeFlight)
+                    Text(verbatim: "Flight evidence remains stored separately. The toggle only changes the derived coverage total and future statistics.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
 
-                Section("Administrative regions") {
+                Section(String("Administrative regions")) {
                     if snapshot.regionCellCounts.isEmpty {
-                        Text("No first-level region evidence is available yet.")
+                        Text(verbatim: "No first-level region evidence is available yet.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
@@ -336,7 +336,7 @@ struct ExplorationInsightsDebugView: View {
                     }
                 }
 
-                Section("Milestones") {
+                Section(String("Milestones")) {
                     ForEach(snapshot.achievements) { achievement in
                         VStack(alignment: .leading, spacing: 4) {
                             Label(achievement.title, systemImage: achievement.achieved ? achievement.symbolName : "circle")
@@ -346,7 +346,7 @@ struct ExplorationInsightsDebugView: View {
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.tertiary)
                             if let unlockedAt = achievement.unlockedAt {
-                                Text("Unlocked \(unlockedAt.formatted(date: .abbreviated, time: .omitted))")
+                                Text(verbatim: "Unlocked \(unlockedAt.formatted(date: .abbreviated, time: .omitted))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -355,27 +355,27 @@ struct ExplorationInsightsDebugView: View {
                     }
                 }
 
-                Section("Debug sharing") {
+                Section(String("Debug sharing")) {
                     ShareLink(item: snapshot.shareText) {
-                        Label("Share statistics", systemImage: "square.and.arrow.up")
+                        Label(String("Share statistics"), systemImage: "square.and.arrow.up")
                     }
                     ShareLink(item: snapshot.passportShareText) {
-                        Label("Share country passport summary", systemImage: "book.closed")
+                        Label(String("Share country passport summary"), systemImage: "book.closed")
                     }
                     ShareLink(item: snapshot.achievementShareText) {
-                        Label("Share achievement summary", systemImage: "seal")
+                        Label(String("Share achievement summary"), systemImage: "seal")
                     }
-                    Text("This shares aggregate debug numbers only. It does not share route geometry or source shards.")
+                    Text(verbatim: "This shares aggregate debug numbers only. It does not share route geometry or source shards.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             } else if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red)
             } else {
-                ProgressView("Loading statistics…")
+                ProgressView(String("Loading statistics…"))
             }
         }
-        .navigationTitle("Exploration Stats")
+        .navigationTitle(String("Exploration Stats"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -420,23 +420,23 @@ private struct ExplorationPassportDebugView: View {
     var body: some View {
         List {
             if stamps.isEmpty {
-                ContentUnavailableView("No country stamps yet", systemImage: "book.closed", description: Text("Rebuild prepared statistics after canonical blocks are available."))
+                ContentUnavailableView(String("No country stamps yet"), systemImage: "book.closed", description: Text(verbatim: "Rebuild prepared statistics after canonical blocks are available."))
             } else {
                 ForEach(stamps) { stamp in
                     VStack(alignment: .leading, spacing: 8) {
                         ExplorationStampCard(stamp: stamp)
-                        Text("\(stamp.exploredCellCount.formatted()) cells · \(areaText(stamp.exploredAreaSquareMeters))")
+                        Text(verbatim: "\(stamp.exploredCellCount.formatted()) cells · \(areaText(stamp.exploredAreaSquareMeters))")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text("Status: \(stamp.status.rawValue) · \(stamp.provenance.map(\.rawValue).joined(separator: ", "))")
+                        Text(verbatim: "Status: \(stamp.status.rawValue) · \(stamp.provenance.map(\.rawValue).joined(separator: ", "))")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         if let range = stamp.evidenceRange {
-                            Text("Evidence: \(range.lowerBound.formatted(date: .abbreviated, time: .omitted)) – \(range.upperBound.formatted(date: .abbreviated, time: .omitted))")
+                            Text(verbatim: "Evidence: \(range.lowerBound.formatted(date: .abbreviated, time: .omitted)) – \(range.upperBound.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        Text(stamp.isManualOnly ? "Manual travel evidence; no raster cells were fabricated." : "Canonical evidence and travel status are kept separate.")
+                        Text(stamp.isManualOnly ? String("Manual travel evidence; no raster cells were fabricated.") : String("Canonical evidence and travel status are kept separate."))
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                     }
@@ -444,7 +444,7 @@ private struct ExplorationPassportDebugView: View {
                 }
             }
         }
-        .navigationTitle("Debug Passport")
+        .navigationTitle(String("Debug Passport"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -469,28 +469,28 @@ private struct ExplorationCountryDetailDebugView: View {
 
     var body: some View {
         List {
-            Section("Country") {
-                LabeledContent("Name", value: countryName)
-                LabeledContent("ISO / source ID", value: countryID)
-                LabeledContent("Continent", value: continent.rawValue)
-                LabeledContent("Travel status", value: travelStatus.rawValue.capitalized)
+            Section(String("Country")) {
+                LabeledContent(String("Name"), value: countryName)
+                LabeledContent(String("ISO / source ID"), value: countryID)
+                LabeledContent(String("Continent"), value: continent.rawValue)
+                LabeledContent(String("Travel status"), value: travelStatus.rawValue.capitalized)
             }
-            Section("Canonical evidence") {
-                LabeledContent("Explored cells", value: cellCount.formatted())
-                LabeledContent("Explored area", value: explorationAreaText(areaSquareMeters))
+            Section(String("Canonical evidence")) {
+                LabeledContent(String("Explored cells"), value: cellCount.formatted())
+                LabeledContent(String("Explored area"), value: explorationAreaText(areaSquareMeters))
                 if let firstEvidenceDate {
-                    LabeledContent("First dated evidence", value: firstEvidenceDate.formatted(date: .abbreviated, time: .omitted))
+                    LabeledContent(String("First dated evidence"), value: firstEvidenceDate.formatted(date: .abbreviated, time: .omitted))
                 }
                 if let lastEvidenceDate {
-                    LabeledContent("Last dated evidence", value: lastEvidenceDate.formatted(date: .abbreviated, time: .omitted))
+                    LabeledContent(String("Last dated evidence"), value: lastEvidenceDate.formatted(date: .abbreviated, time: .omitted))
                 }
-                NavigationLink("Show matching dated days") {
+                NavigationLink(String("Show matching dated days")) {
                     ExplorationCountryPresenceDebugView(countryID: countryID, countryName: countryName)
                 }
             }
-            Section("Provenance") {
+            Section(String("Provenance")) {
                 if provenance.isEmpty {
-                    Text("No provenance was recorded for this entry.")
+                    Text(verbatim: "No provenance was recorded for this entry.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(provenance, id: \.self) { item in
@@ -498,7 +498,7 @@ private struct ExplorationCountryDetailDebugView: View {
                     }
                 }
             }
-            Text("This debug detail is derived from the prepared snapshot. It does not fabricate route history or change the canonical raster.")
+            Text(verbatim: "This debug detail is derived from the prepared snapshot. It does not fabricate route history or change the canonical raster.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -532,7 +532,7 @@ private struct ExplorationCountryMapDebugView: View {
     var body: some View {
         Group {
             if shapes.isEmpty {
-                ContentUnavailableView("No country boundaries", systemImage: "globe", description: Text(errorMessage ?? "No prepared country attribution is available yet."))
+                ContentUnavailableView(String("No country boundaries"), systemImage: "globe", description: Text(errorMessage ?? "No prepared country attribution is available yet."))
             } else {
                 Map(position: $position) {
                     ForEach(shapes) { shape in
@@ -547,7 +547,7 @@ private struct ExplorationCountryMapDebugView: View {
                 }
                 .mapStyle(.standard)
                 .overlay(alignment: .bottom) {
-                    Text("Showing \(shapes.count) attributed countries; color represents prepared evidence presence, not political ownership.")
+                    Text(verbatim: "Showing \(shapes.count) attributed countries; color represents prepared evidence presence, not political ownership.")
                         .font(.footnote)
                         .padding(8)
                         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
@@ -555,7 +555,7 @@ private struct ExplorationCountryMapDebugView: View {
                 }
             }
         }
-        .navigationTitle("Visited Countries")
+        .navigationTitle(String("Visited Countries"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -602,17 +602,17 @@ private struct ExplorationCountryPresenceDebugView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(entry.date, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).year())
                             .font(.headline)
-                        Text("Matching prepared day: \(entry.dayKey)")
+                        Text(verbatim: "Matching prepared day: \(entry.dayKey)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text("Canonical cells in this country: \(entry.countryCellCounts[countryID, default: 0].formatted())")
+                        Text(verbatim: "Canonical cells in this country: \(entry.countryCellCounts[countryID, default: 0].formatted())")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
         }
-        .navigationTitle("\(countryName) Days")
+        .navigationTitle(String("\(countryName) Days"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -708,27 +708,27 @@ private struct ExplorationManualTravelDebugView: View {
 
     var body: some View {
         Form {
-            Section("Add manual evidence") {
+            Section(String("Add manual evidence")) {
                 if countries.isEmpty {
-                    Text("Country dataset unavailable")
+                    Text(verbatim: "Country dataset unavailable")
                         .foregroundStyle(.secondary)
                 } else {
-                    Picker("Country", selection: $selectedCountryID) {
+                    Picker(String("Country"), selection: $selectedCountryID) {
                         ForEach(countries) { country in
                             Text(country.name).tag(country.id)
                         }
                     }
-                    Picker("Status", selection: $selectedStatus) {
+                    Picker(String("Status"), selection: $selectedStatus) {
                         ForEach(ExplorationTravelStatus.allCases, id: \.self) { status in
                             Text(status.rawValue.capitalized).tag(status)
                         }
                     }
-                    Toggle("Date known", isOn: $hasDate)
+                    Toggle(String("Date known"), isOn: $hasDate)
                     if hasDate {
-                        DatePicker("Date", selection: $date, displayedComponents: .date)
+                        DatePicker(String("Date"), selection: $date, displayedComponents: .date)
                     }
-                    TextField("Note (optional)", text: $note)
-                    Button("Add manual record") {
+                    TextField(String("Note (optional)"), text: $note)
+                    Button(String("Add manual record")) {
                         addRecord()
                     }
                     .disabled(selectedCountryID.isEmpty)
@@ -738,15 +738,15 @@ private struct ExplorationManualTravelDebugView: View {
                 }
             }
 
-            Section("Saved records") {
+            Section(String("Saved records")) {
                 if records.isEmpty {
-                    Text("No manual travel records.")
+                    Text(verbatim: "No manual travel records.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(records) { record in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(record.countryName).font(.headline)
-                            Text("\(record.status.rawValue.capitalized) · \(record.date?.formatted(date: .abbreviated, time: .omitted) ?? "date unknown")")
+                            Text(verbatim: "\(record.status.rawValue.capitalized) · \(record.date?.formatted(date: .abbreviated, time: .omitted) ?? "date unknown")")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             if let note = record.note, !note.isEmpty {
@@ -757,14 +757,14 @@ private struct ExplorationManualTravelDebugView: View {
                             Button(role: .destructive) {
                                 remove(record)
                             } label: {
-                                Label("Delete", systemImage: "trash")
+                                Label(String("Delete"), systemImage: "trash")
                             }
                         }
                     }
                 }
             }
         }
-        .navigationTitle("Manual Travel")
+        .navigationTitle(String("Manual Travel"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif

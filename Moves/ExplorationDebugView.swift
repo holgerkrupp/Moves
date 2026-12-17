@@ -70,16 +70,16 @@ struct ExplorationDebugView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Overview") {
+                Section(String("Overview")) {
                     if let snapshot {
                         metric("Revealed cells", snapshot.totalRevealedCellCount.formatted())
                         metric("Canonical blocks", snapshot.totalBlockCount.formatted())
                         metric("Source shards", snapshot.shardCount.formatted())
                         metric("Rendered blocks", snapshot.blocks.count.formatted())
                     } else if isRefreshing {
-                        ProgressView("Loading prepared Exploration data…")
+                        ProgressView(String("Loading prepared Exploration data…"))
                     } else {
-                        Text("No prepared Exploration data is available.")
+                        Text(verbatim: "No prepared Exploration data is available.")
                             .foregroundStyle(.secondary)
                     }
 
@@ -90,43 +90,43 @@ struct ExplorationDebugView: View {
                 }
 
                 if let snapshot {
-                    Section("Evidence layers") {
+                    Section(String("Evidence layers")) {
                         ForEach(ExplorationLayer.allCases, id: \.self) { layer in
                             metric(layerTitle(layer), snapshot.layerCellCounts[layer, default: 0].formatted() + " cells")
                         }
                     }
 
-                    Section("Fog map") {
+                    Section(String("Fog map")) {
                         NavigationLink {
                             ExplorationPreparedMapDebugView()
                         } label: {
-                            Label("Open prepared map", systemImage: "map.fill")
+                            Label(String("Open prepared map"), systemImage: "map.fill")
                         }
-                        Text("Uses the prebuilt render hierarchy, so opening the map does not scan every canonical cell. The hierarchy is derived from the lossless source shards and merged cache.")
+                        Text(verbatim: "Uses the prebuilt render hierarchy, so opening the map does not scan every canonical cell. The hierarchy is derived from the lossless source shards and merged cache.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         NavigationLink {
                             ExplorationDebugMapView()
                         } label: {
-                            Label("Open exact-cell diagnostic map", systemImage: "square.grid.3x3.fill")
+                            Label(String("Open exact-cell diagnostic map"), systemImage: "square.grid.3x3.fill")
                         }
                     }
                 }
 
-                Section("Tools") {
+                Section(String("Tools")) {
                     NavigationLink {
                         ExplorationInsightsDebugView()
                     } label: {
-                        Label("Statistics, passport, and milestones", systemImage: "chart.bar.xaxis")
+                        Label(String("Statistics, passport, and milestones"), systemImage: "chart.bar.xaxis")
                     }
                     NavigationLink {
                         ExplorationPreparationDebugView()
                     } label: {
-                        Label("Preparation, import, and export", systemImage: "gearshape.2.fill")
+                        Label(String("Preparation, import, and export"), systemImage: "gearshape.2.fill")
                     }
                 }
             }
-            .navigationTitle("Exploration Debug")
+            .navigationTitle(String("Exploration Debug"))
             .toolbar {
                 ToolbarItem {
                     Button {
@@ -188,7 +188,7 @@ private struct ExplorationDebugMapView: View {
                 span: MKCoordinateSpan(latitudeDelta: 120, longitudeDelta: 180)
             ))
         }
-        .navigationTitle("Prepared Fog Map")
+        .navigationTitle(String("Prepared Fog Map"))
 #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
