@@ -1,5 +1,6 @@
 import XCTest
 import CoreLocation
+import MapKit
 import SwiftData
 @testable import Moves
 
@@ -3257,6 +3258,58 @@ final class TimelineAssemblerTests: XCTestCase {
         // A low-frequency route must not become fully hot just because it is the
         // most-used route in a short selected period.
         XCTAssertLessThan(MovesShareHeatScale.intensity(frequency: 2, maximum: 2), 0.5)
+    }
+
+    func testShareMapFramesRoutesAroundTheWholeWorld() throws {
+        let route = [0, 100, -160, -60].map {
+            CLLocationCoordinate2D(latitude: 50, longitude: $0)
+        }
+        let frame = try XCTUnwrap(ShareMapFrame.fitting(
+            paths: [route],
+            maximumSize: CGSize(width: 944, height: 1_540)
+        ))
+
+        XCTAssertEqual(frame.rect.width, MKMapSize.world.width, accuracy: 1)
+        for coordinate in route {
+            let point = frame.point(for: coordinate)
+            XCTAssertTrue((0...frame.size.width).contains(point.x))
+            XCTAssertTrue((0...frame.size.height).contains(point.y))
+        }
+        // No snapshot may cover more than half the world.
+        XCTAssertTrue(frame.tiles.allSatisfy { frame.mapRect(for: $0).width <= MKMapSize.world.width / 2 })
+    }
+
+    func testShareMapFramesPacificCrossingTheShortWay() throws {
+        let tokyo = CLLocationCoordinate2D(latitude: 35.7, longitude: 139.7)
+        let seattle = CLLocationCoordinate2D(latitude: 47.6, longitude: -122.3)
+        let frame = try XCTUnwrap(ShareMapFrame.fitting(
+            paths: [[tokyo, seattle]],
+            maximumSize: CGSize(width: 944, height: 1_540)
+        ))
+
+        XCTAssertLessThan(frame.rect.width, MKMapSize.world.width / 2)
+        XCTAssertLessThan(frame.point(for: tokyo).x, frame.point(for: seattle).x)
+        XCTAssertGreaterThan(frame.point(for: tokyo).x, 0)
+        XCTAssertLessThan(frame.point(for: seattle).x, frame.size.width)
+    }
+
+    func testShareBusiestAreasGroupNearbyPlacesOnlyForLargeMaps() {
+        func point(_ latitude: Double, _ longitude: Double, _ weight: Int) -> (CLLocationCoordinate2D, Int) {
+            (CLLocationCoordinate2D(latitude: latitude, longitude: longitude), weight)
+        }
+        let hamburg = point(53.55, 9.99, 5)
+        let hamburgAirport = point(53.63, 9.99, 1)
+        let tokyo = point(35.68, 139.76, 9)
+        let lueneburg = point(53.25, 10.41, 2)
+
+        XCTAssertEqual(
+            ShareMapAreas.busiest([hamburg, hamburgAirport, tokyo].map { (coordinate: $0.0, weight: $0.1) }, limit: 6),
+            [[2], [0, 1]]
+        )
+        // Close enough to be read on one map.
+        XCTAssertTrue(
+            ShareMapAreas.busiest([hamburg, lueneburg].map { (coordinate: $0.0, weight: $0.1) }, limit: 6).isEmpty
+        )
     }
 
     func testSharePeriodsChooseDirectOrAggregatedTrackRendering() {

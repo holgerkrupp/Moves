@@ -324,7 +324,11 @@ public actor RoutePreviewRenderer {
             center: CLLocationCoordinate2D(latitude: 0, longitude: 0), span: MKCoordinateSpan(latitudeDelta: 1, longitudeDelta: 1)
         )
 
-        if request.background == .routeOnly {
+        // MapKit raises an exception for oversized regions and never shows more than
+        // half the world, so draw only the route when it spans more than that.
+        let fitsOnMap = region.span.longitudeDelta <= 180
+            && region.span.latitudeDelta / 2 <= 90 - abs(region.center.latitude)
+        if request.background == .routeOnly || !fitsOnMap {
             guard let image = drawRouteOnly(segments: segments, region: region, size: request.canvasSize, scale: request.scale, appearance: request.appearance) else {
                 throw RoutePreviewError.imageCreationFailed
             }

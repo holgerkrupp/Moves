@@ -26,7 +26,7 @@ enum MovesShareHeatScale {
     }
 }
 
-private struct MovesSharePlace: Identifiable {
+private struct MovesSharePlace: Identifiable, Sendable {
     let id: String
     let title: String
     let visitCount: Int
@@ -40,7 +40,7 @@ private struct MovesSharePlace: Identifiable {
     }
 }
 
-private struct MovesShareDay: Identifiable {
+private struct MovesShareDay: Identifiable, Sendable {
     let id: String
     let date: Date
     let distanceMeters: CLLocationDistance
@@ -50,7 +50,7 @@ private struct MovesShareDay: Identifiable {
     let activityScore: Double
 }
 
-private struct MovesShareTransport: Identifiable {
+private struct MovesShareTransport: Identifiable, Sendable {
     let mode: TransportMode
     let distanceMeters: CLLocationDistance
     let duration: TimeInterval
@@ -59,19 +59,19 @@ private struct MovesShareTransport: Identifiable {
     var id: String { mode.rawValue }
 }
 
-private struct MovesShareTrack: Identifiable {
+private struct MovesShareTrack: Identifiable, Sendable {
     let id: UUID
     let transportMode: TransportMode
     let coordinates: [CLLocationCoordinate2D]
 }
 
-private struct MovesShareHeatTrack: Identifiable {
+private struct MovesShareHeatTrack: Identifiable, Sendable {
     let id: UUID
     let coordinates: [CLLocationCoordinate2D]
     let usageCount: Int
 }
 
-private struct MovesShareCalendarDay: Identifiable {
+private struct MovesShareCalendarDay: Identifiable, Sendable {
     let id: String
     let date: Date
     let placeCoordinates: [CLLocationCoordinate2D]
@@ -81,7 +81,15 @@ private struct MovesShareCalendarDay: Identifiable {
     let distanceMeters: CLLocationDistance
 }
 
-private struct MovesShareSnapshot {
+private struct MovesShareArea: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let visitCount: Int
+    let places: [MovesSharePlace]
+    let framingPaths: [[CLLocationCoordinate2D]]
+}
+
+private struct MovesShareSnapshot: Sendable {
     let periodLabel: String
     let recordedDayCount: Int
     let uniquePlaceCount: Int
@@ -98,6 +106,7 @@ private struct MovesShareSnapshot {
     let tracks: [MovesShareTrack]
     let heatTracks: [MovesShareHeatTrack]
     let calendarDays: [MovesShareCalendarDay]
+    let areas: [MovesShareArea]
 
     var hasContent: Bool {
         visitCount > 0 || moveCount > 0
@@ -341,8 +350,36 @@ private struct MovesShareSnapshot {
             transports: transports,
             tracks: tracks,
             heatTracks: heatTracks,
-            calendarDays: calendarDays
+            calendarDays: calendarDays,
+            areas: busiestAreas(
+                places: topPlaces,
+                routes: tracks.isEmpty ? heatTracks.map(\.coordinates) : tracks.map(\.coordinates)
+            )
         )
+    }
+
+    private static func busiestAreas(
+        places: [MovesSharePlace],
+        routes: [[CLLocationCoordinate2D]]
+    ) -> [MovesShareArea] {
+        ShareMapAreas.busiest(
+            places.map { (coordinate: $0.coordinate, weight: $0.visitCount) },
+            limit: 6
+        )
+        .map { indices in
+            let areaPlaces = indices.map { places[$0] }
+            // The first index is the most visited place, which names the area.
+            let main = areaPlaces[0]
+            return MovesShareArea(
+                id: main.id,
+                title: main.title,
+                visitCount: areaPlaces.reduce(0) { $0 + $1.visitCount },
+                places: areaPlaces,
+                framingPaths: ShareMapAreas.surroundings(of: main.coordinate)
+                    + areaPlaces.map { [$0.coordinate] }
+                    + routes.flatMap { ShareMapAreas.segments(of: $0, near: main.coordinate) }
+            )
+        }
     }
 
     private static func groupedHeatTracks(from moves: [MoveSegment]) -> [MovesShareHeatTrack] {
@@ -465,6 +502,7 @@ private enum MovesShareDesign: String, CaseIterable, Identifiable {
     case transport
     case tracks
     case heatMap
+    case areas
     case calendar
 
     var id: Self { self }
@@ -478,6 +516,7 @@ private enum MovesShareDesign: String, CaseIterable, Identifiable {
         case .transport: return "Transport Mix"
         case .tracks: return "All Tracks"
         case .heatMap: return "Heat Map"
+        case .areas: return "Busiest Areas"
         case .calendar: return "Calendar"
         }
     }
@@ -571,12 +610,36 @@ private enum MovesShareAspect: String, CaseIterable, Identifiable {
         }
     }
 
+    /// The space the share card leaves for a map. The map is shown completely, so
+    /// a small mismatch only adds a margin around it.
     var mapRenderSize: CGSize {
         switch self {
-        case .portrait: return CGSize(width: 920, height: 1_250)
-        case .square: return CGSize(width: 920, height: 650)
-        case .landscape: return CGSize(width: 1_650, height: 650)
+        case .portrait: return CGSize(width: 944, height: 1_540)
+        case .square: return CGSize(width: 976, height: 800)
+        case .landscape: return CGSize(width: 1_832, height: 844)
         }
+    }
+
+    static let areaSpacing: CGFloat = 16
+
+    /// The grid of the busiest areas collage. Only full grids are used.
+    func areaGrid(count: Int) -> (columns: Int, rows: Int) {
+        switch (self, count) {
+        case (.portrait, ...3): return (1, max(count, 1))
+        case (.portrait, 4...5): return (2, 2)
+        case (.portrait, _): return (2, 3)
+        case (_, ...3): return (max(count, 1), 1)
+        case (.landscape, 6...): return (3, 2)
+        default: return (2, 2)
+        }
+    }
+
+    func areaTileSize(count: Int) -> CGSize {
+        let grid = areaGrid(count: count)
+        return CGSize(
+            width: ((mapRenderSize.width - Self.areaSpacing * CGFloat(grid.columns - 1)) / CGFloat(grid.columns)).rounded(.down),
+            height: ((mapRenderSize.height - Self.areaSpacing * CGFloat(grid.rows - 1)) / CGFloat(grid.rows)).rounded(.down)
+        )
     }
 
     var calendarMapRenderSize: CGSize {
@@ -595,7 +658,6 @@ struct MovesShareGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
 
-    private let dayTimelines: [DayTimeline]
     private let showsDismissButton: Bool
     @State private var selectedPeriod: MovesSharePeriod = .day
     @State private var selectedDate: Date
@@ -603,8 +665,9 @@ struct MovesShareGalleryView: View {
     @State private var background: MovesShareBackground = .moves
     @State private var aspect: MovesShareAspect = .portrait
     @State private var mapStyle: MovesShareMapStyle = .standard
-    @State private var snapshot: MovesShareSnapshot
-    @State private var snapshotDataSignature: String
+    @State private var snapshot: MovesShareSnapshot?
+    @State private var snapshotDataSignature = ""
+    @State private var renderedSignature = ""
     @State private var renderedImages: [MovesShareDesign: UIImage] = [:]
     @State private var cachedCalendarMapImages: [String: UIImage] = [:]
     @State private var cachedCalendarMapSignature = ""
@@ -613,29 +676,13 @@ struct MovesShareGalleryView: View {
     @State private var renderedCount = 0
     @State private var gpxShareFile: GPXShareFile?
     @State private var isPreparingGPX = false
-    @State private var activityItems: [Any] = []
-    @State private var showsShareSheet = false
+    @State private var shareRequest: ShareImageRequest?
+    @State private var isPreparingShare = false
     @State private var isShowingDatePicker = false
 
-    init(
-        dayTimelines: [DayTimeline],
-        initialDate: Date,
-        showsDismissButton: Bool = true
-    ) {
-        self.dayTimelines = dayTimelines
+    init(initialDate: Date, showsDismissButton: Bool = true) {
         self.showsDismissButton = showsDismissButton
         _selectedDate = State(initialValue: initialDate)
-        let initialPeriodStart = MovesSharePeriod.day.start(for: initialDate)
-        _snapshot = State(initialValue: MovesShareSnapshot.make(
-            from: dayTimelines,
-            period: .day,
-            periodStart: initialPeriodStart
-        ))
-        _snapshotDataSignature = State(initialValue: Self.makeDataSignature(
-            timelines: dayTimelines,
-            period: .day,
-            periodStart: initialPeriodStart
-        ))
     }
 
     private var selectedPeriodStart: Date {
@@ -648,7 +695,7 @@ struct MovesShareGalleryView: View {
     }
 
     private var availableDesigns: [MovesShareDesign] {
-        availableDesigns(for: snapshot)
+        snapshot.map { availableDesigns(for: $0) } ?? []
     }
 
     private func availableDesigns(for snapshot: MovesShareSnapshot) -> [MovesShareDesign] {
@@ -661,6 +708,7 @@ struct MovesShareGalleryView: View {
             case .transport: return !snapshot.transports.isEmpty
             case .tracks: return selectedPeriod.includesAllTracks && !snapshot.tracks.isEmpty
             case .heatMap: return !snapshot.topPlaces.isEmpty || !snapshot.heatTracks.isEmpty
+            case .areas: return !snapshot.areas.isEmpty
             case .calendar: return selectedPeriod.includesCalendar && !snapshot.calendarDays.isEmpty
             }
         }
@@ -682,38 +730,13 @@ struct MovesShareGalleryView: View {
     }
 
     private var currentDataSignature: String {
-        Self.makeDataSignature(
-            timelines: dayTimelines,
-            period: selectedPeriod,
-            periodStart: selectedPeriodStart
-        )
-    }
-
-    private var selectedTimelines: [DayTimeline] {
-        guard selectedPeriod != .forever else { return dayTimelines }
-        return dayTimelines.filter {
-            selectedPeriod.contains($0.dayStart, periodStart: selectedPeriodStart)
-        }
-    }
-
-    private static func makeDataSignature(
-        timelines: [DayTimeline],
-        period: MovesSharePeriod,
-        periodStart: Date
-    ) -> String {
-        let timelineSignature = timelines.map { day in
-            let distance = day.moves.reduce(0) { $0 + max($1.distanceMeters, 0) }
-            let routeBytes = day.moves.reduce(0) {
-                $0 + ($1.manualRouteCoordinatesData?.count ?? 0) + ($1.routeCacheCoordinatesData?.count ?? 0)
-            }
-            return "\(day.dayKey):\(day.places.count):\(day.moves.count):\(Int(distance.rounded())):\(routeBytes)"
-        }
-        .joined(separator: ";")
-        return "\(period.rawValue)|\(periodStart.timeIntervalSinceReferenceDate)|\(timelineSignature)"
+        "\(selectedPeriod.rawValue)|\(selectedPeriodStart.timeIntervalSinceReferenceDate)"
     }
 
     private var canShareSelection: Bool {
-        !selectedDesigns.isEmpty && selectedDesigns.allSatisfy { renderedImages[$0] != nil }
+        !isPreparingShare
+            && !selectedDesigns.isEmpty
+            && selectedDesigns.allSatisfy { renderedImages[$0] != nil }
     }
 
     var body: some View {
@@ -766,7 +789,13 @@ struct MovesShareGalleryView: View {
                 }
             }
 
-            if !snapshot.hasContent {
+            if snapshot == nil {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Preparing share images…")
+                        .foregroundStyle(.secondary)
+                }
+            } else if snapshot?.hasContent == false {
                 ContentUnavailableView(
                     "No Share Images",
                     systemImage: "photo.on.rectangle.angled",
@@ -890,9 +919,7 @@ struct MovesShareGalleryView: View {
         .task(id: currentDataSignature) {
             await prepareGPXShareFile()
         }
-        .sheet(isPresented: $showsShareSheet, onDismiss: { activityItems = [] }) {
-            MovesActivityView(activityItems: activityItems)
-        }
+        .shareImageSheet($shareRequest)
         .sheet(isPresented: $isShowingDatePicker) {
             MovesJumpToDateView(
                 daySummaries: importedRouteDataSummary.daySummaries,
@@ -917,10 +944,17 @@ struct MovesShareGalleryView: View {
     }
 
     private func share(_ designs: [MovesShareDesign]) {
-        let images = designs.compactMap { renderedImages[$0] }
-        guard !images.isEmpty else { return }
-        activityItems = images
-        showsShareSheet = true
+        // Keep the on-screen order, independent of the order of selection.
+        let images = MovesShareDesign.allCases.compactMap { design -> (name: String, image: UIImage)? in
+            guard designs.contains(design), let image = renderedImages[design] else { return nil }
+            return (name: "Moves-\(design.rawValue)", image: image)
+        }
+        guard !images.isEmpty, !isPreparingShare else { return }
+        isPreparingShare = true
+        Task {
+            shareRequest = await ShareImageRequest.make(images)
+            isPreparingShare = false
+        }
     }
 
     @MainActor
@@ -946,43 +980,41 @@ struct MovesShareGalleryView: View {
 
     @MainActor
     private func renderImages() async {
-        isRendering = true
-        renderedCount = 0
+        let signature = renderSignature
+        // Returning from a pushed screen restarts the task; keep finished images.
+        guard signature != renderedSignature else { return }
+        renderedSignature = ""
+        isRendering = false
         renderedImages = [:]
-        await Task.yield()
 
         let dataSignature = currentDataSignature
-        let aggregateTracks = await loadAggregateTracksIfNeeded()
+        if snapshotDataSignature != dataSignature {
+            snapshot = nil
+        }
+        // Let navigation and period changes finish before any work starts.
+        try? await Task.sleep(for: .milliseconds(150))
         if Task.isCancelled { return }
-        let snapshotSignature = aggregateTracks.map { "\(dataSignature)|aggregate:\($0.count)" }
-            ?? "\(dataSignature)|live"
+
         let currentSnapshot: MovesShareSnapshot
-        if snapshotDataSignature == snapshotSignature {
+        if snapshotDataSignature == dataSignature, let snapshot {
             currentSnapshot = snapshot
         } else {
-            currentSnapshot = MovesShareSnapshot.make(
-                from: dayTimelines,
-                period: selectedPeriod,
-                periodStart: selectedPeriodStart,
-                aggregateTracks: aggregateTracks
-            )
-            snapshot = currentSnapshot
-            snapshotDataSignature = snapshotSignature
+            guard let loaded = await loadSnapshot(), !Task.isCancelled else { return }
+            currentSnapshot = loaded
+            snapshot = loaded
+            snapshotDataSignature = dataSignature
         }
         let designs = availableDesigns(for: currentSnapshot)
-        guard !designs.isEmpty else {
-            isRendering = false
-            renderedCount = 0
-            renderedImages = [:]
-            selectedDesigns = []
-            return
-        }
+        selectedDesigns.formIntersection(Set(designs))
+        renderedCount = 0
+        isRendering = !designs.isEmpty
 
         var images: [MovesShareDesign: UIImage] = [:]
         for design in designs {
             if Task.isCancelled { return }
             var mapImage: UIImage? = nil
             var calendarMapImages: [String: UIImage] = [:]
+            var areaImages: [String: UIImage] = [:]
             switch design {
             case .placeMap:
                 mapImage = await MovesShareMapRenderer.render(
@@ -1003,6 +1035,14 @@ struct MovesShareGalleryView: View {
                     snapshot: currentSnapshot,
                     design: .heatMap,
                     size: aspect.mapRenderSize,
+                    mapStyle: mapStyle
+                )
+            case .areas:
+                let grid = aspect.areaGrid(count: currentSnapshot.areas.count)
+                areaImages = await MovesShareMapRenderer.renderAreas(
+                    Array(currentSnapshot.areas.prefix(grid.columns * grid.rows)),
+                    snapshot: currentSnapshot,
+                    size: aspect.areaTileSize(count: currentSnapshot.areas.count),
                     mapStyle: mapStyle
                 )
             case .calendar:
@@ -1032,7 +1072,8 @@ struct MovesShareGalleryView: View {
                     background: background,
                     aspect: aspect,
                     mapImage: mapImage,
-                    calendarMapImages: calendarMapImages
+                    calendarMapImages: calendarMapImages,
+                    areaImages: areaImages
                 )
             )
             renderer.scale = 1
@@ -1041,35 +1082,30 @@ struct MovesShareGalleryView: View {
                 renderedImages = images
             }
             renderedCount += 1
-            await Task.yield()
+            // A short pause, not only a yield, so taps and transitions stay smooth.
+            try? await Task.sleep(for: .milliseconds(30))
         }
 
-        selectedDesigns.formIntersection(Set(designs))
+        if Task.isCancelled { return }
         isRendering = false
+        renderedSignature = signature
     }
 
-    @MainActor
-    private func loadAggregateTracksIfNeeded() async -> [ShareMapAggregateTrack]? {
-        guard ShareMapAggregateStore.supports(selectedPeriod) else { return nil }
+    /// Fetches and summarizes the timeline on a background model actor.
+    private func loadSnapshot() async -> MovesShareSnapshot? {
+        let period = selectedPeriod
+        let periodStart = selectedPeriodStart
+        let container = modelContext.container
+        let worker = await makeBackgroundWorker { MovesShareExportWorker(modelContainer: container) }
 
-        func load() -> [ShareMapAggregateTrack]? {
-            let cacheContext = ModelContext(modelContext.container)
-            return ShareMapAggregateStore.cachedTracks(
-                for: selectedPeriod,
-                periodStart: selectedPeriodStart,
-                timelines: selectedTimelines,
-                in: cacheContext
-            )
+        if ShareMapAggregateStore.supports(period),
+           !(await worker.hasCachedTracks(for: period, periodStart: periodStart)) {
+            await ShareMapAggregateBuilder.refresh(period: period, periodStart: periodStart, in: container)
+            if Task.isCancelled { return nil }
         }
-
-        if let tracks = load() { return tracks }
-        await ShareMapAggregateBuilder.refresh(
-            period: selectedPeriod,
-            periodStart: selectedPeriodStart,
-            in: modelContext.container
-        )
-        if Task.isCancelled { return nil }
-        return load()
+        return try? await inBackground {
+            try await worker.makeSnapshot(for: period, periodStart: periodStart)
+        }
     }
 }
 
@@ -1081,6 +1117,33 @@ private struct GPXSharePayload: Sendable {
 /// Confines the background export's SwiftData fetch to a model actor.
 @ModelActor
 private actor MovesShareExportWorker {
+    func hasCachedTracks(for period: MovesSharePeriod, periodStart: Date) -> Bool {
+        ShareMapAggregateStore.cachedTracks(for: period, periodStart: periodStart, in: modelContext) != nil
+    }
+
+    func makeSnapshot(
+        for period: MovesSharePeriod,
+        periodStart: Date
+    ) throws -> MovesShareSnapshot {
+        var descriptor = FetchDescriptor<DayTimeline>(
+            sortBy: [SortDescriptor(\.dayStart, order: .forward)]
+        )
+        if let interval = period.dateInterval(containing: periodStart) {
+            let start = interval.start
+            let end = interval.end
+            descriptor.predicate = #Predicate { $0.dayStart >= start && $0.dayStart < end }
+        }
+        let aggregateTracks = ShareMapAggregateStore.supports(period)
+            ? ShareMapAggregateStore.cachedTracks(for: period, periodStart: periodStart, in: modelContext)
+            : nil
+        return MovesShareSnapshot.make(
+            from: try modelContext.fetch(descriptor),
+            period: period,
+            periodStart: periodStart,
+            aggregateTracks: aggregateTracks
+        )
+    }
+
     func makeGPXPayload(
         for period: MovesSharePeriod,
         periodStart: Date
@@ -1140,6 +1203,7 @@ private struct MovesShareCustomizeView: View {
                                         .font(.body.weight(.semibold))
                                 }
                             }
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(mapStyle == option ? Color.accentColor : Color.primary)
@@ -1147,7 +1211,7 @@ private struct MovesShareCustomizeView: View {
             } header: {
                 Text("Map Style")
             } footer: {
-                Text("Used by Places Map, All Tracks, Heat Map, and Calendar.")
+                Text("Used by Places Map, All Tracks, Heat Map, Busiest Areas, and Calendar.")
             }
 
             Section("Background") {
@@ -1326,7 +1390,7 @@ private enum MovesShareMapDesign: Equatable {
     case heatMap
 }
 
-@MainActor
+/// Not main-actor isolated: snapshots and drawing run in the background.
 private enum MovesShareMapRenderer {
     static func render(
         snapshot: MovesShareSnapshot,
@@ -1334,65 +1398,92 @@ private enum MovesShareMapRenderer {
         size: CGSize,
         mapStyle: MovesShareMapStyle
     ) async -> UIImage? {
-        let coordinates: [CLLocationCoordinate2D]
+        var paths = snapshot.topPlaces.map { [$0.coordinate] }
         switch design {
         case .places:
-            coordinates = snapshot.topPlaces.map(\.coordinate)
+            break
         case .tracks:
-            coordinates = snapshot.tracks.flatMap { boundsCoordinates(for: $0) }
-                + snapshot.topPlaces.map(\.coordinate)
+            paths += snapshot.tracks.map(\.coordinates)
         case .heatMap:
-            coordinates = snapshot.heatTracks.flatMap { boundsCoordinates(for: $0.coordinates) }
-                + snapshot.topPlaces.map(\.coordinate)
+            paths += snapshot.heatTracks.map(\.coordinates)
         }
-        guard !coordinates.isEmpty else { return nil }
 
-        var region = MapRegionFactory.region(for: coordinates)
-        region.span.latitudeDelta = min(region.span.latitudeDelta * 1.25, 180)
-        region.span.longitudeDelta = min(region.span.longitudeDelta * 1.25, 360)
-
-        let options = MKMapSnapshotter.Options()
-        options.region = region
-        options.size = size
-        options.scale = 1
-        options.mapType = mapStyle.mapType
-        options.traitCollection = UITraitCollection(userInterfaceStyle: mapStyle.interfaceStyle)
-        options.showsBuildings = mapStyle != .satellite
-        options.pointOfInterestFilter = .excludingAll
-
-        do {
-            let mapSnapshot = try await MKMapSnapshotter(options: options).start()
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            format.opaque = true
-            let renderer = UIGraphicsImageRenderer(size: size, format: format)
-            return renderer.image { renderContext in
-                mapSnapshot.image.draw(in: CGRect(origin: .zero, size: size))
-
-                if design == .tracks {
-                    drawTracks(snapshot.tracks, on: mapSnapshot, context: renderContext.cgContext)
-                }
-                if design == .heatMap {
-                    drawHeatMap(
-                        tracks: snapshot.heatTracks,
-                        places: snapshot.topPlaces,
-                        on: mapSnapshot,
-                        context: renderContext.cgContext,
-                        canvasSize: size
-                    )
-                } else {
-                    drawPlaces(
-                        snapshot.topPlaces,
-                        on: mapSnapshot,
-                        context: renderContext.cgContext,
-                        showsLabels: design == .places,
-                        canvasSize: size
-                    )
-                }
+        return await renderMap(
+            paths: paths,
+            maximumSize: size,
+            mapStyle: mapStyle,
+            showsBuildings: mapStyle != .satellite
+        ) { frame, context in
+            if design == .tracks {
+                drawTracks(snapshot.tracks, on: frame, context: context)
             }
-        } catch {
-            return nil
+            if design == .heatMap {
+                drawHeatMap(
+                    tracks: snapshot.heatTracks,
+                    places: snapshot.topPlaces,
+                    on: frame,
+                    context: context
+                )
+            } else {
+                drawPlaces(
+                    snapshot.topPlaces,
+                    on: frame,
+                    context: context,
+                    showsLabels: design == .places
+                )
+            }
         }
+    }
+
+    private static func renderMap(
+        paths: [[CLLocationCoordinate2D]],
+        maximumSize: CGSize,
+        mapStyle: MovesShareMapStyle,
+        showsBuildings: Bool,
+        overlay: (ShareMapFrame, CGContext) -> Void
+    ) async -> UIImage? {
+        guard let frame = ShareMapFrame.fitting(paths: paths, maximumSize: maximumSize),
+              let base = try? await ShareMapSnapshotter.image(
+                  frame: frame,
+                  mapType: mapStyle.mapType,
+                  interfaceStyle: mapStyle.interfaceStyle,
+                  showsBuildings: showsBuildings
+              ) else { return nil }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        var image: UIImage?
+        // Resolve label colors for the map's appearance, not the device's.
+        UITraitCollection(userInterfaceStyle: mapStyle.interfaceStyle).performAsCurrent {
+            image = UIGraphicsImageRenderer(size: frame.size, format: format).image { renderContext in
+                base.draw(at: .zero)
+                overlay(frame, renderContext.cgContext)
+            }
+        }
+        return image
+    }
+
+    static func renderAreas(
+        _ areas: [MovesShareArea],
+        snapshot: MovesShareSnapshot,
+        size: CGSize,
+        mapStyle: MovesShareMapStyle
+    ) async -> [String: UIImage] {
+        var images: [String: UIImage] = [:]
+        for area in areas {
+            if Task.isCancelled { return images }
+            images[area.id] = await renderMap(
+                paths: area.framingPaths,
+                maximumSize: size,
+                mapStyle: mapStyle,
+                showsBuildings: mapStyle != .satellite
+            ) { frame, context in
+                drawTracks(snapshot.tracks, on: frame, context: context)
+                drawPlaces(area.places, on: frame, context: context, showsLabels: false)
+            }
+        }
+        return images
     }
 
     static func renderCalendarDays(
@@ -1418,63 +1509,15 @@ private enum MovesShareMapRenderer {
         size: CGSize,
         mapStyle: MovesShareMapStyle
     ) async -> UIImage? {
-        let coordinates = day.tracks.flatMap { boundsCoordinates(for: $0) }
-            + day.placeCoordinates
-        guard !coordinates.isEmpty else { return nil }
-
-        var region = MapRegionFactory.region(for: coordinates)
-        region.span.latitudeDelta = min(region.span.latitudeDelta * 1.4, 180)
-        region.span.longitudeDelta = min(region.span.longitudeDelta * 1.4, 360)
-
-        let options = MKMapSnapshotter.Options()
-        options.region = region
-        options.size = size
-        options.scale = 1
-        options.mapType = mapStyle.mapType
-        options.traitCollection = UITraitCollection(userInterfaceStyle: mapStyle.interfaceStyle)
-        options.showsBuildings = false
-        options.pointOfInterestFilter = .excludingAll
-
-        do {
-            let mapSnapshot = try await MKMapSnapshotter(options: options).start()
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            format.opaque = true
-            return UIGraphicsImageRenderer(size: size, format: format).image { renderContext in
-                mapSnapshot.image.draw(in: CGRect(origin: .zero, size: size))
-                drawCalendarTracks(day.tracks, on: mapSnapshot, context: renderContext.cgContext)
-                drawCalendarPlaces(
-                    day.placeCoordinates,
-                    on: mapSnapshot,
-                    context: renderContext.cgContext,
-                    canvasSize: size
-                )
-            }
-        } catch {
-            return nil
+        await renderMap(
+            paths: day.tracks.map(\.coordinates) + day.placeCoordinates.map { [$0] },
+            maximumSize: size,
+            mapStyle: mapStyle,
+            showsBuildings: false
+        ) { frame, context in
+            drawCalendarTracks(day.tracks, on: frame, context: context)
+            drawCalendarPlaces(day.placeCoordinates, on: frame, context: context)
         }
-    }
-
-    private static func boundsCoordinates(for track: MovesShareTrack) -> [CLLocationCoordinate2D] {
-        boundsCoordinates(for: track.coordinates)
-    }
-
-    private static func boundsCoordinates(
-        for coordinates: [CLLocationCoordinate2D]
-    ) -> [CLLocationCoordinate2D] {
-        guard let first = coordinates.first else { return [] }
-        var north = first
-        var south = first
-        var east = first
-        var west = first
-
-        for coordinate in coordinates.dropFirst() {
-            if coordinate.latitude > north.latitude { north = coordinate }
-            if coordinate.latitude < south.latitude { south = coordinate }
-            if coordinate.longitude > east.longitude { east = coordinate }
-            if coordinate.longitude < west.longitude { west = coordinate }
-        }
-        return [north, south, east, west]
     }
 
     private enum HeatLayer: CaseIterable {
@@ -1496,30 +1539,16 @@ private enum MovesShareMapRenderer {
     private static func drawHeatMap(
         tracks: [MovesShareHeatTrack],
         places: [MovesSharePlace],
-        on snapshot: MKMapSnapshotter.Snapshot,
-        context: CGContext,
-        canvasSize: CGSize
+        on frame: ShareMapFrame,
+        context: CGContext
     ) {
         let maximumUsage = max(tracks.map(\.usageCount).max() ?? 1, 1)
         let paths = tracks
             .sorted(by: { $0.usageCount < $1.usageCount })
             .compactMap { track -> HeatPath? in
                 guard track.coordinates.count > 1 else { return nil }
-                let path = CGMutablePath()
-                for (index, coordinate) in track.coordinates.enumerated() {
-                    let point = snapshot.point(for: coordinate)
-                    if index == 0
-                        || RouteCoordinateOps.crossesAntimeridian(
-                            from: track.coordinates[index - 1],
-                            to: coordinate
-                        ) {
-                        path.move(to: point)
-                    } else {
-                        path.addLine(to: point)
-                    }
-                }
                 return HeatPath(
-                    path: path,
+                    path: frame.path(for: track.coordinates),
                     intensity: MovesShareHeatScale.intensity(
                         frequency: track.usageCount,
                         maximum: maximumUsage
@@ -1528,11 +1557,11 @@ private enum MovesShareMapRenderer {
             }
 
         let maximumVisits = max(places.map(\.visitCount).max() ?? 1, 1)
-        let canvas = CGRect(origin: .zero, size: canvasSize)
+        let canvas = CGRect(origin: .zero, size: frame.size)
         let points = places
             .sorted(by: { $0.visitCount < $1.visitCount })
             .compactMap { place -> HeatPoint? in
-                let point = snapshot.point(for: place.coordinate)
+                let point = frame.point(for: place.coordinate)
                 guard canvas.insetBy(dx: -80, dy: -80).contains(point) else { return nil }
                 return HeatPoint(
                     point: point,
@@ -1621,26 +1650,14 @@ private enum MovesShareMapRenderer {
 
     private static func drawTracks(
         _ tracks: [MovesShareTrack],
-        on snapshot: MKMapSnapshotter.Snapshot,
+        on frame: ShareMapFrame,
         context: CGContext
     ) {
         context.setLineCap(.round)
         context.setLineJoin(.round)
 
         for track in tracks where track.coordinates.count > 1 {
-            let path = CGMutablePath()
-            for (index, coordinate) in track.coordinates.enumerated() {
-                let point = snapshot.point(for: coordinate)
-                if index == 0
-                    || RouteCoordinateOps.crossesAntimeridian(
-                        from: track.coordinates[index - 1],
-                        to: coordinate
-                    ) {
-                    path.move(to: point)
-                } else {
-                    path.addLine(to: point)
-                }
-            }
+            let path = frame.path(for: track.coordinates)
 
             context.addPath(path)
             context.setStrokeColor(UIColor.black.withAlphaComponent(0.32).cgColor)
@@ -1656,7 +1673,7 @@ private enum MovesShareMapRenderer {
 
     private static func drawCalendarTracks(
         _ tracks: [MovesShareTrack],
-        on snapshot: MKMapSnapshotter.Snapshot,
+        on frame: ShareMapFrame,
         context: CGContext
     ) {
         context.saveGState()
@@ -1664,19 +1681,7 @@ private enum MovesShareMapRenderer {
         context.setLineJoin(.round)
 
         for track in tracks where track.coordinates.count > 1 {
-            let path = CGMutablePath()
-            for (index, coordinate) in track.coordinates.enumerated() {
-                let point = snapshot.point(for: coordinate)
-                if index == 0
-                    || RouteCoordinateOps.crossesAntimeridian(
-                        from: track.coordinates[index - 1],
-                        to: coordinate
-                    ) {
-                    path.move(to: point)
-                } else {
-                    path.addLine(to: point)
-                }
-            }
+            let path = frame.path(for: track.coordinates)
 
             context.addPath(path)
             context.setStrokeColor(UIColor.black.withAlphaComponent(0.42).cgColor)
@@ -1693,14 +1698,13 @@ private enum MovesShareMapRenderer {
 
     private static func drawCalendarPlaces(
         _ coordinates: [CLLocationCoordinate2D],
-        on snapshot: MKMapSnapshotter.Snapshot,
-        context: CGContext,
-        canvasSize: CGSize
+        on frame: ShareMapFrame,
+        context: CGContext
     ) {
-        let canvas = CGRect(origin: .zero, size: canvasSize)
+        let canvas = CGRect(origin: .zero, size: frame.size)
 
         for coordinate in coordinates {
-            let point = snapshot.point(for: coordinate)
+            let point = frame.point(for: coordinate)
             guard canvas.insetBy(dx: -8, dy: -8).contains(point) else { continue }
             context.setFillColor(UIColor.white.withAlphaComponent(0.96).cgColor)
             context.fillEllipse(in: CGRect(x: point.x - 6, y: point.y - 6, width: 12, height: 12))
@@ -1711,16 +1715,15 @@ private enum MovesShareMapRenderer {
 
     private static func drawPlaces(
         _ places: [MovesSharePlace],
-        on snapshot: MKMapSnapshotter.Snapshot,
+        on frame: ShareMapFrame,
         context: CGContext,
-        showsLabels: Bool,
-        canvasSize: CGSize
+        showsLabels: Bool
     ) {
-        let canvas = CGRect(origin: .zero, size: canvasSize)
+        let canvas = CGRect(origin: .zero, size: frame.size)
         let markerRadius: CGFloat = showsLabels ? 13 : 9
 
         for (index, place) in places.reversed().enumerated() {
-            let point = snapshot.point(for: place.coordinate)
+            let point = frame.point(for: place.coordinate)
             guard canvas.insetBy(dx: -markerRadius, dy: -markerRadius).contains(point) else { continue }
 
             context.setFillColor(UIColor.white.withAlphaComponent(0.96).cgColor)
@@ -1798,6 +1801,7 @@ private struct MovesShareCard: View {
     let aspect: MovesShareAspect
     let mapImage: UIImage?
     let calendarMapImages: [String: UIImage]
+    let areaImages: [String: UIImage]
 
     private var primary: Color { background.isLight ? .black : .white }
     private var secondary: Color { primary.opacity(background.isLight ? 0.62 : 0.76) }
@@ -1827,6 +1831,8 @@ private struct MovesShareCard: View {
                         placesContent
                     case .placeMap, .tracks, .heatMap:
                         mapContent
+                    case .areas:
+                        areasContent
                     case .calendar:
                         calendarContent
                     case .activeDays:
@@ -2006,8 +2012,7 @@ private struct MovesShareCard: View {
             if let mapImage {
                 Image(uiImage: mapImage)
                     .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .aspectRatio(mapImage.size, contentMode: .fit)
             } else {
                 Rectangle()
                     .fill(primary.opacity(0.10))
@@ -2018,10 +2023,7 @@ private struct MovesShareCard: View {
                     }
             }
         }
-        .frame(width: contentWidth)
-        .frame(maxHeight: .infinity)
-        .clipped()
-        .overlay(alignment: .bottomLeading) {
+        .overlay(alignment: .topLeading) {
             HStack(spacing: scaled(12, minimum: 8)) {
                 if design == .placeMap {
                     mapStatPill(
@@ -2054,13 +2056,54 @@ private struct MovesShareCard: View {
             }
             .fixedSize(horizontal: true, vertical: true)
             .padding(.leading, scaled(30, minimum: 18))
-            .padding(.bottom, scaled(30, minimum: 18))
+            .padding(.top, scaled(30, minimum: 18))
         }
         .clipShape(RoundedRectangle(cornerRadius: scaled(30, minimum: 18), style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: scaled(30, minimum: 18), style: .continuous)
                 .stroke(.white.opacity(0.55), lineWidth: scaled(3, minimum: 2))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var areasContent: some View {
+        let grid = aspect.areaGrid(count: snapshot.areas.count)
+        let size = aspect.areaTileSize(count: snapshot.areas.count)
+
+        return Grid(horizontalSpacing: MovesShareAspect.areaSpacing, verticalSpacing: MovesShareAspect.areaSpacing) {
+            ForEach(0..<grid.rows, id: \.self) { row in
+                GridRow {
+                    ForEach(snapshot.areas.dropFirst(row * grid.columns).prefix(grid.columns)) { area in
+                        areaTile(area, size: size)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func areaTile(_ area: MovesShareArea, size: CGSize) -> some View {
+        let shape = RoundedRectangle(cornerRadius: scaled(24, minimum: 15), style: .continuous)
+
+        return Group {
+            if let image = areaImages[area.id] {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Rectangle().fill(primary.opacity(0.10))
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .overlay(alignment: .topLeading) {
+            mapStatPill(
+                symbol: "mappin.and.ellipse",
+                value: "\(area.visitCount) \(area.visitCount == 1 ? "visit" : "visits") · \(area.title)"
+            )
+            .padding(scaled(16, minimum: 10))
+        }
+        .clipShape(shape)
+        .overlay { shape.stroke(.white.opacity(0.55), lineWidth: scaled(3, minimum: 2)) }
     }
 
     private var calendarContent: some View {

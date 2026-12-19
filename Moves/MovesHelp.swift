@@ -185,7 +185,8 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "Missing observations, incomplete history, and estimated moves can affect totals and connection counts. Treat statistics as a summary of recorded data, not a complete account of every trip."
                 ]),
                 .init("Share a result", paragraphs: [
-                    "Use Create & Share to choose a supported map or statistics design and time span. Review the selected period before sharing because location and place names can be sensitive."
+                    "Use Create & Share to choose a supported map or statistics design and time span. Review the selected period before sharing because location and place names can be sensitive.",
+                    "Share images with maps always show the complete route, up to the whole world. When your places are far apart, Busiest Areas adds a collage of close-up maps of the areas you visited most."
                 ])
             ]
         case .importing:

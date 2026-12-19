@@ -241,8 +241,7 @@ struct MovesHistoryMapView: View {
     @State private var visibleRegion: MKCoordinateRegion
     @State private var isShowingDatePicker = false
     @State private var isPreparingShareImage = false
-    @State private var shareImage: UIImage?
-    @State private var isShowingShareSheet = false
+    @State private var shareRequest: ShareImageRequest?
 
     init(initialDate: Date) {
         _selectedDate = State(initialValue: initialDate)
@@ -341,11 +340,7 @@ struct MovesHistoryMapView: View {
                     onDismiss: { isShowingDatePicker = false }
                 )
             }
-            .sheet(isPresented: $isShowingShareSheet, onDismiss: { shareImage = nil }) {
-                if let shareImage {
-                    MovesActivityView(activityItems: [shareImage])
-                }
-            }
+            .shareImageSheet($shareRequest)
     }
 
     private var dataRefreshKey: String {
@@ -599,17 +594,24 @@ struct MovesHistoryMapView: View {
     private func createShareImage() async {
         isPreparingShareImage = true
         defer { isPreparingShareImage = false }
-        shareImage = await HistoryMapImageRenderer.render(
-            region: visibleRegion,
+        // Keep a framing the user chose. The automatic camera cannot zoom out far
+        // enough for routes around the globe, so frame everything shown instead.
+        let maximumSize = CGSize(width: 1_600, height: 1_100)
+        let keepsFraming = camera.positionedByUser && visibleRegion.span.longitudeDelta < 150
+        let completeFrame = keepsFraming ? nil : ShareMapFrame.fitting(
+            paths: tracks.map(\.coordinates) + places.map { [$0.coordinate] },
+            maximumSize: maximumSize
+        )
+        let frame = completeFrame ?? ShareMapFrame.framing(visibleRegion, maximumSize: maximumSize)
+        guard let image = await HistoryMapImageRenderer.render(
+            frame: frame,
             tracks: tracks,
             places: places,
             display: display,
             mapType: display == .fog ? .satellite : baseMap.snapshotType,
             title: selectedPeriod.label(for: selectedPeriodStart)
-        )
-        if shareImage != nil {
-            isShowingShareSheet = true
-        }
+        ) else { return }
+        shareRequest = await ShareImageRequest.make([(name: "Moves-history-map", image: image)])
     }
 
     private func routeTint(for mode: TransportMode) -> Color {
@@ -646,24 +648,26 @@ private struct HeatMapDot: View {
 
 private enum HistoryMapImageRenderer {
     static func render(
-        region: MKCoordinateRegion,
+        frame: ShareMapFrame,
         tracks: [MovesHistoryMapView.Track],
         places: [MovesHistoryMapView.Place],
         display: MovesHistoryMapView.Display,
         mapType: MKMapType,
         title: String
     ) async -> UIImage? {
-        let size = CGSize(width: 1_600, height: 1_100)
-        let options = MKMapSnapshotter.Options()
-        options.region = region
-        options.size = size
-        options.mapType = mapType
-        options.showsBuildings = mapType != .satellite
-
-        guard let snapshot = try? await MKMapSnapshotter(options: options).start() else { return nil }
-        let renderer = UIGraphicsImageRenderer(size: size)
+        let size = frame.size
+        guard let base = try? await ShareMapSnapshotter.image(
+            frame: frame,
+            mapType: mapType,
+            interfaceStyle: UITraitCollection.current.userInterfaceStyle,
+            showsBuildings: mapType != .satellite
+        ) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { context in
-            snapshot.image.draw(in: CGRect(origin: .zero, size: size))
+            base.draw(in: CGRect(origin: .zero, size: size))
             let cgContext = context.cgContext
 
             if display == .fog {
@@ -672,20 +676,8 @@ private enum HistoryMapImageRenderer {
             }
 
             for track in tracks where (track.transportMode != .plane || track.usesDetailedRoute) && track.coordinates.count > 1 {
-                let path = UIBezierPath()
-                for (index, coordinate) in track.coordinates.enumerated() {
-                    let point = snapshot.point(for: coordinate)
-                    if index == 0
-                        || RouteCoordinateOps.crossesAntimeridian(
-                            from: track.coordinates[index - 1],
-                            to: coordinate
-                        ) {
-                        path.move(to: point)
-                    } else {
-                        path.addLine(to: point)
-                    }
-                }
-                cgContext.addPath(path.cgPath)
+                let path = frame.path(for: track.coordinates)
+                cgContext.addPath(path)
                 let color = display == .heatMap
                     ? UIColor.systemOrange.withAlphaComponent(0.25)
                     : display == .fog
@@ -697,7 +689,7 @@ private enum HistoryMapImageRenderer {
                     cgContext.setLineCap(.round)
                     cgContext.setLineJoin(.round)
                     cgContext.strokePath()
-                    cgContext.addPath(path.cgPath)
+                    cgContext.addPath(path)
                 }
                 cgContext.setStrokeColor(color.cgColor)
                 cgContext.setLineWidth(display == .heatMap ? 4 : (display == .fog ? 5 : 7))
@@ -708,7 +700,7 @@ private enum HistoryMapImageRenderer {
 
             for track in tracks where track.transportMode == .plane && !track.usesDetailedRoute {
                 for coordinate in [track.coordinates.first, track.coordinates.last].compactMap({ $0 }) {
-                    let point = snapshot.point(for: coordinate)
+                    let point = frame.point(for: coordinate)
                     let radius: CGFloat = display == .fog ? 6 : 7
                     cgContext.setFillColor(
                         (display == .fog ? UIColor.systemYellow : UIColor.systemTeal).cgColor
@@ -732,7 +724,7 @@ private enum HistoryMapImageRenderer {
 
             if display == .standard {
                 for place in places {
-                    let point = snapshot.point(for: place.coordinate)
+                    let point = frame.point(for: place.coordinate)
                     let radius: CGFloat = place.visitCount > 1 ? 14 : 10
                     cgContext.setFillColor(UIColor.systemTeal.cgColor)
                     cgContext.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2))
@@ -743,7 +735,7 @@ private enum HistoryMapImageRenderer {
             } else if display == .heatMap {
                 let maximum = max(places.map(\.visitCount).max() ?? 1, 1)
                 for place in places {
-                    let point = snapshot.point(for: place.coordinate)
+                    let point = frame.point(for: place.coordinate)
                     let intensity = MovesShareHeatScale.intensity(frequency: place.visitCount, maximum: maximum)
                     let radius = 20 + intensity * 55
                     let colors = [

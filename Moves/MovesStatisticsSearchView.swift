@@ -670,7 +670,6 @@ struct MovesStatisticsSearchView: View {
 
                     NavigationLink {
                         MovesShareGalleryView(
-                            dayTimelines: dayTimelines,
                             initialDate: initialDate,
                             showsDismissButton: false
                         )
