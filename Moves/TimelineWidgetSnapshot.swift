@@ -155,7 +155,7 @@ extension TimelineWidgetSnapshot {
         return TimelineWidgetSnapshot(
             generatedAt: .now,
             dayKey: dayTimeline.dayKey,
-            dayTitle: dayTimeline.dayStart.formatted(.dateTime.weekday(.wide).day().month(.abbreviated)),
+            dayTitle: dayTimeline.displayDate.formatted(.dateTime.weekday(.wide).day().month(.abbreviated)),
             totalDistanceMeters: totalDistance,
             visitedLocationCount: dayTimeline.uniqueLocationCount,
             moveCount: dayTimeline.moves.count,

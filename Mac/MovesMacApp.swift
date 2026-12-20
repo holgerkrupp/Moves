@@ -1587,7 +1587,7 @@ private struct MovesMacBrowser: View {
 
     private var recentItems: [MacRecentItem] {
         sidebarTimelines.prefix(8).map { timeline in
-            MacRecentItem(id: "day-\(timeline.dayKey)", title: timeline.dayStart.formatted(date: .abbreviated, time: .omitted), subtitle: summary(for: timeline), icon: "calendar", selection: .day(timeline.dayKey))
+            MacRecentItem(id: "day-\(timeline.dayKey)", title: timeline.displayDate.formatted(date: .abbreviated, time: .omitted), subtitle: summary(for: timeline), icon: "calendar", selection: .day(timeline.dayKey))
         }
     }
 
@@ -1595,7 +1595,7 @@ private struct MovesMacBrowser: View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return recordedTimelines }
         return recordedTimelines.filter { timeline in
-            timeline.dayStart.formatted(date: .long, time: .omitted).localizedCaseInsensitiveContains(query) ||
+            timeline.displayDate.formatted(date: .long, time: .omitted).localizedCaseInsensitiveContains(query) ||
             timeline.places.contains { $0.matches(searchQuery: query) } ||
             timeline.moves.contains { $0.transportMode.title.localizedCaseInsensitiveContains(query) }
         }
@@ -2030,7 +2030,7 @@ private struct MovesMacBrowser: View {
     }
 
     private var datePickerToolbarTitle: String {
-        selectedTimelineForExport?.dayStart.formatted(.dateTime.month(.abbreviated).day()) ?? "Jump to Date"
+        selectedTimelineForExport?.displayDate.formatted(.dateTime.month(.abbreviated).day()) ?? "Jump to Date"
     }
 
     private func jumpToDate(_ date: Date) {
@@ -2098,7 +2098,7 @@ private struct MovesMacBrowser: View {
                 Section("Search Results") {
                     ForEach(filteredTimelines) { timeline in
                         MacSidebarRow(
-                            title: timeline.dayStart.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()),
+                            title: timeline.displayDate.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()),
                             subtitle: summary(for: timeline),
                             systemImage: "calendar.day.timeline.left"
                         )
@@ -2131,7 +2131,7 @@ private struct MovesMacBrowser: View {
                             ForEach(year.months) { month in
                                 DisclosureGroup {
                                     ForEach(month.days) { timeline in
-                                        MacSidebarRow(title: timeline.dayStart.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()), subtitle: summary(for: timeline), systemImage: "calendar.day.timeline.left")
+                                        MacSidebarRow(title: timeline.displayDate.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()), subtitle: summary(for: timeline), systemImage: "calendar.day.timeline.left")
                                             .tag(MacSelection.day(timeline.dayKey))
                                     }
                                 } label: {
@@ -2232,7 +2232,7 @@ private struct MacWorkspace: View {
 
     var body: some View {
         workspaceContent
-        .navigationTitle(selectedDay?.dayStart.formatted(date: .long, time: .omitted) ?? "History")
+        .navigationTitle(selectedDay?.displayDate.formatted(date: .long, time: .omitted) ?? "History")
         .toolbar { ToolbarItem(placement: .primaryAction) { if !searchText.isEmpty { Text("Filtered").font(.caption).foregroundStyle(.secondary) } } }
     }
 
@@ -2401,20 +2401,23 @@ private struct MacDayWorkspace: View {
     }
 
     private func setTransportMode(_ mode: TransportMode, for moves: [MoveSegment]) {
-        let changedMoves = moves.filter { $0.transportMode != mode }
+        let changedMoves = moves.filter { $0.transportMode != mode || $0.isTransportModeGuess }
         guard !changedMoves.isEmpty else { return }
 
-        let previousValues = changedMoves.map { ($0, $0.transportMode) }
+        let previousValues = changedMoves.map {
+            ($0, $0.transportMode, $0.transportModeProvenance, $0.transportModeConfidenceRawValue)
+        }
         changedMoves.forEach {
-            $0.transportMode = mode
-            $0.clearCachedRouteCoordinates()
+            if $0.transportMode != mode { $0.clearCachedRouteCoordinates() }
+            $0.setTransportMode(mode, provenance: .manual)
         }
 
         do {
             try modelContext.save()
         } catch {
-            previousValues.forEach { move, transportMode in
-                move.transportMode = transportMode
+            previousValues.forEach { move, transportMode, provenance, confidence in
+                move.setTransportMode(transportMode, provenance: provenance)
+                move.transportModeConfidenceRawValue = confidence
             }
             transportModeSaveError = error.localizedDescription
         }
@@ -2457,14 +2460,22 @@ private struct MacDayWorkspace: View {
         move.manualRouteCoordinates ?? MoveRouteGeometry.rawCoordinates(for: move)
     }
 
+    /// Time on the clock of where it happened, marked when that is not this Mac's zone.
+    private static func localTime(_ date: Date, _ place: VisitPlace?) -> String {
+        let zone = TimelineTimeZones.zone(place?.timeZoneIdentifier) ?? .current
+        let time = TimelineTimeZones.time(date, in: zone)
+        guard TimelineTimeZones.differs(zone, .current, at: date) else { return time }
+        return "\(time) \(TimelineTimeZones.label(zone, at: date))"
+    }
+
     private var rows: [MacActivityRow] {
         let places = day.places.map { place in
             let photoSummary = place.photoAssetIDs.isEmpty ? nil : "\(place.photoAssetIDs.count) Apple Photos asset(s)"
             let metadata = [photoSummary, place.comment ?? "Visit"].compactMap { $0 }.joined(separator: " · ")
-            return MacActivityRow(startTime: place.arrivalDate.formatted(date: .omitted, time: .shortened), title: place.displayTitle, icon: place.photoAssetIDs.isEmpty ? "mappin.and.ellipse" : "photo.on.rectangle.angled", details: place.departureDate.map { "Until \($0.formatted(date: .omitted, time: .shortened))" } ?? "Still here", metadata: metadata, selection: .place(place.id), sortDate: place.arrivalDate)
+            return MacActivityRow(startTime: Self.localTime(place.arrivalDate, place), title: place.displayTitle, icon: place.photoAssetIDs.isEmpty ? "mappin.and.ellipse" : "photo.on.rectangle.angled", details: place.departureDate.map { "Until \(Self.localTime($0, place))" } ?? "Still here", metadata: metadata, selection: .place(place.id), sortDate: place.arrivalDate)
         }
         let moves = day.moves.map { move in
-            MacActivityRow(startTime: move.timelineStartDate.formatted(date: .omitted, time: .shortened), title: move.transportMode.title, icon: move.transportMode.symbolName, details: "\(formatDistance(move.distanceMeters)) · \(formatDuration(move.timelineDuration))", metadata: move.comment ?? "\(move.samples.count) samples", selection: .move(move.id), sortDate: move.timelineStartDate)
+            MacActivityRow(startTime: Self.localTime(move.timelineStartDate, move.startPlace), title: move.isTransportModeGuess ? "\(move.transportMode.title)?" : move.transportMode.title, icon: move.transportMode.symbolName, details: "\(formatDistance(move.distanceMeters)) · \(formatDuration(move.timelineDuration))", metadata: move.comment ?? "\(move.samples.count) samples", selection: .move(move.id), sortDate: move.timelineStartDate)
         }
         return places + moves
     }
@@ -2842,7 +2853,7 @@ private struct MacInspector: View {
 
     private func dayInspector(_ day: DayTimeline) -> some View {
         Form {
-            Section("Day") { LabeledContent("Date", value: day.dayStart.formatted(date: .long, time: .omitted)); LabeledContent("Day key", value: day.dayKey) }
+            Section("Day") { LabeledContent("Date", value: day.displayDate.formatted(date: .long, time: .omitted)); LabeledContent("Day key", value: day.dayKey) }
             Section("Activity") { LabeledContent("Places", value: day.places.count.formatted()); LabeledContent("Moves", value: day.moves.count.formatted()); LabeledContent("Samples", value: day.samples.count.formatted()) }
             Section("Record") { LabeledContent("Created", value: day.createdAt.formatted(date: .abbreviated, time: .shortened)) }
             Section("Actions") {
@@ -2851,9 +2862,15 @@ private struct MacInspector: View {
         }
     }
 
+    private func localDateTime(_ date: Date, _ place: VisitPlace?) -> String {
+        var style = Date.FormatStyle.dateTime.day().month(.wide).year().hour().minute().timeZone()
+        style.timeZone = TimelineTimeZones.zone(place?.timeZoneIdentifier) ?? .current
+        return date.formatted(style)
+    }
+
     private func placeInspector(_ place: VisitPlace) -> some View {
         Form {
-            Section("Place") { Text(place.displayTitle).font(.headline); LabeledContent("Arrived", value: place.arrivalDate.formatted(date: .long, time: .shortened)); if let departure = place.departureDate { LabeledContent("Departed", value: departure.formatted(date: .omitted, time: .shortened)) } }
+            Section("Place") { Text(place.displayTitle).font(.headline); LabeledContent("Arrived", value: localDateTime(place.arrivalDate, place)); if let departure = place.departureDate { LabeledContent("Departed", value: localDateTime(departure, place)) } }
             Section("Location") { LabeledContent("Latitude", value: place.latitude.formatted(.number.precision(.fractionLength(5)))); LabeledContent("Longitude", value: place.longitude.formatted(.number.precision(.fractionLength(5)))); LabeledContent("Accuracy", value: "±\(MovesMeasurementFormatter.accuracy(meters: place.horizontalAccuracy))") }
             if let comment = place.comment, !comment.isEmpty { Section("Comment") { Text(comment) } }
 #if DEBUG
@@ -2882,7 +2899,13 @@ private struct MacInspector: View {
                         Label(mode.title, systemImage: mode.symbolName).tag(mode)
                     }
                 }
-                LabeledContent("Started", value: move.timelineStartDate.formatted(date: .long, time: .shortened))
+                LabeledContent("Started", value: localDateTime(move.timelineStartDate, move.startPlace))
+                LabeledContent("Finished", value: localDateTime(move.endDate, move.endPlace ?? move.startPlace))
+                if move.isTransportModeGuess, move.transportMode != .unknown {
+                    Button("Confirm \(move.transportMode.title)", systemImage: "checkmark") {
+                        setTransportMode(move.transportMode, for: move)
+                    }
+                }
                 LabeledContent("Duration", value: formatDuration(move.timelineDuration))
                 LabeledContent("Distance", value: formatDistance(move.distanceMeters))
             }
@@ -2896,21 +2919,27 @@ private struct MacInspector: View {
     }
 
     private func setTransportMode(_ mode: TransportMode, for move: MoveSegment) {
-        guard move.transportMode != mode else { return }
+        let changesMode = move.transportMode != mode
+        // Choosing the same mode confirms a guess.
+        guard changesMode || move.isTransportModeGuess else { return }
 
+        let previousConfidence = move.transportModeConfidenceRawValue
         let previousMode = move.transportMode
         let previousProvenance = move.transportModeProvenance
         let previousManualCoordinates = move.manualRouteCoordinatesData
 
         move.setTransportMode(mode, provenance: .manual)
-        move.clearCachedRouteCoordinates()
-        move.clearManualRouteCoordinates()
+        if changesMode {
+            move.clearCachedRouteCoordinates()
+            move.clearManualRouteCoordinates()
+        }
 
         do {
             try modelContext.save()
             TimelineMutationNotifier.didChange(dayKey: move.dayTimeline?.dayKey, objectID: move.id)
         } catch {
             move.setTransportMode(previousMode, provenance: previousProvenance)
+            move.transportModeConfidenceRawValue = previousConfidence
             move.manualRouteCoordinatesData = previousManualCoordinates
             transportModeSaveError = error.localizedDescription
         }

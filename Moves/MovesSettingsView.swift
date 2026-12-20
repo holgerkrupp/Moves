@@ -795,6 +795,7 @@ private struct SettingsAppearanceDetailView: View {
 private struct SettingsTrackingDetailView: View {
     let captureManager: MovesLocationCaptureManager
     @Binding var automaticallyFillsVisitGaps: Bool
+    @AppStorage(RailwayTrackSettings.isEnabledKey) private var checksRailwayTracks = false
 
     var body: some View {
         ScrollView {
@@ -806,6 +807,12 @@ private struct SettingsTrackingDetailView: View {
                 SettingsCard(title: "Background Tracking") {
                     Toggle("Automatically fill missing moves", isOn: $automaticallyFillsVisitGaps)
                     Text("When iOS reports two consecutive visits without movement between them, Moves creates an estimated move from the available location and motion data.")
+                        .settingsHelpText()
+                }
+
+                SettingsCard(title: "Train Detection") {
+                    Toggle("Check railway tracks automatically", isOn: $checksRailwayTracks)
+                    Text("Compares newly recorded trips with railway tracks from OpenStreetMap to recognize trains. This sends the areas around your trips (for long trips, small areas that roughly show the course) to overpass-api.de. Requires “Automatically fill missing moves”.")
                         .settingsHelpText()
                 }
 

@@ -4050,8 +4050,16 @@ final class TimelineAssemblerTests: XCTestCase {
         let fixture = try makeMultimodalPersistenceFixture()
         let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
         _ = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
-        let inferred = try fixture.context.fetch(FetchDescriptor<VisitPlace>()).filter { $0.provenance == .inferredLocationSamples }
-        let place = try XCTUnwrap(inferred.first)
+        let inferred = try fixture.context.fetch(FetchDescriptor<VisitPlace>(sortBy: [SortDescriptor(\.arrivalDate)]))
+            .filter { $0.provenance == .inferredLocationSamples }
+        // Only a stop between two movements is inside the evidence window once
+        // the stationary windows are withheld; the fetch order is arbitrary.
+        let moving = windows.filter { $0.kind != .stationary }
+        let firstStart = try XCTUnwrap(moving.map(\.startDate).min())
+        let lastEnd = try XCTUnwrap(moving.map(\.endDate).max())
+        let place = try XCTUnwrap(inferred.first {
+            $0.arrivalDate >= firstStart && ($0.departureDate ?? .distantFuture) <= lastEnd
+        })
         let originalArrival = place.arrivalDate
         let originalDeparture = place.departureDate
         let originalID = place.id
@@ -4062,7 +4070,13 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(place.id, originalID)
         XCTAssertEqual(place.arrivalDate, originalArrival)
         XCTAssertEqual(place.departureDate, originalDeparture)
-        let protected = try XCTUnwrap(inferred.first { $0.id != originalID })
+        // A leg into an annotated stop is protected, and so is the stop at its
+        // other end; annotate one that is not a neighbor.
+        let protected = try XCTUnwrap(inferred.last { other in
+            other.id != originalID && !(other.incomingMoves + other.outgoingMoves).contains {
+                $0.startPlace?.id == originalID || $0.endPlace?.id == originalID
+            }
+        })
         protected.userLabel = "Keep this annotation"
         try fixture.context.save()
         let withoutStays = windows.filter { $0.kind != .stationary }
@@ -4850,5 +4864,99 @@ final class TimelineDayPresentationWorkerTests: XCTestCase {
         XCTAssertEqual(snapshot.moves.count, TimelinePresentationLimits.maxLoadedMoves)
         XCTAssertEqual(snapshot.totalSampleCount, TimelinePresentationLimits.maxLoadedSamples + 1)
         XCTAssertEqual(snapshot.samples.count, TimelinePresentationLimits.maxLoadedSamples)
+    }
+}
+
+@MainActor
+final class TimelineTimeZoneTests: XCTestCase {
+    private let munich = TimeZone(identifier: "Europe/Berlin")!
+    private let sanDiego = TimeZone(identifier: "America/Los_Angeles")!
+    private let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+    private let sydney = TimeZone(identifier: "Australia/Sydney")!
+
+    private func date(_ month: Int, _ day: Int, _ hour: Int, _ zone: TimeZone) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        return calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour))!
+    }
+
+    func testFlyingWestAndEastStretchesAndShrinksTheDate() throws {
+        let fixes = [
+            TimelineZoneFix(since: date(5, 30, 8, munich), zone: munich),
+            TimelineZoneFix(since: date(6, 1, 15, sanDiego), zone: sanDiego),
+            // Leaves San Diego June 10 at 15:00 and lands June 11 at 11:00.
+            TimelineZoneFix(since: date(6, 11, 11, munich), zone: munich),
+        ]
+        func hours(_ key: String) throws -> Double {
+            try XCTUnwrap(TimelineDayProjection.window(dayKey: key, fixes: fixes)).duration / 3600
+        }
+        XCTAssertEqual(try hours("2026-06-01"), 33)
+        XCTAssertEqual(try hours("2026-06-05"), 24)
+        XCTAssertEqual(try hours("2026-06-11"), 15)
+        // Consecutive dates neither overlap nor leave a gap.
+        for (first, second) in [("2026-05-31", "2026-06-01"), ("2026-06-01", "2026-06-02"), ("2026-06-10", "2026-06-11")] {
+            XCTAssertEqual(TimelineDayProjection.window(dayKey: first, fixes: fixes)?.end,
+                           TimelineDayProjection.window(dayKey: second, fixes: fixes)?.start)
+        }
+    }
+
+    func testDateLineSkipsAndRepeatsDates() throws {
+        let departure = date(6, 1, 22, sanDiego)
+        let arrival = date(6, 3, 6, sydney)
+        XCTAssertEqual(TimelineDayProjection.skippedDayKeys(departure: departure, from: sanDiego,
+                                                            arrival: arrival, to: sydney), ["2026-06-02"])
+        XCTAssertEqual(TimelineDayProjection.skippedDayKeys(departure: arrival, from: sydney,
+                                                            arrival: arrival.addingTimeInterval(14 * 3600), to: sanDiego), [])
+        // Tokyo June 1 19:00 to San Diego June 1 13:00: June 1 is one long day.
+        let fixes = [
+            TimelineZoneFix(since: date(5, 30, 8, tokyo), zone: tokyo),
+            TimelineZoneFix(since: date(6, 1, 13, sanDiego), zone: sanDiego),
+        ]
+        let window = try XCTUnwrap(TimelineDayProjection.window(dayKey: "2026-06-01", fixes: fixes))
+        XCTAssertEqual(window.start, date(6, 1, 0, tokyo))
+        XCTAssertEqual(window.end, date(6, 2, 0, sanDiego))
+    }
+
+    func testRowsWithoutAZoneInheritFromNeighbors() {
+        let zones = TimelineTimeZones.fill(
+            [(nil, nil), (munich, nil), (nil, nil), (nil, sanDiego)], device: tokyo
+        )
+        XCTAssertEqual(zones.map(\.start), [munich, munich, sanDiego, sanDiego])
+        XCTAssertEqual(zones.map(\.end), [munich, sanDiego, sanDiego, sanDiego])
+    }
+
+    func testPresentationIncludesRecordsOfAStretchedDayWithoutMovingThem() async throws {
+        let container = try MovesTimelineStore.makeContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        func insert(_ arrival: Date, _ zone: TimeZone) -> VisitPlace {
+            let place = VisitPlace(arrivalDate: arrival, departureDate: arrival.addingTimeInterval(3600),
+                                   latitude: 48, longitude: 11, horizontalAccuracy: 20)
+            place.timeZoneIdentifier = zone.identifier
+            context.insert(place)
+            return place
+        }
+        _ = insert(date(6, 1, 8, munich), munich)
+        // 23:00 in San Diego is already June 2 in Munich.
+        let late = insert(date(6, 1, 23, sanDiego), sanDiego)
+        try context.save()
+
+        let snapshot = try await TimelineDayPresentationWorker(modelContainer: container)
+            .snapshot(dayStart: date(6, 1, 0, munich), dayKey: "2026-06-01")
+
+        XCTAssertTrue(snapshot.places.contains { $0.id == late.id })
+        XCTAssertEqual(snapshot.window?.duration, 33 * 3600)
+        XCTAssertEqual(snapshot.travel?.offsetChange, -9 * 3600)
+        XCTAssertNil(late.dayTimeline)
+    }
+
+    func testOnlyUncertainAutomaticModesAreGuesses() {
+        let move = MoveSegment(dedupeKey: "guess", startDate: date(6, 1, 8, munich), endDate: date(6, 1, 9, munich),
+                               transportMode: .automotive, distanceMeters: 1_000, stepCount: nil)
+        XCTAssertFalse(move.isTransportModeGuess, "History without stored confidence is not flagged")
+        move.transportModeConfidenceRawValue = TransportModeConfidence.weak.rawValue
+        XCTAssertTrue(move.isTransportModeGuess)
+        move.setTransportMode(.automotive, provenance: .manual)
+        XCTAssertFalse(move.isTransportModeGuess)
+        XCTAssertNil(move.transportModeConfidenceRawValue)
     }
 }

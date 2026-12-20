@@ -2551,8 +2551,18 @@ enum RailwayTrackEvidence {
     }
 }
 
-/// Optional public-infrastructure lookup for an explicitly requested repair.
-/// Automatic/background inference can only reuse the bounded in-memory cache.
+/// Opt-in for loading railway tracks while trips are recorded.
+enum RailwayTrackSettings {
+    static let isEnabledKey = "Moves.railway.checksTracksAutomatically"
+
+    static func isEnabled(userDefaults: UserDefaults = .standard) -> Bool {
+        userDefaults.bool(forKey: isEnabledKey)
+    }
+}
+
+/// Optional public-infrastructure lookup, for an explicitly requested repair or
+/// with `RailwayTrackSettings` turned on. Other automatic inference can only
+/// reuse the bounded in-memory cache.
 actor RailwayTrackEvidenceStore {
     static let shared = RailwayTrackEvidenceStore()
     private struct Entry {
@@ -2576,7 +2586,7 @@ actor RailwayTrackEvidenceStore {
     private var fetching = Set<[RailwayTrackEvidence.Bounds]>()
 
     /// Whether the leg runs on railway tracks, or `nil` when they could not be
-    /// compared. Only an explicit repair may load them.
+    /// compared. `allowsNetwork` permits loading them.
     func followsTracks(_ locations: [CLLocation], allowsNetwork: Bool) async -> Bool? {
         let observed = RailwayTrackEvidence.reliableLocations(locations)
         let areas = RailwayTrackEvidence.searchAreas(for: observed)

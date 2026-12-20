@@ -25,6 +25,7 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
     let dayKey: String?
     var provenanceRawValue: String? = nil
     var departureIsInferred: Bool? = nil
+    var timeZoneIdentifier: String? = nil
 
     var isInferredStay: Bool {
         provenanceRawValue == VisitPlaceProvenance.inferredLocationSamples.rawValue
@@ -67,6 +68,7 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
         dayKey = place.dayTimeline?.dayKey
         provenanceRawValue = place.provenanceRawValue
         departureIsInferred = place.departureIsInferred
+        timeZoneIdentifier = place.timeZoneIdentifier
     }
 }
 
@@ -152,6 +154,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     let rawRouteCoordinates: [RouteCoordinateStoragePoint]
     let routeCacheSignature: String
     let dayKey: String?
+    var isTransportModeGuess: Bool? = nil
 
     var transportMode: TransportMode {
         TransportMode(rawValue: transportModeRawValue) ?? .unknown
@@ -229,6 +232,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
             rawRouteCoordinates = []
         }
         dayKey = move.dayTimeline?.dayKey
+        isTransportModeGuess = move.isTransportModeGuess && !self.usesImportedRoute && !usesHealthWorkoutRoute
     }
 }
 
@@ -311,6 +315,9 @@ struct TimelineDaySnapshot: Sendable {
     let hasImportedRouteData: Bool
     let routeGeometryInputs: [TimelineMoveRouteGeometryInput]
     let countsAreExact: Bool
+    /// The absolute interval this calendar date covered.
+    var window: DateInterval? = nil
+    var travel: TimelineDayTravel? = nil
 }
 
 enum TimelineRouteMatchRequestBuilder {
@@ -339,13 +346,20 @@ enum TimelineRouteMatchRequestBuilder {
 @ModelActor
 actor TimelineDayPresentationWorker {
     func snapshot(
-        dayStart: Date,
+        dayStart recordedDayStart: Date,
+        dayKey: String? = nil,
         loadAll: Bool = false,
         includeExactCounts: Bool = true,
         includeRouteGeometry: Bool = true
     ) throws -> TimelineDaySnapshot {
-        let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart)
-            ?? dayStart.addingTimeInterval(24 * 60 * 60)
+        // Without any known zone this is the recorded local day, as before.
+        let key = dayKey ?? DayTimeline.makeDayKey(for: recordedDayStart.addingTimeInterval(12 * 60 * 60))
+        let fixes = try zoneFixes(around: recordedDayStart)
+        let projected = TimelineDayProjection.window(dayKey: key, fixes: fixes.map(\.fix))
+        let dayStart = projected?.start ?? recordedDayStart
+        let dayEnd = projected?.end
+            ?? Calendar.current.date(byAdding: .day, value: 1, to: recordedDayStart)
+            ?? recordedDayStart.addingTimeInterval(24 * 60 * 60)
         let movePredicate = #Predicate<MoveSegment> { $0.startDate < dayEnd && $0.endDate >= dayStart }
         let placePredicate = #Predicate<VisitPlace> { $0.arrivalDate >= dayStart && $0.arrivalDate < dayEnd }
         let samplePredicate = #Predicate<LocationSample> { $0.timestamp >= dayStart && $0.timestamp < dayEnd }
@@ -472,7 +486,67 @@ actor TimelineDayPresentationWorker {
             totalSampleCount: totalSampleCount,
             hasImportedRouteData: hasImportedSamples || importedMoveIDs.isEmpty == false,
             routeGeometryInputs: geometryInputs,
-            countsAreExact: includeExactCounts || loadAll
+            countsAreExact: includeExactCounts || loadAll,
+            window: DateInterval(start: dayStart, end: max(dayEnd, dayStart)),
+            travel: projected.flatMap { Self.travel(window: $0, fixes: fixes, moves: moveSnapshots) }
+        )
+    }
+
+    private struct PlacedZoneFix {
+        let fix: TimelineZoneFix
+        let latitude: Double
+        let longitude: Double
+    }
+
+    private func zoneFixes(around dayStart: Date) throws -> [PlacedZoneFix] {
+        let lower = dayStart.addingTimeInterval(-3 * 24 * 60 * 60)
+        let upper = dayStart.addingTimeInterval(4 * 24 * 60 * 60)
+        var nearby = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate {
+                $0.timeZoneIdentifier != nil && $0.arrivalDate >= lower && $0.arrivalDate < upper
+            },
+            sortBy: [SortDescriptor(\.arrivalDate)]
+        )
+        nearby.fetchLimit = 500
+        nearby.propertiesToFetch = [\.arrivalDate, \.timeZoneIdentifier, \.latitude, \.longitude]
+        var earlier = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.timeZoneIdentifier != nil && $0.arrivalDate < lower },
+            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+        )
+        earlier.fetchLimit = 1
+        return try (modelContext.fetch(earlier) + modelContext.fetch(nearby)).compactMap { place in
+            TimelineTimeZones.zone(place.timeZoneIdentifier).map {
+                PlacedZoneFix(fix: TimelineZoneFix(since: place.arrivalDate, zone: $0),
+                              latitude: place.latitude, longitude: place.longitude)
+            }
+        }
+    }
+
+    private static func travel(
+        window: DateInterval,
+        fixes: [PlacedZoneFix],
+        moves: [TimelineMoveSnapshot]
+    ) -> TimelineDayTravel? {
+        let skipped = moves.flatMap { move -> [String] in
+            guard let from = TimelineTimeZones.zone(move.startPlace?.timeZoneIdentifier),
+                  let to = TimelineTimeZones.zone(move.endPlace?.timeZoneIdentifier) else { return [] }
+            return TimelineDayProjection.skippedDayKeys(departure: move.timelineStartDate, from: from,
+                                                        arrival: move.endDate, to: to)
+        }
+        // The zone in effect at the first and last instant of the date.
+        guard let start = fixes.last(where: { $0.fix.since <= window.start }) ?? fixes.first,
+              let end = fixes.last(where: { $0.fix.since < window.end }) ?? fixes.first else { return nil }
+        let change = end.fix.zone.secondsFromGMT(for: window.end) - start.fix.zone.secondsFromGMT(for: window.start)
+        let changedZone = start.fix.zone.identifier != end.fix.zone.identifier && change != 0
+        guard changedZone || !skipped.isEmpty else { return nil }
+        return TimelineDayTravel(
+            duration: window.duration,
+            offsetChange: TimeInterval(change),
+            startZoneIdentifier: start.fix.zone.identifier,
+            endZoneIdentifier: end.fix.zone.identifier,
+            startLatitude: start.latitude, startLongitude: start.longitude,
+            endLatitude: end.latitude, endLongitude: end.longitude,
+            skippedDayKeys: Array(Set(skipped)).sorted()
         )
     }
 

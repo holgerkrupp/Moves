@@ -2163,4 +2163,49 @@ final class MotionEvidenceTests: XCTestCase {
         XCTAssertEqual(replayed.map(\.transportMode), live.map(\.transportMode))
         XCTAssertEqual(replayed.map(\.startDate), live.map(\.startDate))
     }
+
+    func testCarConnectionTurnsAStoredLegIntoADrive() async throws {
+        let context = try makeContext()
+        let repository = repository(context)
+        let departed = OutAndBackFixture.start.addingTimeInterval(OutAndBackFixture.departure)
+        let samples = OutAndBackFixture.locations().filter { $0.timestamp >= departed }.map {
+            LocationSample(location: $0, source: .significantChange, dedupeKey: "\($0.timestamp)",
+                           deviceIdentifier: "phone")
+        }
+        let archive: MotionEvidenceArchive = { try repository.motionEvidence(recording: $0, from: $1, to: $2) }
+        func reconstruct() async -> [ReconstructedJourneyWindow] {
+            await LocationSampleReconciliation().reconstruct(
+                samples: samples, visits: [], motionClassifier: OutAndBackClassifier(),
+                allowsRouteCorroboration: false, motionArchive: archive)
+        }
+        let before = await reconstruct()
+        let leg = try XCTUnwrap(before.first { $0.transportMode == .cycling })
+        let middle = leg.startDate.addingTimeInterval(leg.endDate.timeIntervalSince(leg.startDate) / 2)
+        try MotionEvidenceDay.record(
+            [CarAudioEvidence.observation(at: middle)],
+            device: CarAudioEvidence.deviceKey("phone"), context: context)
+        try context.save()
+
+        let after = await reconstruct()
+
+        let drive = try XCTUnwrap(after.first { $0.startDate == leg.startDate })
+        XCTAssertEqual(drive.transportMode, .automotive)
+        XCTAssertFalse(drive.isRailUnchecked)
+        XCTAssertNil(drive.evidence)
+    }
+
+    func testCarConnectionNeverReplacesFlightsSlowWalksOrBoundaryReadings() {
+        let end = start.addingTimeInterval(600)
+        func drives(_ offsets: [TimeInterval], _ mode: TransportMode, _ distance: CLLocationDistance = 5_000) -> Bool {
+            CarAudioEvidence.indicatesDriving(
+                offsets.map { CarAudioEvidence.observation(at: start.addingTimeInterval($0)) },
+                from: start, to: end, mode: mode, distance: distance)
+        }
+        XCTAssertTrue(drives([300], .train))
+        XCTAssertTrue(drives([0, 600], .unknown))
+        XCTAssertFalse(drives([0], .train))
+        XCTAssertFalse(drives([-300, 900], .train))
+        XCTAssertFalse(drives([300], .plane))
+        XCTAssertFalse(drives([300], .walking, 500))
+    }
 }

@@ -159,72 +159,30 @@ struct StaticAirportDatabase: AirportDatabase, Sendable {
     }
 }
 
-/// A deliberately small, versioned starter set. The database is replaceable so
-/// a fuller independently licensed airport dataset can be shipped later.
+/// Large and medium airports with scheduled service from OurAirports
+/// (public domain, https://ourairports.com/data/), read once per launch.
 enum BundledAirportDatabase {
-    static let version = "starter-2"
+    static let version = "ourairports-2026-12"
 
-    static func make() -> StaticAirportDatabase {
-        StaticAirportDatabase(records: [
-            airport("EDDH", "HAM", "Hamburg Airport", 53.6304, 9.9882, "Hamburg", "DE"),
-            airport("EDDM", "MUC", "Munich Airport", 48.3538, 11.7861, "Munich", "DE"),
-            airport("EDDB", "BER", "Berlin Brandenburg Airport", 52.3667, 13.5033, "Berlin", "DE"),
-            airport("EDDF", "FRA", "Frankfurt Airport", 50.0379, 8.5622, "Frankfurt", "DE"),
-            airport("EGLL", "LHR", "London Heathrow Airport", 51.4700, -0.4543, "London", "GB"),
-            airport("LFPG", "CDG", "Paris Charles de Gaulle Airport", 49.0097, 2.5479, "Paris", "FR"),
-            airport("KJFK", "JFK", "John F. Kennedy International Airport", 40.6413, -73.7781, "New York", "US"),
-            airport("KSFO", "SFO", "San Francisco International Airport", 37.6213, -122.3790, "San Francisco", "US"),
-            airport("RJTT", "HND", "Tokyo Haneda Airport", 35.5494, 139.7798, "Tokyo", "JP"),
-            airport("RKSI", "ICN", "Incheon International Airport", 37.4602, 126.4407, "Incheon", "KR"),
-            airport("YSSY", "SYD", "Sydney Airport", -33.9399, 151.1753, "Sydney", "AU"),
-            airport("YMML", "MEL", "Melbourne Airport", -37.6733, 144.8430, "Melbourne", "AU"),
-            airport("KSAN", "SAN", "San Diego International Airport", 32.7336, -117.1897, "San Diego", "US"),
-            airport("KLAX", "LAX", "Los Angeles International Airport", 33.9425, -118.4081, "Los Angeles", "US"),
-            airport("KORD", "ORD", "Chicago O'Hare International Airport", 41.9786, -87.9048, "Chicago", "US"),
-            airport("KATL", "ATL", "Atlanta Hartsfield-Jackson Airport", 33.6367, -84.4281, "Atlanta", "US"),
-            airport("KDFW", "DFW", "Dallas Fort Worth International Airport", 32.8968, -97.0380, "Dallas", "US"),
-            airport("KDEN", "DEN", "Denver International Airport", 39.8561, -104.6737, "Denver", "US"),
-            airport("KSEA", "SEA", "Seattle-Tacoma International Airport", 47.4490, -122.3093, "Seattle", "US"),
-            airport("KBOS", "BOS", "Boston Logan International Airport", 42.3643, -71.0052, "Boston", "US"),
-            airport("KEWR", "EWR", "Newark Liberty International Airport", 40.6925, -74.1687, "Newark", "US"),
-            airport("CYYZ", "YYZ", "Toronto Pearson International Airport", 43.6777, -79.6248, "Toronto", "CA"),
-            airport("EDDL", "DUS", "Düsseldorf Airport", 51.2895, 6.7668, "Düsseldorf", "DE"),
-            airport("EDDK", "CGN", "Cologne Bonn Airport", 50.8659, 7.1427, "Cologne", "DE"),
-            airport("EDDS", "STR", "Stuttgart Airport", 48.6899, 9.2220, "Stuttgart", "DE"),
-            airport("EDDV", "HAJ", "Hannover Airport", 52.4611, 9.6851, "Hannover", "DE"),
-            airport("EHAM", "AMS", "Amsterdam Schiphol Airport", 52.3105, 4.7683, "Amsterdam", "NL"),
-            airport("LSZH", "ZRH", "Zurich Airport", 47.4582, 8.5555, "Zurich", "CH"),
-            airport("LOWW", "VIE", "Vienna International Airport", 48.1103, 16.5697, "Vienna", "AT"),
-            airport("EKCH", "CPH", "Copenhagen Airport", 55.6180, 12.6508, "Copenhagen", "DK"),
-            airport("ESSA", "ARN", "Stockholm Arlanda Airport", 59.6498, 17.9238, "Stockholm", "SE"),
-            airport("LEMD", "MAD", "Madrid-Barajas Airport", 40.4983, -3.5676, "Madrid", "ES"),
-            airport("LEBL", "BCN", "Barcelona-El Prat Airport", 41.2974, 2.0833, "Barcelona", "ES"),
-            airport("LIRF", "FCO", "Rome Fiumicino Airport", 41.8003, 12.2389, "Rome", "IT"),
-            airport("LTFM", "IST", "Istanbul Airport", 41.2753, 28.7519, "Istanbul", "TR"),
-            airport("OMDB", "DXB", "Dubai International Airport", 25.2532, 55.3657, "Dubai", "AE"),
-            airport("WSSS", "SIN", "Singapore Changi Airport", 1.3644, 103.9915, "Singapore", "SG"),
-        ])
-    }
+    static func make() -> StaticAirportDatabase { database }
 
-    private static func airport(
-        _ icao: String,
-        _ iata: String,
-        _ name: String,
-        _ latitude: Double,
-        _ longitude: Double,
-        _ municipality: String,
-        _ countryCode: String
-    ) -> AirportRecord {
-        AirportRecord(
-            icaoCode: icao,
-            iataCode: iata,
-            name: name,
-            coordinate: FlightCoordinate(latitude: latitude, longitude: longitude),
-            municipality: municipality,
-            countryCode: countryCode,
-            airportType: .largeAirport
-        )
-    }
+    private static let database: StaticAirportDatabase = {
+        guard let url = Bundle.main.url(forResource: "Airports", withExtension: "tsv"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            assertionFailure("Airports.tsv is missing from the app")
+            return StaticAirportDatabase(records: [])
+        }
+        return StaticAirportDatabase(records: text.split(separator: "\n").compactMap { line in
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count == 8, let latitude = Double(fields[5]), let longitude = Double(fields[6]) else { return nil }
+            return AirportRecord(
+                icaoCode: fields[0], iataCode: fields[1], name: fields[2],
+                coordinate: FlightCoordinate(latitude: latitude, longitude: longitude),
+                municipality: fields[3].isEmpty ? nil : fields[3], countryCode: fields[4],
+                airportType: fields[7] == "L" ? .largeAirport : .mediumAirport
+            )
+        })
+    }()
 }
 
 struct FlightAirportResolution: Codable, Equatable, Sendable {

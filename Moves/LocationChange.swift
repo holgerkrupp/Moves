@@ -1164,6 +1164,10 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     private var lastTimelineRefreshRequestAt: Date?
     private var timelineRefreshRequestedAt: Date?
     private var timelineRefreshTimeoutTask: Task<Void, Never>?
+    private let modelContainer: ModelContainer
+    #if os(iOS)
+    private var lastCarAudioObservation: Date?
+    #endif
     private var pendingPreciseCaptureAuthorization = false
     private var preciseCapturePreviousAccuracy: CLLocationAccuracy?
     private var pendingTemporaryRouteTrackingDuration: TemporaryRouteTrackingDuration?
@@ -1301,6 +1305,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
 
     init(modelContainer: ModelContainer, userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
+        self.modelContainer = modelContainer
         let repository = SwiftDataTimelineRepository(modelContainer: modelContainer)
         let routeMatchingScheduler = AutomaticInferredMoveRouteMatchingScheduler(
             modelContainer: modelContainer
@@ -2325,6 +2330,9 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
         refreshTemporaryRouteTrackingStateIfNeeded()
 
         lastCaptureAt = .now
+        #if os(iOS)
+        recordCarAudioConnection(at: locations.last?.timestamp)
+        #endif
         let source: LocationSampleSource
         if isOneShotCallback {
             // Only the dedicated requestLocation manager may consume this
@@ -2393,6 +2401,27 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
             await self.assembler.ingestLocations(capturedLocations, source: source)
         }
     }
+
+    #if os(iOS)
+    /// The route describes the present, so only a fresh fix may carry it.
+    /// Kept at most once a minute during precise route tracking.
+    private func recordCarAudioConnection(at date: Date?) {
+        guard let date, abs(date.timeIntervalSinceNow) <= 60,
+              lastCarAudioObservation.map({ date.timeIntervalSince($0) >= 60 }) ?? true,
+              CarAudioEvidence.isConnected else { return }
+        let context = ModelContext(modelContainer)
+        do {
+            try MotionEvidenceDay.record(
+                [CarAudioEvidence.observation(at: date)],
+                device: CarAudioEvidence.deviceKey(DeviceIdentityStore.currentIdentifier), context: context
+            )
+            try context.save()
+            lastCarAudioObservation = date
+        } catch {
+            print("Car connection not kept: \(error.localizedDescription)")
+        }
+    }
+    #endif
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         let nsError = error as NSError

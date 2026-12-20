@@ -142,7 +142,7 @@ struct PlaceMapDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
                 Text(place.displayTitle)
                     .font(.system(size: 18, weight: .bold, design: .rounded))
-                Text("Arrived \(place.arrivalDate, format: .dateTime.hour().minute())")
+                Text("Arrived \(PlaceClock.shortTime(place.arrivalDate, at: place))")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .foregroundStyle(Color.primary.opacity(0.75))
 
@@ -656,7 +656,7 @@ struct MoveMapDetailView: View {
             }
         } message: {
             if let proposedSplit {
-                Text("The two activities will meet at \(proposedSplit.timestamp.formatted(date: .omitted, time: .shortened)). The time is interpolated from the surrounding recorded points.")
+                Text("The two activities will meet at \(PlaceClock.shortTime(proposedSplit.timestamp, at: segment.startPlace)). The time is interpolated from the surrounding recorded points.")
             }
         }
         .alert("Could Not Split Track", isPresented: $isShowingSplitError) {
@@ -774,12 +774,19 @@ struct MoveMapDetailView: View {
         .mapStyle(.standard(elevation: .flat, emphasis: .muted))
     }
 
+    private var showsModeGuess: Bool {
+        segment.isTransportModeGuess && !segment.usesImportedRoute && !segment.usesHealthWorkoutRoute
+    }
+
     private var moveControls: some View {
         VStack(alignment: .leading, spacing: 6) {
                 Text(moveRouteTitle)
                     .font(.system(size: 18, weight: .bold, design: .rounded))
-                Text(segment.transportMode.title)
+                Text(verbatim: showsModeGuess ? "\(segment.transportMode.title)?" : segment.transportMode.title)
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
+                if showsModeGuess {
+                    TransportModeGuessBar(moveID: segment.id, mode: segment.transportMode)
+                }
                 if segment.usesHealthWorkoutRoute {
                     Label("Apple Health route", systemImage: "heart.fill")
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -1606,7 +1613,7 @@ struct FlightMergeView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(verbatim: "\(move.startPlace?.displayTitle ?? "Unknown") → \(move.endPlace?.displayTitle ?? "Unknown")")
                                         .lineLimit(1)
-                                    Text(verbatim: "\(move.timelineStartDate.formatted(date: .abbreviated, time: .shortened))  •  \(DurationFormatter.extendedText(for: move.timelineDuration))  •  \(Measurement(value: max(move.distanceMeters, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))")
+                                    Text(verbatim: "\(PlaceClock.text(move.timelineStartDate, at: move.startPlace, date: .abbreviated, time: .shortened))  •  \(DurationFormatter.extendedText(for: move.timelineDuration))  •  \(Measurement(value: max(move.distanceMeters, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -1855,6 +1862,27 @@ private struct FlightMatchingView: View {
     }
 }
 
+/// Formats an instant on the clock of the place where it happened.
+private enum PlaceClock {
+    static func text(
+        _ instant: Date,
+        at place: VisitPlace?,
+        date: Date.FormatStyle.DateStyle,
+        time: Date.FormatStyle.TimeStyle
+    ) -> String {
+        var style = Date.FormatStyle(date: date, time: time)
+        style.timeZone = TimelineTimeZones.zone(place?.timeZoneIdentifier) ?? .current
+        return instant.formatted(style)
+    }
+
+    static func shortTime(_ instant: Date, at place: VisitPlace?) -> String {
+        let zone = TimelineTimeZones.zone(place?.timeZoneIdentifier) ?? .current
+        let result = TimelineTimeZones.time(instant, in: zone)
+        guard TimelineTimeZones.differs(zone, .current, at: instant) else { return result }
+        return "\(result) \(TimelineTimeZones.label(zone, at: instant))"
+    }
+}
+
 private struct MoveDetailsView: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -1934,8 +1962,8 @@ private struct MoveDetailsView: View {
                             .font(.system(size: 18, weight: .bold, design: .rounded))
 
                         MoveDetailRow("Mode", segment.transportMode.title)
-                        MoveDetailRow("Started", segment.timelineStartDate.formatted(date: .complete, time: .complete))
-                        MoveDetailRow("Finished", segment.endDate.formatted(date: .complete, time: .complete))
+                        MoveDetailRow("Started", PlaceClock.text(segment.timelineStartDate, at: segment.startPlace ?? segment.endPlace, date: .complete, time: .complete))
+                        MoveDetailRow("Finished", PlaceClock.text(segment.endDate, at: segment.endPlace ?? segment.startPlace, date: .complete, time: .complete))
                         MoveDetailRow("Duration", DurationFormatter.text(for: segment.timelineDuration))
                         MoveDetailRow("Recorded distance", Measurement(value: max(segment.distanceMeters, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))
                         MoveDetailRow("Displayed route", Measurement(value: max(renderedDistance, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))

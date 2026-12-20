@@ -68,6 +68,16 @@
         }
       }
     },
+    "%@ was skipped crossing the date line" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ wurde beim Überqueren der Datumsgrenze übersprungen"
+          }
+        }
+      }
+    },
     "%@ · %@ · %@ · %@ map" : {
       "localizations" : {
         "de" : {
@@ -112,6 +122,16 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "%1$@ error %2$lld"
+          }
+        }
+      }
+    },
+    "%@ h · %@ → %@, %@%@ h" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Std. · %@ → %@, %@%@ Std."
           }
         }
       }
@@ -448,6 +468,16 @@
         }
       }
     },
+    "A calendar date stays one day, however long it lasts. After changing time zones, the day shows its length and route, for example 33 h · Munich → San Diego, −9 h. A date skipped at the date line is marked as skipped. Statistics, search and exports still group by the recorded day." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein Kalenderdatum bleibt ein Tag, egal wie lange er dauert. Nach einem Zeitzonenwechsel zeigt der Tag seine Länge und Strecke, zum Beispiel 33 Std. · München → San Diego, −9 Std. Ein an der Datumsgrenze ausgelassenes Datum wird als übersprungen gekennzeichnet. Statistiken, Suche und Exporte gruppieren weiterhin nach dem aufgezeichneten Tag."
+          }
+        }
+      }
+    },
     "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. Phone-exported Google Timeline files are not supported." : {
       "localizations" : {
         "de" : {
@@ -486,6 +516,16 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "A manual export or scheduled iCloud Drive backup is a separate file copy. iCloud sync keeps app data available across devices and does not create an independently browsable backup file."
+          }
+        }
+      }
+    },
+    "A question mark means Moves is not sure how you traveled. Tap Confirm, or Change to pick the right mode. Your choice is kept." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein Fragezeichen bedeutet, dass Moves nicht sicher ist, wie du unterwegs warst. Tippe auf „Bestätigen“ oder auf „Ändern“, um die richtige Art zu wählen. Deine Wahl bleibt erhalten."
           }
         }
       }
@@ -1327,6 +1367,16 @@
         }
       }
     },
+    "Change" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ändern"
+          }
+        }
+      }
+    },
     "Change Transport" : {
       "localizations" : {
         "de" : {
@@ -1411,6 +1461,16 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Check Location Services and the permissions granted to Moves. iOS may delay or omit background observations, especially after force-quitting or restricting background activity."
+          }
+        }
+      }
+    },
+    "Check railway tracks automatically" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bahngleise automatisch prüfen"
           }
         }
       }
@@ -1607,6 +1667,26 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Common causes and safe recovery steps."
+          }
+        }
+      }
+    },
+    "Compares newly recorded trips with railway tracks from OpenStreetMap to recognize trains. This sends the areas around your trips (for long trips, small areas that roughly show the course) to overpass-api.de. Requires “Automatically fill missing moves”." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergleicht neu aufgezeichnete Fahrten mit Bahngleisen aus OpenStreetMap, um Züge zu erkennen. Dabei werden die Gebiete rund um deine Fahrten (bei langen Fahrten kleine Gebiete, die den Verlauf grob erkennen lassen) an overpass-api.de gesendet. Erfordert „Fehlende Bewegungen automatisch ergänzen“."
+          }
+        }
+      }
+    },
+    "Confirm %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ bestätigen"
           }
         }
       }
@@ -3057,6 +3137,16 @@
         }
       }
     },
+    "Finished" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beendet"
+          }
+        }
+      }
+    },
     "First steps" : {
       "localizations" : {
         "de" : {
@@ -3573,6 +3663,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "ID"
+          }
+        }
+      }
+    },
+    "If Moves notices a CarPlay or car audio connection while recording your location, it treats that trip as a car ride rather than a train. Bluetooth headphones don't count, and your own corrections, imported modes, workouts and flights are not changed by it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erkennt Moves während der Standortaufzeichnung eine Verbindung zu CarPlay oder zur Auto-Audioanlage, wird die Strecke als Autofahrt statt als Zugfahrt eingeordnet. Bluetooth-Kopfhörer zählen nicht, und eigene Korrekturen, importierte Verkehrsmittel, Workouts und Flüge werden dadurch nicht geändert."
           }
         }
       }
@@ -7313,6 +7413,16 @@
         }
       }
     },
+    "Settings > Tracking > Check railway tracks automatically (off by default) compares newly recorded trips with OpenStreetMap railway tracks. The areas around those trips are sent to overpass-api.de; for a long trip these are small areas that roughly show its course. Timestamps and device identifiers are not sent." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einstellungen > Tracking > Bahngleise automatisch prüfen (standardmäßig aus) vergleicht neu aufgezeichnete Fahrten mit Bahngleisen aus OpenStreetMap. Die Gebiete rund um diese Fahrten werden an overpass-api.de gesendet; bei langen Fahrten sind das kleine Gebiete, die den Verlauf grob erkennen lassen. Zeitstempel und Gerätekennungen werden nicht gesendet."
+          }
+        }
+      }
+    },
     "Settings → Export & Backup controls the daily backup option, format, and folder organization. Verify that a backup file was created before relying on it." : {
       "localizations" : {
         "de" : {
@@ -8481,6 +8591,16 @@
         }
       }
     },
+    "This removes all places, moves, and location samples for the selected day. After a time zone change, this can include entries shown on a neighboring day, or leave some shown here. You can undo the deletion afterwards." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch werden alle Orte, Bewegungen und Standortpunkte des ausgewählten Tages entfernt. Nach einem Zeitzonenwechsel können darunter Einträge sein, die an einem benachbarten Tag angezeigt werden, oder hier angezeigte Einträge erhalten bleiben. Du kannst das Löschen anschließend widerrufen."
+          }
+        }
+      }
+    },
     "This removes all places, moves, and location samples for the selected day. You can undo the deletion afterwards." : {
       "localizations" : {
         "de" : {
@@ -8611,6 +8731,16 @@
         }
       }
     },
+    "Timeline times are shown in the local time of the place where they happened. A short zone name appears when it differs from the previous entry or your device. Time zones are looked up with Apple Maps when you first view a day, so this needs a network connection once." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeiten in der Timeline werden in der Ortszeit des jeweiligen Ortes angezeigt. Ein kurzer Zeitzonenname erscheint, wenn sie vom vorherigen Eintrag oder von deinem Gerät abweicht. Zeitzonen werden beim ersten Ansehen eines Tages über Apple Karten ermittelt; dafür ist einmal eine Internetverbindung nötig."
+          }
+        }
+      }
+    },
     "Title" : {
       "localizations" : {
         "de" : {
@@ -8723,6 +8853,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Aufzeichnungsmodi"
+          }
+        }
+      }
+    },
+    "Train Detection" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zugerkennung"
           }
         }
       }
@@ -8861,13 +9001,13 @@
         }
       }
     },
-    "Two recorded fixes far apart that only an aircraft could connect mark a trip as a flight. Flight numbers and actual flight paths are not looked up. Times and days use the device’s current time zone." : {
+    "Two recorded fixes far apart that only an aircraft could connect mark a trip as a flight. Flight numbers and actual flight paths are not looked up." : {
       "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Liegen zwei aufgezeichnete Standortpunkte so weit auseinander, dass nur ein Flugzeug sie verbinden kann, gilt die Strecke als Flug. Flugnummern und tatsächliche Flugrouten werden nicht abgerufen. Uhrzeiten und Tage richten sich nach der aktuellen Zeitzone des Geräts."
+            "value" : "Liegen zwei aufgezeichnete Standortpunkte so weit auseinander, dass nur ein Flugzeug sie verbinden kann, gilt die Strecke als Flug. Flugnummern und tatsächliche Flugrouten werden nicht abgerufen."
           }
         }
       }

@@ -1,6 +1,9 @@
 import Foundation
 import CoreLocation
 import MapKit
+#if os(iOS)
+import AVFAudio
+#endif
 
 enum JourneyWindowKind: Sendable, Equatable { case movement, stationary, unknown, unobserved }
 enum JourneyWindowConfidence: Sendable, Equatable { case weak, supported }
@@ -54,6 +57,44 @@ struct MotionEvidence: Sendable {
 
 /// Records what Core Motion just reported and returns everything known.
 typealias MotionEvidenceArchive = @MainActor ([MotionActivityInterval], _ start: Date, _ end: Date) throws -> MotionEvidence
+
+/// A CarPlay / car audio connection noticed during a location fix. It is kept in
+/// the motion evidence archive under its own key, so Core Motion queries cannot
+/// overwrite it and segmentation never mistakes it for an activity.
+enum CarAudioEvidence {
+    static func deviceKey(_ device: String) -> String { device + "#carAudio" }
+
+    static func observation(at date: Date) -> MotionActivityInterval {
+        MotionActivityInterval(startDate: date, endDate: date.addingTimeInterval(1), mode: .automotive, confidence: 3)
+    }
+
+    /// Whether the leg was a drive. A single observation at either end may
+    /// belong to the neighbouring leg. A slow walk or run stays one, and
+    /// flights and other modes are never replaced.
+    static func indicatesDriving(
+        _ observations: [MotionActivityInterval], from start: Date, to end: Date,
+        mode: TransportMode, distance: CLLocationDistance
+    ) -> Bool {
+        switch mode {
+        case .unknown, .stationary, .automotive, .train, .cycling: break
+        case .walking, .running:
+            guard distance >= 3 * end.timeIntervalSince(start) else { return false }
+        default: return false
+        }
+        let inLeg = observations.filter { $0.startDate >= start && $0.startDate <= end }
+        return inLeg.count >= 2 || inLeg.contains {
+            $0.startDate.timeIntervalSince(start) >= 30 && end.timeIntervalSince($0.startDate) >= 30
+        }
+    }
+
+    #if os(iOS)
+    /// Only reads the current route; the audio session is neither configured nor
+    /// activated. Bluetooth headsets and speakers use other port types.
+    static var isConnected: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .carAudio }
+    }
+    #endif
+}
 
 /// Compact, versioned storage form of observed motion intervals, bucketed by
 /// UTC day so that travelling across time zones cannot move evidence.
@@ -1063,8 +1104,11 @@ final class LocationSampleReconciliation {
     }
 
     private let configuration: Configuration
-    private var motorizedAttemptsByDay: [String: Int] = [:]
+    /// Legs compared with the tracks, counted by their start so that a trip
+    /// which is still growing does not use up the day's allowance.
+    private var motorizedLegsByDay: [String: Set<String>] = [:]
     private var supportedModeByWindow: [String: TransportMode] = [:]
+    private var roadFollowingWindows: Set<String> = []
     private let roadEvidence: RoadTraceEvidence
 
     init(configuration: Configuration = Configuration(), roadEvidence: RoadTraceEvidence? = nil) {
@@ -1100,7 +1144,7 @@ final class LocationSampleReconciliation {
         var result: [ReconstructedJourneyWindow] = []
         var motorizedProbes = 0
         if allowsMotorizedRetry {
-            for day in Set(windows.map { DayTimeline.makeDayKey(for: $0.startDate) }) { motorizedAttemptsByDay[day] = 0 }
+            for day in Set(windows.map { DayTimeline.makeDayKey(for: $0.startDate) }) { motorizedLegsByDay[day] = [] }
         }
         for window in windows {
             guard !Task.isCancelled else { return [] }
@@ -1162,7 +1206,13 @@ final class LocationSampleReconciliation {
             // tracks; otherwise it stays a provisional drive.
             let interval = window.endDate.timeIntervalSince(window.startDate)
             let observedDistance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
-            let motorized = (mode == .unknown || mode == .automotive || mode == .train)
+            let deviceID = device.isEmpty ? archived?.localDeviceIdentifier ?? "" : device
+            let isInCar = CarAudioEvidence.indicatesDriving(
+                archived?.byDevice[CarAudioEvidence.deviceKey(deviceID)] ?? [],
+                from: window.startDate, to: window.endDate, mode: mode, distance: observedDistance
+            )
+            // A leg driven by car needs no track lookup.
+            let motorized = !isInCar && (mode == .unknown || mode == .automotive || mode == .train)
                 && (window.transportMode == .automotive || window.transportMode == .train
                     || mode == .automotive || mode == .train
                     || (interval > 0 && observedDistance / interval >= 5))
@@ -1174,15 +1224,27 @@ final class LocationSampleReconciliation {
                 motorizedCorroborated = true
             }
             var followsTracks: Bool?
+            let legKey = "\(device)|\(window.startDate.timeIntervalSince1970)"
+            let checkedLegs = motorizedLegsByDay[matchingDay, default: []]
             if allowsRouteCorroboration, motorized, !motorizedCorroborated, motorizedProbes < 4,
-               motorizedAttemptsByDay[matchingDay, default: 0] < 4, locations.count >= 3,
+               checkedLegs.contains(legKey) || checkedLegs.count < 4, locations.count >= 3,
                locations.filter({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }).count >= 3 {
                 motorizedProbes += 1
-                motorizedAttemptsByDay[matchingDay, default: 0] += 1
+                motorizedLegsByDay[matchingDay, default: []].insert(legKey)
                 followsTracks = await RailwayTrackEvidenceStore.shared.followsTracks(
-                    locations, allowsNetwork: allowsMotorizedRetry
+                    locations, allowsNetwork: allowsMotorizedRetry || RailwayTrackSettings.isEnabled()
                 )
-                if followsTracks == true, await roadEvidence.followsRoad(captured) { followsTracks = false }
+                // A road match is remembered: replays must not turn the drive
+                // into a train once the route request limit is reached.
+                if followsTracks == true {
+                    if roadFollowingWindows.contains(matchingKey) {
+                        followsTracks = false
+                    } else if await roadEvidence.followsRoad(captured) {
+                        followsTracks = false
+                        if roadFollowingWindows.count >= 128 { roadFollowingWindows.removeAll() }
+                        roadFollowingWindows.insert(matchingKey)
+                    }
+                }
                 if followsTracks == true {
                     mode = .train
                     motorizedCorroborated = true
@@ -1194,7 +1256,9 @@ final class LocationSampleReconciliation {
             let duration = window.endDate.timeIntervalSince(window.startDate)
             let distance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
             let resolved: TransportMode
-            if mode == .unknown, let steps, steps >= 50, duration > 0, decision?.exceedsHumanSpeed != true,
+            if isInCar {
+                resolved = .automotive
+            } else if mode == .unknown, let steps, steps >= 50, duration > 0, decision?.exceedsHumanSpeed != true,
                distance / duration < 2.8, distance / duration > 0.3 {
                 resolved = .walking
             } else { resolved = mode == .stationary ? .unknown : mode }
@@ -1202,8 +1266,12 @@ final class LocationSampleReconciliation {
                 kind: window.kind, samples: window.samples, startDate: window.startDate, endDate: window.endDate,
                 transportMode: resolved,
                 confidence: resolved == .unknown || window.routeSamples.contains(where: { $0.horizontalAccuracy > 250 })
-                    || ((resolved == .automotive || resolved == .train) && !motorizedCorroborated) ? .weak : .supported,
-                stepCount: steps, evidence: decision, isRailUnchecked: followsTracks != false
+                    || ((resolved == .automotive || resolved == .train) && !motorizedCorroborated && !isInCar)
+                    ? .weak : .supported,
+                // Neither an older label nor an unchecked train may replace a
+                // drive that the car connection established.
+                stepCount: steps, evidence: isInCar ? nil : decision,
+                isRailUnchecked: !isInCar && followsTracks != false
             ))
         }
         return result

@@ -171,7 +171,7 @@ struct DayTimelinePageContent: View {
             rows.append(TimelineEntryRow(entry: entry))
         }
 
-        return rows
+        return TimelineRowTimeZones.apply(to: rows)
     }
 
     private var presentationRefreshKey: String {
@@ -247,7 +247,7 @@ struct DayTimelinePageContent: View {
         }
 
         if entries.isEmpty, let carriedOverPlace = source.carriedOverPlace {
-            entries.append(.start(place: carriedOverPlace, timestamp: dayTimeline.dayStart))
+            entries.append(.start(place: carriedOverPlace, timestamp: source.window?.start ?? dayTimeline.dayStart))
         }
 
         let omittedMoveCount = max(
@@ -275,12 +275,15 @@ struct DayTimelinePageContent: View {
                 samples: source.visibleSamples.map {
                     DayElevationSample(timestamp: $0.timestamp, elevationMeters: $0.altitude)
                 },
-                dayStart: dayTimeline.dayStart
+                dayStart: source.window?.start ?? dayTimeline.dayStart,
+                dayEnd: source.window?.end
             ),
             latestSample: latestSample,
             sampleCount: source.totalSampleCount,
             omittedMoveCount: omittedMoveCount,
-            hasImportedRouteData: source.hasImportedRouteData
+            hasImportedRouteData: source.hasImportedRouteData,
+            window: source.window,
+            travel: source.travel
         )
     }
 
@@ -516,6 +519,13 @@ struct DayTimelinePageContent: View {
             } catch {
                 // Keep the raw recorded route visible; the next day/lifecycle
                 // pass can retry matching if the snapshot could not be loaded.
+            }
+        }
+        .task(id: "time-zones|\(presentationRefreshKey)|\(isActive ? 1 : 0)|\(isLoadingPresentation ? 1 : 0)") {
+            guard isActive, !isLoadingPresentation, !captureManager.isDemoMode else { return }
+            if await PlaceTimeZoneBackfill.fill(around: dayTimeline.dayStart, in: modelContext) {
+                // Zones move day boundaries, so neighboring days reload too.
+                TimelineMutationNotifier.didChange(dayKey: nil)
             }
         }
         .task {
@@ -778,7 +788,11 @@ struct DayTimelinePageContent: View {
     @ViewBuilder
     private var elevationPanel: some View {
         if let profile = presentationCache.elevationProfile {
-            DayElevationProfileView(dayStart: dayTimeline.dayStart, profile: profile)
+            DayElevationProfileView(
+                dayStart: presentationCache.window?.start ?? dayTimeline.dayStart,
+                customDayEnd: presentationCache.window?.end,
+                profile: profile
+            )
                 .panelSurface()
         }
     }
@@ -824,6 +838,11 @@ struct DayTimelinePageContent: View {
         }
 
         VStack(spacing: 0) {
+            if let travel = presentationCache.travel {
+                TimelineDayTravelBanner(travel: travel)
+                Divider()
+            }
+
             if isShowingCachedPresentation {
                 Label("Refreshing latest recorded data…", systemImage: "arrow.triangle.2.circlepath")
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -866,6 +885,15 @@ struct DayTimelinePageContent: View {
             }
         }
         .panelSurface()
+    }
+
+    @ViewBuilder
+    private func timelineGuessBar(for entry: TimelineEntry) -> some View {
+        if case .move(let move) = entry, move.isTransportModeGuess == true {
+            TransportModeGuessBar(moveID: move.id, mode: move.transportMode)
+                .padding(.leading, 90)
+                .padding(.bottom, 8)
+        }
     }
 
     private func displayedMoveCount(in rows: [TimelineEntryRow]) -> Int {
@@ -925,6 +953,8 @@ struct DayTimelinePageContent: View {
                 .timelineDeletionSwipeAction(entry: row.entry) { pendingDeletionEntry = row.entry }
                 .timelineContextMenu(entry: row.entry) { pendingDeletionEntry = row.entry }
 
+                timelineGuessBar(for: row.entry)
+
                 if index < lastIndex {
                     Divider()
                         .padding(.leading, 82)
@@ -966,6 +996,8 @@ struct DayTimelinePageContent: View {
                             .padding(.vertical, 2)
                     }
                 }
+
+                timelineGuessBar(for: row.entry)
 
                 if index < lastIndex {
                     Divider()
@@ -1140,6 +1172,92 @@ struct DayTimelinePageContent: View {
         })
         descriptor.fetchLimit = 1
         return try? modelContext.fetch(descriptor).first
+    }
+}
+
+private struct TimelineDayTravelBanner: View {
+    let travel: TimelineDayTravel
+    @State private var names: (from: String, to: String)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if travel.startZoneIdentifier != travel.endZoneIdentifier, travel.offsetChange != 0 {
+                Label {
+                    Text(verbatim: TimelineTimeZones.travelLabel(
+                        travel,
+                        from: names?.from ?? TimelineTimeZones.fallbackPlaceName(travel.startZoneIdentifier),
+                        to: names?.to ?? TimelineTimeZones.fallbackPlaceName(travel.endZoneIdentifier)
+                    ))
+                } icon: {
+                    Image(systemName: "globe")
+                }
+            }
+            ForEach(travel.skippedDayKeys, id: \.self) { key in
+                if let date = TimelineDayProjection.midnight(dayKey: key, in: .current) {
+                    Label("\(date.formatted(.dateTime.weekday(.wide).day().month(.wide))) was skipped crossing the date line",
+                          systemImage: "calendar.badge.minus")
+                }
+            }
+        }
+        .font(.system(size: 12, weight: .semibold, design: .rounded))
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .task(id: "\(travel.startZoneIdentifier)|\(travel.endZoneIdentifier)") {
+            func name(_ latitude: Double?, _ longitude: Double?, zone: String) async -> String {
+                if let latitude, let longitude,
+                   let locality = await PlaceTimeZoneLookup.shared.info(
+                       for: CLLocationCoordinate2D(latitude: latitude, longitude: longitude))?.locality {
+                    return locality
+                }
+                return TimelineTimeZones.fallbackPlaceName(zone)
+            }
+            names = (
+                await name(travel.startLatitude, travel.startLongitude, zone: travel.startZoneIdentifier),
+                await name(travel.endLatitude, travel.endLongitude, zone: travel.endZoneIdentifier)
+            )
+        }
+    }
+}
+
+/// One tap confirms an uncertain automatic mode; the menu picks another one.
+/// Either way it is stored as the user's own choice.
+struct TransportModeGuessBar: View {
+    @Environment(\.modelContext) private var modelContext
+    let moveID: UUID
+    let mode: TransportMode
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if mode != .unknown {
+                Button("Confirm \(mode.title)", systemImage: "checkmark") { apply(mode) }
+            }
+            Menu("Change", systemImage: "arrow.triangle.branch") {
+                ForEach(TransportMode.allCases.filter { $0 != .unknown && $0 != .stationary && $0 != mode }) { option in
+                    Button(option.title, systemImage: option.symbolName) { apply(option) }
+                }
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func apply(_ choice: TransportMode) {
+        let moveID = moveID
+        var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == moveID })
+        descriptor.fetchLimit = 1
+        guard let move = try? modelContext.fetch(descriptor).first else { return }
+        let changed = move.transportMode != choice
+        move.setTransportMode(choice, provenance: .manual)
+        if changed { move.clearCachedRouteCoordinates() }
+        do {
+            try modelContext.save()
+            TimelineMutationNotifier.didChange(dayKey: move.dayTimeline?.dayKey, objectID: move.id)
+        } catch {
+            modelContext.rollback()
+        }
     }
 }
 
@@ -1514,9 +1632,11 @@ enum DayElevationProfileBuilder {
     static func build(
         samples: [DayElevationSample],
         dayStart: Date,
+        dayEnd customDayEnd: Date? = nil,
         maximumPointCount: Int = defaultMaximumPointCount
     ) -> DayElevationProfile? {
-        let dayEnd = Calendar.autoupdatingCurrent.date(byAdding: .day, value: 1, to: dayStart)
+        let dayEnd = customDayEnd
+            ?? Calendar.autoupdatingCurrent.date(byAdding: .day, value: 1, to: dayStart)
             ?? dayStart.addingTimeInterval(24 * 60 * 60)
         let sorted = samples
             .filter {
@@ -1753,8 +1873,12 @@ private struct DayPresentationValueSource {
     let totalMoveCount: Int
     let totalSampleCount: Int
     let carriedOverPlace: TimelinePlaceSnapshot?
+    let window: DateInterval?
+    let travel: TimelineDayTravel?
 
     init(_ snapshot: TimelineDaySnapshot) {
+        window = snapshot.window
+        travel = snapshot.travel
         visiblePlaces = snapshot.places
         visibleMoves = snapshot.moves
         visibleSamples = snapshot.samples
@@ -1839,6 +1963,7 @@ enum DayPresentationValueSourceCache {
                     return try await inBackground {
                         try await worker.snapshot(
                             dayStart: dayStart,
+                            dayKey: dayKey,
                             loadAll: loadAll,
                             includeExactCounts: includeExactCounts,
                             includeRouteGeometry: includeRouteGeometry
@@ -2224,6 +2349,8 @@ private struct DayTimelinePresentationCache {
     let sampleCount: Int
     let omittedMoveCount: Int
     let hasImportedRouteData: Bool
+    var window: DateInterval? = nil
+    var travel: TimelineDayTravel? = nil
 }
 
 /// A small, rebuildable last-good presentation. This is deliberately separate from
@@ -2363,8 +2490,10 @@ private struct LastKnownMove: Codable {
     var startRegularPlaceName: String? = nil
     var endRegularPlaceName: String? = nil
     let dayKey: String?
+    var isTransportModeGuess: Bool? = nil
 
     init(_ move: TimelineMoveSnapshot) {
+        isTransportModeGuess = move.isTransportModeGuess
         id = move.id
         deviceIdentifier = move.deviceIdentifier
         startDate = move.startDate
@@ -2410,6 +2539,7 @@ private extension TimelineMoveSnapshot {
         rawRouteCoordinates = []
         routeCacheSignature = "last-known-presentation"
         dayKey = move.dayKey
+        isTransportModeGuess = move.isTransportModeGuess
     }
 }
 
@@ -4400,11 +4530,17 @@ struct StorylineRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            Text(presentation.clockText)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(.secondary)
-                .frame(width: 56, alignment: .leading)
-                .padding(.top, 10)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(presentation.clockText)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                if let zoneText = presentation.zoneText {
+                    Text(zoneText)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                }
+            }
+            .foregroundStyle(.secondary)
+            .frame(width: 56, alignment: .leading)
+            .padding(.top, 10)
 
             VStack(spacing: 0) {
                 Rectangle()
@@ -4495,10 +4631,12 @@ private struct StayPointOfInterestLine: View {
 
 private struct DayElevationProfileView: View {
     let dayStart: Date
+    var customDayEnd: Date? = nil
     let profile: DayElevationProfile
 
     private var dayEnd: Date {
-        Calendar.autoupdatingCurrent.date(byAdding: .day, value: 1, to: dayStart)
+        customDayEnd
+            ?? Calendar.autoupdatingCurrent.date(byAdding: .day, value: 1, to: dayStart)
             ?? dayStart.addingTimeInterval(24 * 60 * 60)
     }
 
@@ -4598,15 +4736,25 @@ struct TimelineRowPresentation: Identifiable, Equatable {
     let iconName: String
     let iconTintKind: TimelineTintKind
     let showsHealthSourceBadge: Bool
+    /// Short zone name under the time, when it differs from the previous row or the device.
+    let zoneText: String?
 
     var iconTint: Color { iconTintKind.color }
 
-    init(entry: TimelineEntry, moveSources: TimelineMoveSourceFlags = []) {
+    init(
+        entry: TimelineEntry,
+        moveSources: TimelineMoveSourceFlags = [],
+        zones: (start: TimeZone, end: TimeZone) = (.current, .current),
+        zoneText: String? = nil,
+        deviceZone: TimeZone = .current
+    ) {
         id = entry.id
+        self.zoneText = zoneText
+        func timeString(from date: Date) -> String { TimelineTimeZones.time(date, in: zones.start) }
 
         switch entry {
         case .place(let place):
-            clockText = Self.timeString(from: place.arrivalDate)
+            clockText = timeString(from: place.arrivalDate)
             titleText = place.displayTitle
             if let departure = place.departureDate {
                 let duration = DurationFormatter.text(for: departure.timeIntervalSince(place.arrivalDate))
@@ -4621,7 +4769,7 @@ struct TimelineRowPresentation: Identifiable, Equatable {
 
         case .move(let segment):
             let timelineStartDate = segment.timelineStartDate
-            clockText = Self.timeString(from: timelineStartDate)
+            clockText = timeString(from: timelineStartDate)
             let start = segment.startEndpointTitle
             let end = segment.endEndpointTitle
             titleText = "\(start) to \(end)"
@@ -4629,13 +4777,18 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             let duration = DurationFormatter.text(for: segment.timelineDuration)
             let distance = Measurement(value: max(segment.distanceMeters, 0), unit: UnitLength.meters)
                 .formatted(.measurement(width: .abbreviated, usage: .road))
-            var subtitleDetails = [segment.transportMode.title, duration, distance]
+            let modeTitle = segment.isTransportModeGuess == true && segment.transportMode != .unknown
+                ? "\(segment.transportMode.title)?" : segment.transportMode.title
+            var subtitleDetails = [modeTitle, duration, distance]
             if moveSources.contains(.healthWorkout) {
                 subtitleDetails.append("Apple Health")
             }
             subtitleText = subtitleDetails.joined(separator: "   ")
 
             var tertiaryDetails: [String] = []
+            if let localTimes = Self.localTimesText(for: segment, zones: zones, deviceZone: deviceZone) {
+                tertiaryDetails.append(localTimes)
+            }
             if let stepCount = segment.stepCount, stepCount > 0 {
                 tertiaryDetails.append("\(stepCount.formatted(.number)) steps")
             }
@@ -4655,7 +4808,7 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             }
 
         case .liveRoute(let snapshot):
-            clockText = Self.timeString(from: snapshot.latestDate)
+            clockText = timeString(from: snapshot.latestDate)
             titleText = "Live route tracking"
             let duration = DurationFormatter.text(for: snapshot.duration)
             let distance = Measurement(value: max(snapshot.distanceMeters, 0), unit: UnitLength.meters)
@@ -4671,7 +4824,7 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             showsHealthSourceBadge = false
 
         case .start(let place, let timestamp):
-            clockText = Self.timeString(from: timestamp)
+            clockText = timeString(from: timestamp)
             titleText = "Start at \(place.displayTitle)"
             subtitleText = "Carried over from previous day"
             tertiaryText = nil
@@ -4680,19 +4833,19 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             showsHealthSourceBadge = false
 
         case .rawFix(let location):
-            clockText = Self.timeString(from: location.timestamp)
+            clockText = timeString(from: location.timestamp)
             titleText = "OS location fix"
             let accuracy = location.horizontalAccuracy.isFinite && location.horizontalAccuracy >= 0
                 ? "±\(Int(location.horizontalAccuracy.rounded())) m"
                 : "accuracy unavailable"
-            subtitleText = "\(location.source.displayName)   \(location.timestamp.formatted(date: .omitted, time: .standard))   \(accuracy)"
+            subtitleText = "\(location.source.displayName)   \(TimelineTimeZones.time(location.timestamp, in: zones.start, seconds: true))   \(accuracy)"
             tertiaryText = Self.coordinateString(latitude: location.latitude, longitude: location.longitude)
             iconName = "location.circle.fill"
             iconTintKind = location.source.isRouteTrack ? .routeTracking : .start
             showsHealthSourceBadge = false
 
         case .sample(let location, let sampleCount, let resolvedName):
-            clockText = Self.timeString(from: location.timestamp)
+            clockText = timeString(from: location.timestamp)
             if location.source == .timelineOpen {
                 titleText = "Last observed location"
             } else if let resolvedName,
@@ -4713,14 +4866,81 @@ struct TimelineRowPresentation: Identifiable, Equatable {
         }
     }
 
-    private static func timeString(from date: Date) -> String {
-        date.formatted(.dateTime.hour().minute())
+    /// Departure and arrival, each on its own local clock. Shown for flights
+    /// and for any leg that changes zone.
+    static func localTimesText(
+        for segment: TimelineMoveSnapshot,
+        zones: (start: TimeZone, end: TimeZone),
+        deviceZone: TimeZone
+    ) -> String? {
+        let departure = segment.timelineStartDate
+        let arrival = segment.endDate
+        let crossesZones = TimelineTimeZones.differs(zones.start, zones.end, at: arrival)
+        guard crossesZones || segment.transportMode == .plane else { return nil }
+        func text(_ date: Date, _ zone: TimeZone) -> String {
+            let time = TimelineTimeZones.time(date, in: zone)
+            guard crossesZones || TimelineTimeZones.differs(zone, deviceZone, at: date) else { return time }
+            return "\(time) \(TimelineTimeZones.label(zone, at: date))"
+        }
+        var result = "\(text(departure, zones.start)) → \(text(arrival, zones.end))"
+        let departureDay = TimelineDayProjection.dayKey(for: departure, in: zones.start)
+        let arrivalDay = TimelineDayProjection.dayKey(for: arrival, in: zones.end)
+        if let utc = TimeZone(identifier: "GMT"),
+           let from = TimelineDayProjection.midnight(dayKey: departureDay, in: utc),
+           let to = TimelineDayProjection.midnight(dayKey: arrivalDay, in: utc) {
+            let days = Int((to.timeIntervalSince(from) / 86_400).rounded())
+            if days != 0 { result += days > 0 ? " (+\(days))" : " (−\(-days))" }
+        }
+        return result
     }
 
     private static func coordinateString(latitude: Double, longitude: Double) -> String {
         let latitudeText = String(format: "%.5f", latitude)
         let longitudeText = String(format: "%.5f", longitude)
         return "\(latitudeText), \(longitudeText)"
+    }
+}
+
+enum TimelineRowTimeZones {
+    /// Rebuilds row texts with the local time of the place or leg of each row.
+    static func apply(
+        to rows: [TimelineEntryRow],
+        device: TimeZone = .current
+    ) -> [TimelineEntryRow] {
+        let known = rows.map { row -> (start: TimeZone?, end: TimeZone?) in
+            switch row.entry {
+            case .place(let place), .start(let place, _):
+                let zone = TimelineTimeZones.zone(place.timeZoneIdentifier)
+                return (zone, zone)
+            case .move(let move):
+                return (TimelineTimeZones.zone(move.startPlace?.timeZoneIdentifier),
+                        TimelineTimeZones.zone(move.endPlace?.timeZoneIdentifier))
+            case .liveRoute:
+                return (device, device)
+            case .sample, .rawFix:
+                return (nil, nil)
+            }
+        }
+        let zones = TimelineTimeZones.fill(known, device: device)
+        var previous: TimeZone?
+        return rows.indices.map { index in
+            let row = rows[index]
+            let zone = zones[index]
+            let date = row.entry.startDate
+            let marked = TimelineTimeZones.differs(zone.start, device, at: date)
+                || previous.map { TimelineTimeZones.differs($0, zone.start, at: date) } == true
+            previous = zone.end
+            var sources: TimelineMoveSourceFlags = []
+            if row.presentation.showsHealthSourceBadge { sources.insert(.healthWorkout) }
+            if row.presentation.iconTintKind == .routeTracking { sources.insert(.routeTracking) }
+            return TimelineEntryRow(entry: row.entry, presentation: TimelineRowPresentation(
+                entry: row.entry,
+                moveSources: sources,
+                zones: zone,
+                zoneText: marked ? TimelineTimeZones.label(zone.start, at: date) : nil,
+                deviceZone: device
+            ))
+        }
     }
 }
 
@@ -5199,8 +5419,8 @@ private enum TimelineScreenshotPDFRenderer {
         let worker = await makeBackgroundWorker {
             TimelineDayPresentationWorker(modelContainer: modelContainer)
         }
-        let valueSnapshot = try await inBackground { [dayStart = dayTimeline.dayStart] in
-            try await worker.snapshot(dayStart: dayStart, loadAll: true)
+        let valueSnapshot = try await inBackground { [dayStart = dayTimeline.dayStart, dayKey = dayTimeline.dayKey] in
+            try await worker.snapshot(dayStart: dayStart, dayKey: dayKey, loadAll: true)
         }
         let source = DayPresentationValueSource(valueSnapshot)
         let dayPlaceIDs = Set(source.visiblePlaces.map(\.id))
@@ -5243,7 +5463,7 @@ private enum TimelineScreenshotPDFRenderer {
                 )
             )
         } else if entries.isEmpty, let carriedOverPlace = source.carriedOverPlace {
-            entries.append(.start(place: carriedOverPlace, timestamp: dayTimeline.dayStart))
+            entries.append(.start(place: carriedOverPlace, timestamp: source.window?.start ?? dayTimeline.dayStart))
         }
 
         let rows = entries.map { entry in
@@ -5260,8 +5480,8 @@ private enum TimelineScreenshotPDFRenderer {
         }
 
         return TimelineScreenshotPDFSnapshot(
-            dayStart: dayTimeline.dayStart,
-            entries: rows,
+            dayStart: dayTimeline.displayDate,
+            entries: TimelineRowTimeZones.apply(to: rows),
             sampleCount: source.totalSampleCount
         )
     }

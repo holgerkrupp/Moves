@@ -92,7 +92,33 @@ Two recorded fixes at least 150 km apart that imply more than 360 km/h mark the
 trip as a flight, even when the exact departure time is unknown. When motion
 history only shows the takeoff, the flight lasts until the first fix at the
 destination. A stay close to a major airport from Moves' built-in list suggests
-the airport name. Times and days are shown in the device's current time zone.
+the airport name.
+
+## Time zones, guesses and detection
+
+Settings > Tracking > Check railway tracks automatically (off by default)
+compares newly recorded trips with OpenStreetMap railway tracks. The areas
+around those trips are sent to overpass-api.de; for a long trip these are
+small areas that roughly show its course. Timestamps and device identifiers
+are not sent.
+
+If Moves notices a CarPlay or car audio connection while recording your
+location, it treats that trip as a car ride rather than a train. Bluetooth
+headphones don't count, and your own corrections, imported modes, workouts and
+flights are not changed by it.
+
+Timeline times are shown in the local time of the place where they happened. A
+short zone name appears when it differs from the previous entry or your
+device. Time zones are looked up with Apple Maps when you first view a day, so
+this needs a network connection once.
+
+A calendar date stays one day, however long it lasts. After changing time
+zones, the day shows its length and route, for example 33 h · Munich → San
+Diego, −9 h. A date skipped at the date line is marked as skipped. Statistics,
+search and exports still group by the recorded day.
+
+A question mark means Moves is not sure how you traveled. Tap Confirm, or
+Change to pick the right mode. Your choice is kept.
 
 ## Flight lookup
 

@@ -427,6 +427,11 @@ enum TransportMode: String, Codable, CaseIterable, Identifiable, Hashable, Senda
     }
 }
 
+enum TransportModeConfidence: String, Sendable {
+    case weak
+    case supported
+}
+
 enum TransportModeProvenance: String, Codable, CaseIterable, Sendable {
     case automatic
     case manual
@@ -578,7 +583,8 @@ final class DayTimeline {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
+        // Follows the device while traveling, like `Calendar.current` does.
+        formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()
@@ -625,6 +631,269 @@ extension DayTimeline {
     /// Places to render for this day, falling back to the carried over place on quiet days.
     var displayPlaces: [VisitPlace] {
         places.isEmpty ? [carriedOverPlace].compactMap { $0 } : places
+    }
+}
+
+// MARK: - Time zones
+//
+// Day keys and stored relationships stay as recorded. Everything here is a
+// presentation projection over absolute instants.
+
+extension DayTimeline {
+    /// The calendar date this row stands for, at noon in the current zone.
+    /// `dayStart` is midnight where it was recorded, so formatting it directly
+    /// can show the neighboring date after traveling.
+    var displayDate: Date {
+        TimelineDayProjection.midnight(dayKey: dayKey, in: .current)?.addingTimeInterval(12 * 60 * 60) ?? dayStart
+    }
+}
+
+/// "From this instant on, the person was in this zone."
+struct TimelineZoneFix: Sendable, Equatable {
+    let since: Date
+    let zone: TimeZone
+}
+
+/// Travel facts about one calendar date whose zone changed.
+struct TimelineDayTravel: Sendable, Equatable {
+    let duration: TimeInterval
+    /// Positive when clocks moved forward (eastward).
+    let offsetChange: TimeInterval
+    let startZoneIdentifier: String
+    let endZoneIdentifier: String
+    var startLatitude: Double?
+    var startLongitude: Double?
+    var endLatitude: Double?
+    var endLongitude: Double?
+    /// `yyyy-MM-dd` dates that never happened for the traveler.
+    var skippedDayKeys: [String] = []
+}
+
+enum TimelineDayProjection {
+    static func midnight(dayKey: String, addingDays days: Int = 0, in zone: TimeZone) -> Date? {
+        let parts = dayKey.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2] + days))
+    }
+
+    static func dayKey(for date: Date, in zone: TimeZone) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    /// The last instant at which the traveler's local date was still earlier
+    /// than the requested one. `fixes` must be sorted and not empty.
+    private static func boundary(dayKey: String, addingDays days: Int, fixes: [TimelineZoneFix]) -> Date? {
+        var result: Date?
+        for (index, fix) in fixes.enumerated() {
+            guard let midnight = midnight(dayKey: dayKey, addingDays: days, in: fix.zone) else { return nil }
+            guard index == 0 || fix.since < midnight else { continue }
+            let next = index + 1 < fixes.count ? fixes[index + 1].since : .distantFuture
+            let candidate = min(next, midnight)
+            result = result.map { max($0, candidate) } ?? candidate
+        }
+        return result
+    }
+
+    /// The absolute interval covered by one calendar date: 33 hours flying
+    /// west, 15 flying east. Consecutive dates never overlap or leave gaps.
+    /// Nil when no zone is known or the date was skipped entirely.
+    static func window(dayKey: String, fixes: [TimelineZoneFix]) -> DateInterval? {
+        let sorted = fixes.sorted { $0.since < $1.since }
+        guard !sorted.isEmpty,
+              let start = boundary(dayKey: dayKey, addingDays: 0, fixes: sorted),
+              let end = boundary(dayKey: dayKey, addingDays: 1, fixes: sorted),
+              end.timeIntervalSince(start) >= 60 * 60 else { return nil }
+        return DateInterval(start: start, end: end)
+    }
+
+    /// Dates jumped over by a leg that crossed the date line westward.
+    static func skippedDayKeys(departure: Date, from: TimeZone, arrival: Date, to: TimeZone) -> [String] {
+        guard to.secondsFromGMT(for: arrival) - from.secondsFromGMT(for: departure) >= 12 * 60 * 60 else { return [] }
+        let first = dayKey(for: departure, in: from)
+        let last = dayKey(for: arrival, in: to)
+        guard let gmt = TimeZone(identifier: "GMT") else { return [] }
+        var result: [String] = []
+        for offset in 1...3 {
+            guard let date = midnight(dayKey: first, addingDays: offset, in: gmt) else { break }
+            let key = dayKey(for: date, in: gmt)
+            guard key < last else { break }
+            result.append(key)
+        }
+        return result
+    }
+}
+
+enum TimelineTimeZones {
+    static func zone(_ identifier: String?) -> TimeZone? {
+        identifier.flatMap { TimeZone(identifier: $0) }
+    }
+
+    static func time(_ date: Date, in zone: TimeZone, seconds: Bool = false) -> String {
+        var style = Date.FormatStyle(date: .omitted, time: seconds ? .standard : .shortened)
+        style.timeZone = zone
+        return date.formatted(style)
+    }
+
+    static func label(_ zone: TimeZone, at date: Date) -> String {
+        zone.abbreviation(for: date) ?? zone.identifier
+    }
+
+    static func differs(_ lhs: TimeZone, _ rhs: TimeZone, at date: Date) -> Bool {
+        lhs.secondsFromGMT(for: date) != rhs.secondsFromGMT(for: date)
+    }
+
+    /// Gives every row a zone: its own when known, otherwise the zone of the
+    /// row before it, then of the row after it, then the device's.
+    static func fill(_ rows: [(start: TimeZone?, end: TimeZone?)], device: TimeZone) -> [(start: TimeZone, end: TimeZone)] {
+        var following = [TimeZone?](repeating: nil, count: rows.count)
+        var next: TimeZone?
+        for index in rows.indices.reversed() {
+            following[index] = next
+            next = rows[index].start ?? rows[index].end ?? next
+        }
+        var previous: TimeZone?
+        return rows.indices.map { index in
+            let row = rows[index]
+            let start = row.start ?? previous ?? row.end ?? following[index] ?? device
+            let end = row.end ?? following[index] ?? start
+            previous = end
+            return (start, end)
+        }
+    }
+
+    /// "33 h · Munich → San Diego, −9 h"
+    static func travelLabel(_ travel: TimelineDayTravel, from: String, to: String) -> String {
+        let style = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2))
+        let hours = (travel.duration / 3600).formatted(style)
+        let change = (abs(travel.offsetChange) / 3600).formatted(style)
+        let sign = travel.offsetChange < 0 ? "−" : "+"
+        return String(localized: "\(hours) h · \(from) → \(to), \(sign)\(change) h")
+    }
+
+    static func fallbackPlaceName(_ identifier: String) -> String {
+        (identifier.split(separator: "/").last.map(String.init) ?? identifier).replacing("_", with: " ")
+    }
+}
+
+struct PlaceTimeZoneInfo: Codable, Sendable, Equatable {
+    let timeZoneIdentifier: String
+    let locality: String?
+}
+
+/// Reverse geocodes the zone of a coordinate. Cached on device, one request at
+/// a time and spaced out, and quiet for a minute after a failure.
+actor PlaceTimeZoneLookup {
+    typealias Geocode = @Sendable (CLLocationCoordinate2D) async throws -> PlaceTimeZoneInfo?
+
+    static let shared = PlaceTimeZoneLookup()
+
+    private static let cacheKey = "Moves.placeTimeZones.v1"
+    private let geocode: Geocode
+    private let interval: TimeInterval
+    private let defaults: UserDefaults
+    private var cache: [String: PlaceTimeZoneInfo]
+    private var unanswered: Set<String> = []
+    private var nextRequest = Date.distantPast
+    private var retryAfter = Date.distantPast
+
+    init(interval: TimeInterval = 1.5, defaults: UserDefaults = .standard, geocode: Geocode? = nil) {
+        self.interval = interval
+        self.defaults = defaults
+        self.geocode = geocode ?? { coordinate in
+            let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            guard let request = MKReverseGeocodingRequest(location: location),
+                  let item = try await request.mapItems.first,
+                  let zone = item.timeZone else { return nil }
+            return PlaceTimeZoneInfo(timeZoneIdentifier: zone.identifier,
+                                     locality: item.addressRepresentations?.cityName)
+        }
+        cache = defaults.data(forKey: Self.cacheKey)
+            .flatMap { try? JSONDecoder().decode([String: PlaceTimeZoneInfo].self, from: $0) } ?? [:]
+    }
+
+    func info(for coordinate: CLLocationCoordinate2D) async -> PlaceTimeZoneInfo? {
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return nil }
+        let key = String(format: "%.2f|%.2f", coordinate.latitude, coordinate.longitude)
+        if let cached = cache[key] { return cached }
+        guard !unanswered.contains(key), Date.now >= retryAfter else { return nil }
+        let slot = max(nextRequest, .now)
+        nextRequest = slot.addingTimeInterval(interval)
+        if slot > .now {
+            try? await Task.sleep(for: .seconds(slot.timeIntervalSinceNow))
+        }
+        guard !Task.isCancelled, Date.now >= retryAfter else { return nil }
+        if let cached = cache[key] { return cached }
+        do {
+            guard let result = try await geocode(coordinate) else {
+                unanswered.insert(key)
+                return nil
+            }
+            cache[key] = result
+            if let data = try? JSONEncoder().encode(cache) { defaults.set(data, forKey: Self.cacheKey) }
+            return result
+        } catch {
+            retryAfter = Date.now.addingTimeInterval(60)
+            return nil
+        }
+    }
+}
+
+@MainActor
+enum PlaceTimeZoneBackfill {
+    /// Fills the zone of places around one day that do not have one yet.
+    /// Returns true when something was stored.
+    static func fill(
+        around dayStart: Date,
+        in context: ModelContext,
+        lookup: PlaceTimeZoneLookup = .shared,
+        limit: Int = 40
+    ) async -> Bool {
+        let lower = dayStart.addingTimeInterval(-2 * 24 * 60 * 60)
+        let upper = dayStart.addingTimeInterval(3 * 24 * 60 * 60)
+        var nearby = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate {
+                $0.timeZoneIdentifier == nil && $0.arrivalDate >= lower && $0.arrivalDate < upper
+            },
+            sortBy: [SortDescriptor(\.arrivalDate)]
+        )
+        nearby.fetchLimit = limit
+        // The place carried into a quiet day can be much older.
+        var carried = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.arrivalDate < lower },
+            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+        )
+        carried.fetchLimit = 1
+        let candidates = ((try? context.fetch(carried)) ?? []).filter { $0.timeZoneIdentifier == nil }
+            + ((try? context.fetch(nearby)) ?? [])
+        let pending = candidates.map { (id: $0.id, coordinate: $0.coordinate) }
+
+        var resolved: [UUID: String] = [:]
+        for item in pending {
+            guard !Task.isCancelled else { break }
+            if let info = await lookup.info(for: item.coordinate) {
+                resolved[item.id] = info.timeZoneIdentifier
+            }
+        }
+        var changed = false
+        for (id, identifier) in resolved {
+            var descriptor = FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.id == id })
+            descriptor.fetchLimit = 1
+            guard let place = try? context.fetch(descriptor).first, place.timeZoneIdentifier == nil else { continue }
+            place.timeZoneIdentifier = identifier
+            changed = true
+        }
+        guard changed else { return false }
+        do {
+            try context.save()
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
@@ -1129,6 +1398,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
     let arrivalDate: Date
     let departureDate: Date?
     let departureIsInferred: Bool?
+    let timeZoneIdentifier: String?
     let latitude: Double
     let longitude: Double
     let horizontalAccuracy: Double
@@ -1149,6 +1419,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
         arrivalDate = place.arrivalDate
         departureDate = place.departureDate
         departureIsInferred = place.departureIsInferred
+        timeZoneIdentifier = place.timeZoneIdentifier
         latitude = place.latitude
         longitude = place.longitude
         horizontalAccuracy = place.horizontalAccuracy
@@ -1168,6 +1439,7 @@ private struct DeletedTimelinePlace: TimelineDeletionUndoPayload {
         guard context.existingPlace(id: id) == nil else { return }
         let place = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment)
         place.departureIsInferred = departureIsInferred
+        place.timeZoneIdentifier = timeZoneIdentifier
         place.regularPlaceID = regularPlaceID
         place.regularPlaceName = regularPlaceName
         place.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual
@@ -1207,6 +1479,7 @@ private struct DeletedTimelineMove: TimelineDeletionUndoPayload {
     let endDate: Date
     let transportMode: TransportMode
     let transportModeProvenanceRawValue: String
+    let transportModeConfidenceRawValue: String?
     let distanceMeters: Double
     let stepCount: Int?
     let comment: String?
@@ -1229,6 +1502,7 @@ private struct DeletedTimelineMove: TimelineDeletionUndoPayload {
         endDate = move.endDate
         transportMode = move.transportMode
         transportModeProvenanceRawValue = move.transportModeProvenanceRawValue
+        transportModeConfidenceRawValue = move.transportModeConfidenceRawValue
         distanceMeters = move.distanceMeters
         stepCount = move.stepCount
         comment = move.comment
@@ -1250,6 +1524,7 @@ private struct DeletedTimelineMove: TimelineDeletionUndoPayload {
         move.id = id
         move.deviceIdentifier = deviceIdentifier
         move.transportModeProvenanceRawValue = transportModeProvenanceRawValue
+        move.transportModeConfidenceRawValue = transportModeConfidenceRawValue
         move.isExcludedFromConnectionStatistics = isExcluded
         move.createdAt = createdAt
         move.startPlace = startPlace
@@ -1276,6 +1551,7 @@ private struct DeletedTimelineMove: TimelineDeletionUndoPayload {
         move.endDate = endDate
         move.transportMode = transportMode
         move.transportModeProvenanceRawValue = transportModeProvenanceRawValue
+        move.transportModeConfidenceRawValue = transportModeConfidenceRawValue
         move.distanceMeters = distanceMeters
         move.stepCount = stepCount
         move.comment = comment
@@ -1404,15 +1680,15 @@ private extension DeletedTimelineDay {
 }
 
 private struct DeletedTimelineDayPlace {
-    let id: UUID, deviceIdentifier: String, arrivalDate: Date, departureDate: Date?, latitude: Double, longitude: Double, horizontalAccuracy: Double, userLabel: String?, regularPlaceID: UUID?, regularPlaceName: String?, regularPlaceAssignmentIsManual: Bool?, autoLabel: String?, comment: String?, photoAssetIDsRawValue: String?, createdAt: Date, departureIsInferred: Bool?
-    init(_ place: VisitPlace) { id = place.id; deviceIdentifier = place.deviceIdentifier; arrivalDate = place.arrivalDate; departureDate = place.departureDate; latitude = place.latitude; longitude = place.longitude; horizontalAccuracy = place.horizontalAccuracy; userLabel = place.userLabel; regularPlaceID = place.regularPlaceID; regularPlaceName = place.regularPlaceName; regularPlaceAssignmentIsManual = place.regularPlaceAssignmentIsManual; autoLabel = place.autoLabel; comment = place.comment; photoAssetIDsRawValue = place.photoAssetIDsRawValue; createdAt = place.createdAt; departureIsInferred = place.departureIsInferred }
-    func makeModel(day: DayTimeline) -> VisitPlace { let p = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment); p.regularPlaceID = regularPlaceID; p.regularPlaceName = regularPlaceName; p.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual; p.id = id; p.deviceIdentifier = deviceIdentifier; p.photoAssetIDsRawValue = photoAssetIDsRawValue; p.departureIsInferred = departureIsInferred; p.createdAt = createdAt; p.dayTimeline = day; return p }
+    let id: UUID, deviceIdentifier: String, arrivalDate: Date, departureDate: Date?, latitude: Double, longitude: Double, horizontalAccuracy: Double, userLabel: String?, regularPlaceID: UUID?, regularPlaceName: String?, regularPlaceAssignmentIsManual: Bool?, autoLabel: String?, comment: String?, photoAssetIDsRawValue: String?, createdAt: Date, departureIsInferred: Bool?, timeZoneIdentifier: String?
+    init(_ place: VisitPlace) { id = place.id; deviceIdentifier = place.deviceIdentifier; arrivalDate = place.arrivalDate; departureDate = place.departureDate; latitude = place.latitude; longitude = place.longitude; horizontalAccuracy = place.horizontalAccuracy; userLabel = place.userLabel; regularPlaceID = place.regularPlaceID; regularPlaceName = place.regularPlaceName; regularPlaceAssignmentIsManual = place.regularPlaceAssignmentIsManual; autoLabel = place.autoLabel; comment = place.comment; photoAssetIDsRawValue = place.photoAssetIDsRawValue; createdAt = place.createdAt; departureIsInferred = place.departureIsInferred; timeZoneIdentifier = place.timeZoneIdentifier }
+    func makeModel(day: DayTimeline) -> VisitPlace { let p = VisitPlace(arrivalDate: arrivalDate, departureDate: departureDate, latitude: latitude, longitude: longitude, horizontalAccuracy: horizontalAccuracy, userLabel: userLabel, autoLabel: autoLabel, comment: comment); p.regularPlaceID = regularPlaceID; p.regularPlaceName = regularPlaceName; p.regularPlaceAssignmentIsManual = regularPlaceAssignmentIsManual; p.id = id; p.deviceIdentifier = deviceIdentifier; p.photoAssetIDsRawValue = photoAssetIDsRawValue; p.departureIsInferred = departureIsInferred; p.timeZoneIdentifier = timeZoneIdentifier; p.createdAt = createdAt; p.dayTimeline = day; return p }
 }
 
 private struct DeletedTimelineDayMove {
-    let id: UUID, deviceIdentifier: String, dedupeKey: String, startDate: Date, endDate: Date, transportMode: TransportMode, transportModeProvenanceRawValue: String, distanceMeters: Double, stepCount: Int?, comment: String?, isExcluded: Bool, createdAt: Date, startPlaceID: UUID?, endPlaceID: UUID?, startPlace: VisitPlace?, endPlace: VisitPlace?, routeCacheSignature: String?, routeCacheCoordinatesData: Data?, manualRouteCoordinatesData: Data?, importedRouteData: Data?, flightMetadataData: Data?
-    init(_ move: MoveSegment) { id = move.id; deviceIdentifier = move.deviceIdentifier; dedupeKey = move.dedupeKey; startDate = move.startDate; endDate = move.endDate; transportMode = move.transportMode; transportModeProvenanceRawValue = move.transportModeProvenanceRawValue; distanceMeters = move.distanceMeters; stepCount = move.stepCount; comment = move.comment; isExcluded = move.isExcludedFromConnectionStatistics; createdAt = move.createdAt; startPlaceID = move.startPlace?.id; endPlaceID = move.endPlace?.id; startPlace = move.startPlace; endPlace = move.endPlace; routeCacheSignature = move.routeCacheSignature; routeCacheCoordinatesData = move.routeCacheCoordinatesData; manualRouteCoordinatesData = move.manualRouteCoordinatesData; importedRouteData = move.importedRouteData; flightMetadataData = move.flightMetadataData }
-    func makeModel(day: DayTimeline, places: [UUID: VisitPlace]) -> MoveSegment { let m = MoveSegment(dedupeKey: dedupeKey, startDate: startDate, endDate: endDate, transportMode: transportMode, distanceMeters: distanceMeters, stepCount: stepCount, comment: comment); m.id = id; m.deviceIdentifier = deviceIdentifier; m.transportModeProvenanceRawValue = transportModeProvenanceRawValue; m.isExcludedFromConnectionStatistics = isExcluded; m.createdAt = createdAt; m.startPlace = startPlaceID.flatMap { places[$0] } ?? startPlace; m.endPlace = endPlaceID.flatMap { places[$0] } ?? endPlace; m.dayTimeline = day; m.routeCacheSignature = routeCacheSignature; m.routeCacheCoordinatesData = routeCacheCoordinatesData; m.manualRouteCoordinatesData = manualRouteCoordinatesData; m.importedRouteData = importedRouteData; m.flightMetadataData = flightMetadataData; return m }
+    let id: UUID, deviceIdentifier: String, dedupeKey: String, startDate: Date, endDate: Date, transportMode: TransportMode, transportModeProvenanceRawValue: String, distanceMeters: Double, stepCount: Int?, comment: String?, isExcluded: Bool, createdAt: Date, startPlaceID: UUID?, endPlaceID: UUID?, startPlace: VisitPlace?, endPlace: VisitPlace?, routeCacheSignature: String?, routeCacheCoordinatesData: Data?, manualRouteCoordinatesData: Data?, importedRouteData: Data?, flightMetadataData: Data?, transportModeConfidenceRawValue: String?
+    init(_ move: MoveSegment) { transportModeConfidenceRawValue = move.transportModeConfidenceRawValue; id = move.id; deviceIdentifier = move.deviceIdentifier; dedupeKey = move.dedupeKey; startDate = move.startDate; endDate = move.endDate; transportMode = move.transportMode; transportModeProvenanceRawValue = move.transportModeProvenanceRawValue; distanceMeters = move.distanceMeters; stepCount = move.stepCount; comment = move.comment; isExcluded = move.isExcludedFromConnectionStatistics; createdAt = move.createdAt; startPlaceID = move.startPlace?.id; endPlaceID = move.endPlace?.id; startPlace = move.startPlace; endPlace = move.endPlace; routeCacheSignature = move.routeCacheSignature; routeCacheCoordinatesData = move.routeCacheCoordinatesData; manualRouteCoordinatesData = move.manualRouteCoordinatesData; importedRouteData = move.importedRouteData; flightMetadataData = move.flightMetadataData }
+    func makeModel(day: DayTimeline, places: [UUID: VisitPlace]) -> MoveSegment { let m = MoveSegment(dedupeKey: dedupeKey, startDate: startDate, endDate: endDate, transportMode: transportMode, distanceMeters: distanceMeters, stepCount: stepCount, comment: comment); m.id = id; m.deviceIdentifier = deviceIdentifier; m.transportModeProvenanceRawValue = transportModeProvenanceRawValue; m.transportModeConfidenceRawValue = transportModeConfidenceRawValue; m.isExcludedFromConnectionStatistics = isExcluded; m.createdAt = createdAt; m.startPlace = startPlaceID.flatMap { places[$0] } ?? startPlace; m.endPlace = endPlaceID.flatMap { places[$0] } ?? endPlace; m.dayTimeline = day; m.routeCacheSignature = routeCacheSignature; m.routeCacheCoordinatesData = routeCacheCoordinatesData; m.manualRouteCoordinatesData = manualRouteCoordinatesData; m.importedRouteData = importedRouteData; m.flightMetadataData = flightMetadataData; return m }
 }
 
 private struct DeletedTimelineDaySample {
@@ -1445,6 +1721,9 @@ final class VisitPlace {
     var regularPlaceAssignmentIsManual: Bool? = nil
     var autoLabel: String? = nil
     var comment: String? = nil
+    /// IANA identifier of the zone this visit happened in. Filled lazily from
+    /// reverse geocoding; nil means "not known yet".
+    var timeZoneIdentifier: String? = nil
 
     /// Older releases did not distinguish deliberate and automatic assignments.
     /// A legacy identity therefore keeps user authority until explicitly removed.
@@ -1636,6 +1915,9 @@ final class MoveSegment {
     var distanceMeters: Double = 0
     var stepCount: Int? = nil
     var comment: String? = nil
+    /// `TransportModeConfidence` of an automatic classification. Nil for older
+    /// records and authoritative choices, which are never flagged as guesses.
+    var transportModeConfidenceRawValue: String? = nil
     var isExcludedFromConnectionStatistics: Bool = false
     var createdAt: Date = Date.now
 
@@ -1690,6 +1972,7 @@ final class MoveSegment {
         set {
             let oldValue = TransportMode(rawValue: transportModeRawValue) ?? .unknown
             transportModeRawValue = newValue.rawValue
+            if oldValue != newValue { transportModeConfidenceRawValue = nil }
             if oldValue == .plane && newValue != .plane {
                 markFlightMatchStale()
             }
@@ -1704,6 +1987,14 @@ final class MoveSegment {
     func setTransportMode(_ mode: TransportMode, provenance: TransportModeProvenance) {
         transportMode = mode
         transportModeProvenance = provenance
+        if provenance != .automatic { transportModeConfidenceRawValue = nil }
+    }
+
+    /// An automatic classification without enough evidence to state as fact.
+    var isTransportModeGuess: Bool {
+        transportModeConfidenceRawValue == TransportModeConfidence.weak.rawValue
+            && transportModeProvenance == .automatic
+            && transportMode != .stationary
     }
 
     var timelineStartDate: Date {
@@ -2214,6 +2505,7 @@ struct VisitPlaceSnapshot: Codable {
     var regularPlaceName: String? = nil
     var regularPlaceAssignmentIsManual: Bool? = nil
     var departureIsInferred: Bool? = nil
+    var timeZoneIdentifier: String? = nil
 }
 
 struct MoveSegmentSnapshot: Codable {
@@ -2237,6 +2529,7 @@ struct MoveSegmentSnapshot: Codable {
     let manualRouteCoordinatesData: Data?
     let flightMetadataData: Data?
     var reconstructionAnchorsData: Data? = nil
+    var transportModeConfidenceRawValue: String? = nil
 }
 
 struct LocationSampleSnapshot: Codable {
@@ -2396,7 +2689,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     regularPlaceID: place.regularPlaceID,
                     regularPlaceName: place.regularPlaceName,
                     regularPlaceAssignmentIsManual: place.regularPlaceAssignmentIsManual,
-                    departureIsInferred: place.departureIsInferred
+                    departureIsInferred: place.departureIsInferred,
+                    timeZoneIdentifier: place.timeZoneIdentifier
                 )
             },
             moves: moves.map { move in
@@ -2420,7 +2714,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     routeCacheCoordinatesData: move.routeCacheCoordinatesData,
                     manualRouteCoordinatesData: move.manualRouteCoordinatesData,
                     flightMetadataData: move.flightMetadataData,
-                    reconstructionAnchorsData: move.reconstructionAnchorsData
+                    reconstructionAnchorsData: move.reconstructionAnchorsData,
+                    transportModeConfidenceRawValue: move.transportModeConfidenceRawValue
                 )
             },
             samples: samples.map { sample in
@@ -2475,6 +2770,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 comment: placeSnapshot.comment
             )
             place.departureIsInferred = placeSnapshot.departureIsInferred
+            place.timeZoneIdentifier = placeSnapshot.timeZoneIdentifier
             place.id = placeSnapshot.id
             place.deviceIdentifier = placeSnapshot.deviceIdentifier ?? ""
             place.createdAt = placeSnapshot.createdAt
@@ -2514,6 +2810,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             move.manualRouteCoordinatesData = moveSnapshot.manualRouteCoordinatesData
             move.flightMetadataData = moveSnapshot.flightMetadataData
             move.reconstructionAnchorsData = moveSnapshot.reconstructionAnchorsData
+            move.transportModeConfidenceRawValue = moveSnapshot.transportModeConfidenceRawValue
             if let dayKey = moveSnapshot.dayKey {
                 move.dayTimeline = timelinesByDayKey[dayKey]
             }
@@ -3305,11 +3602,20 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 }) {
                     mode = .train
                 }
-                if window.kind == .movement, !window.isMotionOnlyRoundTrip {
-                    mode = try learnedTransportMode(
-                        replacing: mode, from: first.coordinate, to: last.coordinate,
-                        distanceMeters: distance, startDate: window.startDate, endDate: window.endDate
-                    )
+                // A mode kept from an earlier pass keeps that pass's confidence.
+                var confidence: String? = mode == window.transportMode
+                    ? (window.confidence == .weak ? TransportModeConfidence.weak : .supported).rawValue
+                    : replaceable.first(where: {
+                        $0.deviceIdentifier == first.deviceIdentifier && $0.transportMode == mode
+                            && $0.startDate < window.endDate && $0.endDate > window.startDate
+                    })?.transportModeConfidenceRawValue
+                if window.kind == .movement, !window.isMotionOnlyRoundTrip,
+                   let learned = try learnedTransportMode(
+                       replacing: mode, from: first.coordinate, to: last.coordinate,
+                       distanceMeters: distance, startDate: window.startDate, endDate: window.endDate
+                   ) {
+                    mode = learned
+                    confidence = TransportModeConfidence.supported.rawValue
                 }
                 usedMoveIDs.insert(move.id)
                 let oldKeys = Set(move.samples.map(Self.journeySampleKey))
@@ -3335,6 +3641,13 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     move.clearCachedRouteCoordinates()
                     for sample in move.samples where !newKeys.contains(Self.journeySampleKey(sample)) && sample.moveSegment?.id == move.id { sample.moveSegment = nil }
                     for sample in assigned { sample.moveSegment = move }
+                    move.transportModeConfidenceRawValue = confidence
+                    changedMoves.append(move)
+                    hasChanges = true
+                } else if move.transportModeConfidenceRawValue != nil,
+                          move.transportModeConfidenceRawValue != confidence {
+                    // Records without a stored confidence are never flagged later.
+                    move.transportModeConfidenceRawValue = confidence
                     changedMoves.append(move)
                     hasChanges = true
                 }
@@ -3637,7 +3950,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let transportMode = try learnedTransportMode(
             replacing: transportMode, from: startPlace.coordinate, to: endPlace.coordinate,
             distanceMeters: distance, startDate: startDate, endDate: endDate
-        )
+        ) ?? transportMode
         let candidate = MoveSegment(
             dedupeKey: "containment-check",
             startDate: startDate,
@@ -3687,7 +4000,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             transportMode: learnedTransportMode(
                 replacing: transportMode, from: startPlace.coordinate, to: endPlace.coordinate,
                 distanceMeters: distanceMeters, startDate: startDate, endDate: endDate
-            ),
+            ) ?? transportMode,
             distanceMeters: distanceMeters,
             stepCount: stepCount,
             samples: samples,
@@ -3702,13 +4015,13 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         replacing mode: TransportMode,
         from start: CLLocationCoordinate2D, to end: CLLocationCoordinate2D,
         distanceMeters: CLLocationDistance, startDate: Date, endDate: Date
-    ) throws -> TransportMode {
-        guard mode == .automotive || mode == .train || mode == .unknown else { return mode }
+    ) throws -> TransportMode? {
+        guard mode == .automotive || mode == .train || mode == .unknown else { return nil }
         let endpointRadius: CLLocationDistance = 400
         let duration = endDate.timeIntervalSince(startDate)
         // Short hops and walking-pace legs say too little about the connection.
         guard duration > 0, distanceMeters / duration >= 3,
-              Self.distanceMeters(from: start, to: end) >= 2 * endpointRadius else { return mode }
+              Self.distanceMeters(from: start, to: end) >= 2 * endpointRadius else { return nil }
         let manual = TransportModeProvenance.manual.rawValue
         let minimumDistance = distanceMeters * 0.7
         let maximumDistance = distanceMeters * 1.4
@@ -3735,7 +4048,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let motorized: Set<TransportMode> = [.automotive, .motorcycle, .train, .boat]
         guard let best = counts.max(by: { $0.value < $1.value }),
               motorized.contains(best.key), best.value >= 2,
-              counts.values.filter({ $0 == best.value }).count == 1 else { return mode }
+              counts.values.filter({ $0 == best.value }).count == 1 else { return nil }
         return best.key
     }
 

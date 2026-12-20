@@ -810,7 +810,7 @@ struct ContentView: View {
             Button("Delete Day", role: .destructive) { deleteSelectedDay() }
             Button(role: .cancel) {}
         } message: {
-            Text("This removes all places, moves, and location samples for the selected day. You can undo the deletion afterwards.")
+            Text("This removes all places, moves, and location samples for the selected day. After a time zone change, this can include entries shown on a neighboring day, or leave some shown here. You can undo the deletion afterwards.")
         }
         .alert("Could Not Delete", isPresented: $isShowingDayDeletionError) {
         } message: {
@@ -1339,7 +1339,7 @@ struct ContentView: View {
                         isShowingDatePicker = true
                     } label: {
                         HStack(spacing: 6) {
-                            Text(selectedDay.dayStart, format: .dateTime.weekday(.wide).day().month(.wide))
+                            Text(selectedDay.displayDate, format: .dateTime.weekday(.wide).day().month(.wide))
                 }
                         .font(.system(size: 18, weight: .bold, design: .rounded))
                         .foregroundStyle(Color.primary.opacity(0.92))
@@ -1878,7 +1878,7 @@ private struct DaySidebarRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Text(day.dayStart, format: .dateTime.weekday(.wide).day().month(.abbreviated))
+                Text(day.displayDate, format: .dateTime.weekday(.wide).day().month(.abbreviated))
                     .font(.system(size: 16, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
 
