@@ -3298,6 +3298,13 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                    })?.transportMode {
                     mode = previous
                 }
+                if mode == .automotive, window.isRailUnchecked, replaceable.contains(where: {
+                    $0.deviceIdentifier == first.deviceIdentifier && $0.transportMode == .train
+                        && min($0.endDate, window.endDate).timeIntervalSince(max($0.startDate, window.startDate))
+                            >= window.endDate.timeIntervalSince(window.startDate) / 2
+                }) {
+                    mode = .train
+                }
                 if window.kind == .movement, !window.isMotionOnlyRoundTrip {
                     mode = try learnedTransportMode(
                         replacing: mode, from: first.coordinate, to: last.coordinate,

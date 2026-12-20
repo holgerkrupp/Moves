@@ -572,7 +572,6 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private let automaticallyFillsVisitGaps: () -> Bool
     private let routeMatchingScheduler: InferredMoveRouteMatchingScheduler?
     private let terrestrialRouteProber: TerrestrialRouteFeasibilityProber
-    private let transitStopEvidence: TransitStopEvidence
     private let sampleReconciliation: LocationSampleReconciliation
     private(set) var reconstructionDiagnostics = "Journey reconstruction v2: not run this session"
     private(set) var reconstructionHasProvisionalModes = false
@@ -592,7 +591,6 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         placeNameResolver: PlaceNameResolver,
         routeMatchingScheduler: InferredMoveRouteMatchingScheduler? = nil,
         terrestrialRouteProber: TerrestrialRouteFeasibilityProber = MapKitTerrestrialRouteProbe(),
-        transitStopEvidence: TransitStopEvidence? = nil,
         automaticallyFillsVisitGaps: @escaping () -> Bool = {
             VisitGapFillingSettings.isEnabled()
         }
@@ -602,9 +600,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         self.placeNameResolver = placeNameResolver
         self.routeMatchingScheduler = routeMatchingScheduler
         self.terrestrialRouteProber = terrestrialRouteProber
-        let transitStopEvidence = transitStopEvidence ?? .shared
-        self.transitStopEvidence = transitStopEvidence
-        self.sampleReconciliation = LocationSampleReconciliation(transitStopEvidence: transitStopEvidence)
+        self.sampleReconciliation = LocationSampleReconciliation()
         self.automaticallyFillsVisitGaps = automaticallyFillsVisitGaps
     }
 
@@ -869,17 +865,6 @@ final class DefaultTimelineAssembler: TimelineAssembler {
                 start: startDate,
                 end: endDate,
                 locations: movementLocations
-            )
-        }
-
-        if transportMode == .train, !motion.contains(where: { $0.mode == .train }),
-           let origin = movementLocations.first, let destination = movementLocations.last {
-            let speeds = movementLocations.map(\.speed).filter { $0 >= 0 }
-            let mean = speeds.isEmpty ? 0 : speeds.reduce(0, +) / Double(speeds.count)
-            transportMode = await transitStopEvidence.refine(
-                transportMode, from: origin, to: destination,
-                averageSpeed: max(mean, Self.totalDistance(for: movementLocations) / endDate.timeIntervalSince(startDate)),
-                trace: betweenSamples.map { JourneyEvidenceSegmentation.location(TimelineSampleSnapshot($0)) }
             )
         }
 

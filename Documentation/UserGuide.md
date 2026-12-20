@@ -80,12 +80,13 @@ movement beyond about 25 km/h over at least a kilometre. When motion history
 shows a walk of several minutes before or after a drive or ride, and a location
 fix was recorded near the changeover, the walk becomes its own trip.
 
-A train estimate based only on speed is checked against Apple Maps, which sends
-the start and end coordinates of the trip to Apple. If the recorded fixes follow
-the driving route between them, the trip is shown as a drive. Otherwise Moves
-looks for public transport within about 600 m of both ends; if both lookups
-succeed and one end has none, the trip is also shown as a drive. Offline or
-failed lookups change nothing.
+Speed alone never makes a trip a train ride; its fixes have to lie on railway
+tracks. Reconstruct from Recorded Fixes loads the tracks from OpenStreetMap and
+needs most accurate fixes within about 60 m of them. A trip that also follows
+the driving route from Apple Maps, which receives its start and end, is shown as
+a drive. A newly recorded train ride therefore appears as a drive until you
+reconstruct that day. A saved train label stays when the tracks cannot be
+loaded.
 
 Two recorded fixes at least 150 km apart that imply more than 360 km/h mark the
 trip as a flight, even when the exact departure time is unknown. When motion
@@ -172,6 +173,6 @@ historical motion evidence. Each supported leg is classified separately. Inferre
 stops describe observed stationary intervals, not verified venue identities or exact
 arrival/departure times. The live mode estimates from the 13 September 2026 baseline (`6d7b73cd`) are
 applied separately to each leg. Unavailable corroborating routes retain a provisional
-motorized estimate; insufficient observations may still leave legs Unknown. Rail estimates use independent geographic evidence. During confirmed reconstruction, Moves can query rounded map areas from OpenStreetMap via Overpass and compare accurate observations against railway tracks and nearby roads. Background capture uses already cached railway evidence without fetching new areas. Requests disclose the queried map region to overpass-api.de, but do not send individual fixes, timestamps, or device identifiers. Several separated observations must favor rail beyond their accuracy uncertainty; parallel roads and missing geometry remain ambiguous. Unavailable or throttled services leave the existing fallback estimate. Train geometry retains observed anchors because this SDK does not provide transit route geometry; matched points never become raw GPS data. Coarse fixes remain in the evidence but do not become precise route anchors. Long unobserved gaps do not become travel. A slow arrival and nearby later departure can bracket a Possible stay, shown with an approximate duration and a wider location uncertainty; this does not prove a particular venue. Signed-device mixed-mode validation is tracked in #199.
+motorized estimate; insufficient observations may still leave legs Unknown. Rail estimates use independent geographic evidence. During confirmed reconstruction, Moves can query map areas from OpenStreetMap via Overpass and compare accurate observations against railway tracks. Background capture uses already cached railway evidence without fetching new areas. Requests disclose the queried area to overpass-api.de; for a trip too large for one request these are small areas that roughly show its course. Timestamps and device identifiers are not sent. Unavailable or throttled services leave the trip as a drive, or keep an existing train label. Train geometry retains observed anchors because this SDK does not provide transit route geometry; matched points never become raw GPS data. Coarse fixes remain in the evidence but do not become precise route anchors. Long unobserved gaps do not become travel. A slow arrival and nearby later departure can bracket a Possible stay, shown with an approximate duration and a wider location uncertainty; this does not prove a particular venue. Signed-device mixed-mode validation is tracked in #199.
 
 Railway evidence © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/). Railway geometry is used as classification evidence; it is not saved as recorded GPS.

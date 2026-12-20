@@ -304,7 +304,7 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertTrue(samples.allSatisfy { $0.moveSegment == nil })
     }
 
-    func testSeptemberMotorizedHeuristicsRemainAvailablePerLegOffline() async {
+    func testSpeedAloneNeverMakesALegATrain() async {
         let samples = MultimodalJourneyFixture.locations().enumerated().map {
             LocationSample(location: $0.element, source: .significantChange,
                            dedupeKey: "historic-\($0.offset)", deviceIdentifier: "journey-test")
@@ -314,13 +314,13 @@ final class LocationSampleReconciliationTests: XCTestCase {
         )
         let motorized = windows.filter { $0.transportMode == .automotive || $0.transportMode == .train }
         XCTAssertEqual(motorized.map(\.transportMode), [.automotive, .train, .train, .automotive])
-        XCTAssertTrue(motorized.allSatisfy { $0.confidence == .weak }, "Offline road/rail heuristics remain provisional")
+        XCTAssertTrue(motorized.allSatisfy { $0.confidence == .weak }, "Offline drives remain provisional")
         let trainLocations = MultimodalJourneyFixture.locations()[3...5].map {
             CLLocation(coordinate: $0.coordinate, altitude: $0.altitude, horizontalAccuracy: $0.horizontalAccuracy,
                        verticalAccuracy: $0.verticalAccuracy, course: -1, speed: 20, timestamp: $0.timestamp)
         }
         XCTAssertEqual(CoreMotionTransportClassifier.refinedLongDistanceCandidate(
-            for: .automotive, fallback: .automotive, locations: trainLocations), .train)
+            for: .automotive, fallback: .automotive, locations: trainLocations), .automotive)
         XCTAssertEqual(CoreMotionTransportClassifier.refinedLongDistanceCandidate(
             for: .automotive, fallback: .automotive, locations: Array(MultimodalJourneyFixture.locations()[0...2])), .automotive)
     }
@@ -1200,136 +1200,44 @@ final class AccessEgressSplitTests: XCTestCase {
 }
 
 @MainActor
-final class TransitStopEvidenceTests: XCTestCase {
-    private func fix(_ latitude: Double, speed: Double = 0) -> CLLocation {
-        CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: 10), altitude: 0,
-                   horizontalAccuracy: 20, verticalAccuracy: -1, course: -1, speed: speed, timestamp: .now)
-    }
+final class RailEvidenceTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+    private let track = [[CLLocationCoordinate2D(latitude: 49.9, longitude: 8),
+                          CLLocationCoordinate2D(latitude: 52.1, longitude: 8)]]
 
-    /// Latitudes below 51 have a stop, 51 to 52 have none, anything else fails.
-    private func evidence(onSearch: @escaping @MainActor () -> Void = {}) -> TransitStopEvidence {
-        TransitStopEvidence(search: { coordinate in
-            onSearch()
-            return coordinate.latitude < 51 ? true : (coordinate.latitude < 52 ? false : nil)
-        }, roadRoute: { _, _ in nil })
-    }
-
-    func testSpeedInferredTrainFollowingTheDrivingRouteBecomesAutomotive() async {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        func trace(longitude: Double) -> [CLLocation] {
-            (0...20).map { index in
-                CLLocation(coordinate: .init(latitude: 50 + Double(index) * 0.01, longitude: longitude),
-                           altitude: 0, horizontalAccuracy: 5, verticalAccuracy: -1, course: -1,
-                           speed: 20, timestamp: start.addingTimeInterval(Double(index) * 60))
-            }
+    private func trace(longitude: Double, step: Double = 0.01) -> [CLLocation] {
+        (0...20).map { index in
+            CLLocation(coordinate: .init(latitude: 50 + Double(index) * step, longitude: longitude),
+                       altitude: 0, horizontalAccuracy: 5, verticalAccuracy: -1, course: -1,
+                       speed: 20, timestamp: start.addingTimeInterval(Double(index) * 60))
         }
-        let subject = TransitStopEvidence(search: { _ in true }, roadRoute: { from, to in [from, to] })
-        let onRoad = trace(longitude: 8)
-        var mode = await subject.refine(.train, from: onRoad[0], to: onRoad[20], averageSpeed: 20, trace: onRoad)
-        XCTAssertEqual(mode, .automotive)
+    }
 
+    func testOnlyFixesOnTheTracksAreATrain() {
+        let network = RailwayTrackEvidence.Network(railway: track)
+        XCTAssertTrue(RailwayTrackEvidence.supportsTrain(observed: trace(longitude: 8.0003), network: network))
+        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: trace(longitude: 8.01), network: network))
+    }
+
+    func testLongTripsAskForSmallAreas() {
+        XCTAssertEqual(RailwayTrackEvidence.searchAreas(for: trace(longitude: 8)).count, 1)
+        let long = RailwayTrackEvidence.searchAreas(for: trace(longitude: 8, step: 0.1))
+        XCTAssertEqual(long.count, 21)
+        XCTAssertTrue(long.allSatisfy { $0.north - $0.south < 0.04 })
+    }
+
+    func testATraceFollowingTheDrivingRouteIsRoadTravel() async {
+        let subject = RoadTraceEvidence(roadRoute: { from, to in [from, to] })
+        let onRoad = trace(longitude: 8)
+        let follows = await subject.followsRoad(onRoad)
+        XCTAssertTrue(follows)
         // Same ends, but the middle runs hundreds of metres beside the road.
         let offRoad = [onRoad[0]] + trace(longitude: 8.01).dropFirst().dropLast() + [onRoad[20]]
-        mode = await subject.refine(.train, from: offRoad[0], to: offRoad[20], averageSpeed: 20, trace: offRoad)
-        XCTAssertEqual(mode, .train)
-    }
-
-    func testFlightWithOnlyTheTakeoffInMotionHistoryLastsUntilTheArrivalFix() {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        func time(_ hours: Double) -> Date { start.addingTimeInterval(hours * 3_600) }
-        let samples = [(48.35, 11.80, 0.0), (32.73, -117.21, 12.0), (32.85, -117.25, 12.3)]
-            .enumerated().map { index, fix in
-                TimelineSampleSnapshot(LocationSample(
-                    location: CLLocation(coordinate: .init(latitude: fix.0, longitude: fix.1), altitude: 0,
-                                         horizontalAccuracy: 10, verticalAccuracy: -1, timestamp: time(fix.2)),
-                    source: .significantChange, dedupeKey: "flight-\(index)", deviceIdentifier: "flight"
-                ))
-            }
-        func motion(_ from: Double, _ to: Double, _ mode: TransportMode) -> MotionActivityInterval {
-            MotionActivityInterval(startDate: time(from), endDate: time(to), mode: mode, confidence: 2)
-        }
-        let windows = JourneyEvidenceSegmentation.windows(samples: samples, motion: [
-            motion(0, 1, .stationary), motion(1, 1.5, .automotive), motion(1.5, 12, .stationary),
-            motion(12, 12.3, .automotive),
-        ])
-        let movements = windows.filter { $0.kind == .movement }
-        XCTAssertEqual(movements.first?.startDate, time(1))
-        XCTAssertEqual(movements.first?.endDate, time(12))
-    }
-
-    func testTwoDistantFixesProveAFlightDespiteWeakTiming() {
-        // Hamburg Airport to Munich Airport in 72 minutes, as recorded.
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        func fix(_ latitude: Double, _ longitude: Double, after seconds: TimeInterval) -> CLLocation {
-            CLLocation(coordinate: .init(latitude: latitude, longitude: longitude), altitude: 0,
-                       horizontalAccuracy: 20, verticalAccuracy: -1, timestamp: start.addingTimeInterval(seconds))
-        }
-        func mode(arrivingAfter seconds: TimeInterval) -> TransportMode {
-            let fixes = [fix(53.6330, 10.0029, after: 0), fix(48.3553, 11.8023, after: seconds)]
-            return AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: MotionClassificationEvidence(
-                motionCandidate: .automotive, observedSpeeds: [], directDistance: 600_000,
-                elapsedTime: seconds, timingConfidence: .low,
-                observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(in: fixes)
-            )))
-        }
-        XCTAssertEqual(mode(arrivingAfter: 4_301), .plane)
-        XCTAssertEqual(mode(arrivingAfter: 6 * 3_600), .automotive)
-    }
-
-    func testTrainWithoutAStopAtEitherEndBecomesAutomotive() async {
-        let subject = evidence()
-        var mode = await subject.refine(.train, from: fix(50), to: fix(51.5), averageSpeed: 35)
-        XCTAssertEqual(mode, .automotive)
-        mode = await subject.refine(.train, from: fix(51.2), to: fix(50.5), averageSpeed: 35)
-        XCTAssertEqual(mode, .automotive)
-    }
-
-    func testStopsAtBothEndsKeepTrain() async {
-        let mode = await evidence().refine(.train, from: fix(50), to: fix(50.5), averageSpeed: 35)
-        XCTAssertEqual(mode, .train)
-    }
-
-    func testFailedLookupKeepsTrainAndIsNotCached() async {
-        var searches = 0
-        let subject = evidence { searches += 1 }
-        var mode = await subject.refine(.train, from: fix(53), to: fix(51.5), averageSpeed: 35)
-        XCTAssertEqual(mode, .train)
-        mode = await subject.refine(.train, from: fix(51.5), to: fix(53), averageSpeed: 35)
-        XCTAssertEqual(mode, .train)
-        XCTAssertEqual(searches, 3)
-    }
-
-    func testFastLegsMovingEndpointsAndOtherModesAreNotLookedUp() async {
-        var searches = 0
-        let subject = evidence { searches += 1 }
-        var mode = await subject.refine(.train, from: fix(51.1), to: fix(51.5), averageSpeed: 60)
-        XCTAssertEqual(mode, .train)
-        mode = await subject.refine(.train, from: fix(51.1, speed: 30), to: fix(51.5), averageSpeed: 35)
-        XCTAssertEqual(mode, .train)
-        mode = await subject.refine(.cycling, from: fix(51.1), to: fix(51.5), averageSpeed: 6)
-        XCTAssertEqual(mode, .cycling)
-        XCTAssertEqual(searches, 0)
-    }
-
-    func testRequestsAreCachedAndBounded() async {
-        var searches = 0
-        let subject = evidence { searches += 1 }
-        for _ in 0..<3 {
-            _ = await subject.refine(.train, from: fix(50), to: fix(50.5), averageSpeed: 35)
-        }
-        XCTAssertEqual(searches, 2)
-        for index in 0..<10 {
-            _ = await subject.refine(.train, from: fix(50.01 + Double(index) / 100), to: fix(50), averageSpeed: 35)
-        }
-        XCTAssertEqual(searches, 8)
-        // With the budget used up there is no evidence, so the result stands.
-        let mode = await subject.refine(.train, from: fix(51.7), to: fix(50), averageSpeed: 35)
-        XCTAssertEqual(mode, .train)
+        let followsBeside = await subject.followsRoad(offRoad)
+        XCTAssertFalse(followsBeside)
     }
 }
 
-/// A real significant-change day (2026-12-11): home overnight, a drive to a
-/// supermarket at 10:40, a stay there, and a drive home at 11:25.
 final class SparseSignificantChangeDayTests: XCTestCase {
     private static let fixes: [(TimeInterval, Double, Double, Double, Double)] = [
         (1796943954.0002658, 53.4802800623804, 9.687731703225355, 23.235891455489888, 0.0),

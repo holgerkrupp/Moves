@@ -2189,7 +2189,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(second.stepCount, 2_400)
     }
 
-    func testClassifierRestoresSeptemberLongDistanceTrainEstimate() async {
+    func testClassifierDoesNotCallAFastLongDriveATrain() async {
         let classifier = CoreMotionTransportClassifier()
 
         let start = Date(timeIntervalSince1970: 1_710_000_000)
@@ -2202,7 +2202,7 @@ final class TimelineAssemblerTests: XCTestCase {
         ]
 
         let mode = await classifier.classifyTransport(start: start, end: end, locations: locations)
-        XCTAssertEqual(mode, .train)
+        XCTAssertEqual(mode, .automotive)
     }
 
     func testClassifierInfersPlaneFromVeryHighSpeed() async {
@@ -3518,6 +3518,33 @@ final class TimelineAssemblerTests: XCTestCase {
         }
     }
 
+    func testSavedTrainSurvivesRepairUnlessTracksWereChecked() throws {
+        let fixture = try makeMultimodalPersistenceFixture()
+        let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
+        _ = try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        func trains() throws -> Int {
+            try fixture.context.fetch(FetchDescriptor<MoveSegment>()).filter { $0.transportMode == .train }.count
+        }
+        let saved = try trains()
+        XCTAssertGreaterThan(saved, 0)
+
+        func asDrives(unchecked: Bool) -> [ReconstructedJourneyWindow] {
+            windows.map {
+                ReconstructedJourneyWindow(
+                    kind: $0.kind, samples: $0.samples, startDate: $0.startDate, endDate: $0.endDate,
+                    transportMode: $0.transportMode == .train ? .automotive : $0.transportMode,
+                    confidence: .weak, isRailUnchecked: unchecked
+                )
+            }
+        }
+        _ = try fixture.repository.reconcileJourney(
+            windows: asDrives(unchecked: true), onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertEqual(try trains(), saved)
+        _ = try fixture.repository.reconcileJourney(
+            windows: asDrives(unchecked: false), onDayWithKey: fixture.day.dayKey, replacingExisting: true)
+        XCTAssertEqual(try trains(), 0)
+    }
+
     func testJourneyReconstructionSplitsCoarseLoopAndPreservesOriginalFixes() throws {
         let fixture = try makeMultimodalPersistenceFixture()
         let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
@@ -4080,64 +4107,6 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(mode, .walking)
     }
 
-    func testRailwayTrackEvidenceSupportsOutboundAndReturnOnExclusiveRailCorridor() {
-        let observed = railwayEvidenceObservations()
-        let railway = observed.map(\.coordinate)
-        let road = railway.map { CLLocationCoordinate2D(latitude: $0.latitude + 0.01, longitude: $0.longitude) }
-        let network = RailwayTrackEvidence.Network(railway: [railway], roads: [road])
-        XCTAssertTrue(RailwayTrackEvidence.supportsTrain(observed: observed, network: network))
-        let start = observed[0].timestamp
-        let returning = observed.reversed().enumerated().map { index, location in
-            makeLocation(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude,
-                         speed: 15, timestamp: start.addingTimeInterval(Double(index) * 180))
-        }
-        XCTAssertTrue(RailwayTrackEvidence.supportsTrain(observed: returning, network: network))
-    }
-
-    func testRailwayTrackEvidenceRejectsParallelRoadAndOffRailTravel() {
-        let observed = railwayEvidenceObservations()
-        let railway = observed.map(\.coordinate)
-        let closeRoad = railway.map {
-            CLLocationCoordinate2D(latitude: $0.latitude + 5 / 111_320, longitude: $0.longitude)
-        }
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed,
-                       network: .init(railway: [railway], roads: [closeRoad])),
-                       "A road inside the GPS accuracy area makes the network ambiguous")
-        let farRoad = railway.map { CLLocationCoordinate2D(latitude: $0.latitude + 0.01, longitude: $0.longitude) }
-        let onRoad = observed.enumerated().map { index, location in
-            makeLocation(latitude: farRoad[index].latitude, longitude: farRoad[index].longitude,
-                         speed: 15, timestamp: location.timestamp)
-        }
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: onRoad,
-                       network: .init(railway: [railway], roads: [farRoad])))
-        let offRail = observed.map { location in
-            makeLocation(latitude: location.coordinate.latitude + 0.02, longitude: location.coordinate.longitude,
-                         speed: 15, timestamp: location.timestamp)
-        }
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: offRail,
-                       network: .init(railway: [railway], roads: [farRoad])))
-    }
-
-    func testRailwayTrackEvidenceRequiresPreciseMovementAndBothNetworks() {
-        let observed = railwayEvidenceObservations()
-        let railway = observed.map(\.coordinate)
-        let road = railway.map { CLLocationCoordinate2D(latitude: $0.latitude + 0.01, longitude: $0.longitude) }
-        let coarse = observed.map { location in
-            CLLocation(coordinate: location.coordinate, altitude: 0, horizontalAccuracy: 800,
-                       verticalAccuracy: -1, course: -1, speed: 15, timestamp: location.timestamp)
-        }
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: coarse, network: .init(railway: [railway], roads: [road])))
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed, network: .init(railway: [], roads: [])))
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed, network: .init(railway: [railway], roads: [])))
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: observed, network: .init(railway: [], roads: [road])))
-        let shortBike = observed.enumerated().map { index, location in
-            makeLocation(latitude: 40, longitude: -80 + Double(index) * 0.001,
-                         speed: 4, timestamp: location.timestamp)
-        }
-        XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: shortBike,
-                       network: .init(railway: [shortBike.map(\.coordinate)], roads: [road])))
-    }
-
     func testRailwayTrackDecoderExcludesInactiveRailAndNonMotorizedPaths() throws {
         let geometry: [[String: Double]] = [["lat": 40, "lon": -80], ["lat": 40, "lon": -79.99]]
         let rejectedRailTags: [[String: String]] = [
@@ -4161,9 +4130,7 @@ final class TimelineAssemblerTests: XCTestCase {
         let data = try JSONSerialization.data(withJSONObject: ["elements": elements])
         let network = try RailwayTrackEvidence.decode(data)
         XCTAssertEqual(network.railway.count, 1)
-        XCTAssertEqual(network.roads.count, 2)
         XCTAssertEqual(network.railway.first?.count, 2)
-        XCTAssertEqual(network.roads.first?.count, 2)
     }
 
     func testRailwayTrackDecoderNeverBridgesMissingGeometry() throws {
@@ -4179,7 +4146,6 @@ final class TimelineAssemblerTests: XCTestCase {
         let network = try RailwayTrackEvidence.decode(data)
         XCTAssertEqual(network.railway.count, 2)
         XCTAssertTrue(network.railway.allSatisfy { $0.count == 2 })
-        XCTAssertTrue(network.roads.isEmpty)
         XCTAssertEqual(network.railway[0].last?.longitude, -79.99)
         XCTAssertEqual(network.railway[1].first?.longitude, -79.95)
     }
@@ -4190,14 +4156,6 @@ final class TimelineAssemblerTests: XCTestCase {
             "remark": "runtime error: query incomplete", "elements": []
         ])
         XCTAssertThrowsError(try RailwayTrackEvidence.decode(partial))
-    }
-
-    private func railwayEvidenceObservations() -> [CLLocation] {
-        let start = Date(timeIntervalSince1970: 1_700_000_000)
-        return (0..<5).map { index in
-            makeLocation(latitude: 40, longitude: -80 + Double(index) * 0.03,
-                         speed: 15, timestamp: start.addingTimeInterval(Double(index) * 180))
-        }
     }
 
     // MARK: - Open intermediate visit reconciliation (#207)

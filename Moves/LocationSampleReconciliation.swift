@@ -20,6 +20,9 @@ struct ReconstructedJourneyWindow: Sendable {
     var isMotionOnlyRoundTrip = false
     /// How the mode was chosen. Diagnostics only; never persisted.
     var evidence: TransportEvidenceResolver.Decision? = nil
+    /// The railway tracks were not compared with this leg, so an existing train
+    /// label must not be replaced by a drive.
+    var isRailUnchecked = false
 
     /// Inaccurate OS observations remain part of the evidence and persistence
     /// transaction, but must not become precise route or speed anchors.
@@ -359,8 +362,8 @@ enum TransportEvidenceResolver {
         case ..<2.0: return .walking
         case ..<4.5: return .running
         case ..<9.0: return .cycling
-        case ..<32: return .automotive
-        case ..<75: return .train
+        // Speed cannot tell a car from a train; only the tracks can.
+        case ..<75: return .automotive
         default: return .plane
         }
     }
@@ -401,10 +404,6 @@ enum TransportEvidenceResolver {
             (directDistance >= 120_000 && averageSpeed >= 40) {
             return .plane // candidate only; AutomaticPlaneResolver decides
         }
-        if averageSpeed >= 16, directDistance >= 18_000,
-           baseline != .cycling, baseline != .walking, baseline != .running {
-            return .train
-        }
         return candidate
     }
 
@@ -432,61 +431,31 @@ enum TransportEvidenceResolver {
     }
 }
 
-/// Second opinion on a train that was inferred from speed alone. A recorded
-/// trace that follows the driving route is a road trip; otherwise a train needs
-/// public transport at both ends, so a fast highway drive can be told apart.
+/// Trains often run beside roads. A trace that follows the driving route is a
+/// drive even when tracks lie along it.
 @MainActor
-final class TransitStopEvidence {
-    /// `true`/`false` for a completed lookup, `nil` when it could not be made.
-    typealias Search = @MainActor (CLLocationCoordinate2D) async -> Bool?
+final class RoadTraceEvidence {
     /// The driving route between two points, or `nil` when it could not be made.
     typealias RoadRoute = @MainActor (CLLocationCoordinate2D, CLLocationCoordinate2D) async -> [CLLocationCoordinate2D]?
 
-    static let shared = TransitStopEvidence()
+    static let shared = RoadTraceEvidence()
 
-    static let searchRadius: CLLocationDistance = 600
-    /// Above this the leg is left alone, whatever is around its endpoints.
-    static let maximumDowngradeSpeed: CLLocationSpeed = 55
     private static let maximumRequestsPerWindow = 8
     private static let requestWindow: TimeInterval = 10 * 60
-    private static let maximumCachedAreas = 256
 
-    private let search: Search
     private let roadRoute: RoadRoute
     private let now: () -> Date
-    private var cache: [String: Bool] = [:]
     private var recentRequests: [Date] = []
 
-    init(search: @escaping Search = TransitStopEvidence.mapKitSearch,
-         roadRoute: @escaping RoadRoute = TransitStopEvidence.mapKitRoadRoute,
+    init(roadRoute: @escaping RoadRoute = RoadTraceEvidence.mapKitRoadRoute,
          now: @escaping () -> Date = { .now }) {
-        self.search = search
         self.roadRoute = roadRoute
         self.now = now
     }
 
-    /// Returns `.automotive` when the trace follows the driving route, or when
-    /// both stop lookups succeeded and at least one endpoint has no public
-    /// transport nearby. Everything else keeps `mode`.
-    func refine(_ mode: TransportMode, from start: CLLocation, to end: CLLocation,
-                averageSpeed: CLLocationSpeed, trace: [CLLocation] = []) async -> TransportMode {
-        guard mode == .train, averageSpeed.isFinite, averageSpeed < Self.maximumDowngradeSpeed else { return mode }
-        if await followsRoad(trace) { return .automotive }
-        for endpoint in [start, end] {
-            // A fix taken at speed is somewhere along the line, not where the
-            // journey began or ended, so a missing station there says nothing.
-            guard CLLocationCoordinate2DIsValid(endpoint.coordinate),
-                  endpoint.horizontalAccuracy >= 0, endpoint.horizontalAccuracy <= 250,
-                  endpoint.speed < 10 else { return mode }
-        }
-        guard let atStart = await hasStops(near: start.coordinate),
-              let atEnd = await hasStops(near: end.coordinate), !Task.isCancelled else { return mode }
-        return atStart && atEnd ? mode : .automotive
-    }
-
     /// Needs enough accurate fixes between the endpoints; most must lie within
     /// 60 m of the route. Parallel rail lines rarely stay that close for long.
-    private func followsRoad(_ trace: [CLLocation]) async -> Bool {
+    func followsRoad(_ trace: [CLLocation]) async -> Bool {
         let accurate = trace
             .filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 50 }
             .sorted { $0.timestamp < $1.timestamp }
@@ -521,29 +490,6 @@ final class TransitStopEvidence {
         var coordinates = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: polyline.pointCount)
         polyline.getCoordinates(&coordinates, range: NSRange(location: 0, length: polyline.pointCount))
         return coordinates
-    }
-
-    private func hasStops(near coordinate: CLLocationCoordinate2D) async -> Bool? {
-        let key = "\((coordinate.latitude * 1_000).rounded())|\((coordinate.longitude * 1_000).rounded())"
-        if let cached = cache[key] { return cached }
-        guard reserveRequest() else { return nil }
-        guard let found = await search(coordinate) else { return nil }
-        if cache.count >= Self.maximumCachedAreas { cache.removeAll() }
-        cache[key] = found
-        return found
-    }
-
-    static func mapKitSearch(near coordinate: CLLocationCoordinate2D) async -> Bool? {
-        let request = MKLocalPointsOfInterestRequest(center: coordinate, radius: searchRadius)
-        request.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
-        do {
-            return try await !MKLocalSearch(request: request).start().mapItems.isEmpty
-        } catch let error as MKError where error.code == .placemarkNotFound {
-            // MapKit reports a completed search without results this way.
-            return false
-        } catch {
-            return nil
-        }
     }
 }
 
@@ -1119,11 +1065,11 @@ final class LocationSampleReconciliation {
     private let configuration: Configuration
     private var motorizedAttemptsByDay: [String: Int] = [:]
     private var supportedModeByWindow: [String: TransportMode] = [:]
-    private let transitStopEvidence: TransitStopEvidence
+    private let roadEvidence: RoadTraceEvidence
 
-    init(configuration: Configuration = Configuration(), transitStopEvidence: TransitStopEvidence? = nil) {
+    init(configuration: Configuration = Configuration(), roadEvidence: RoadTraceEvidence? = nil) {
         self.configuration = configuration
-        self.transitStopEvidence = transitStopEvidence ?? .shared
+        self.roadEvidence = roadEvidence ?? .shared
     }
 
     #if os(iOS)
@@ -1212,9 +1158,8 @@ final class LocationSampleReconciliation {
                     elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low
                 )))
             }
-            // Keep September's working automotive/rail heuristic available
-            // offline, but mark it provisional unless independent route
-            // geometry clearly corroborates road or rail.
+            // A motorized leg is a train only when its fixes lie on railway
+            // tracks; otherwise it stays a provisional drive.
             let interval = window.endDate.timeIntervalSince(window.startDate)
             let observedDistance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
             let motorized = (mode == .unknown || mode == .automotive || mode == .train)
@@ -1228,28 +1173,22 @@ final class LocationSampleReconciliation {
                 mode = cached
                 motorizedCorroborated = true
             }
+            var followsTracks: Bool?
             if allowsRouteCorroboration, motorized, !motorizedCorroborated, motorizedProbes < 4,
                motorizedAttemptsByDay[matchingDay, default: 0] < 4, locations.count >= 3,
                locations.filter({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }).count >= 3 {
                 motorizedProbes += 1
                 motorizedAttemptsByDay[matchingDay, default: 0] += 1
-                if let supported = await RoadRouteMatcher.supportedMotorizedMode(for: locations, allowsRailwayLookup: allowsMotorizedRetry) {
-                    mode = supported
+                followsTracks = await RailwayTrackEvidenceStore.shared.followsTracks(
+                    locations, allowsNetwork: allowsMotorizedRetry
+                )
+                if followsTracks == true, await roadEvidence.followsRoad(captured) { followsTracks = false }
+                if followsTracks == true {
+                    mode = .train
                     motorizedCorroborated = true
                     if supportedModeByWindow.count >= 128 { supportedModeByWindow.removeAll() }
-                    supportedModeByWindow[matchingKey] = supported
+                    supportedModeByWindow[matchingKey] = .train
                 }
-            }
-            if allowsRouteCorroboration, mode == .train, !motorizedCorroborated,
-               !motion.contains(where: { $0.mode == .train }),
-               let origin = captured.first, let destination = captured.last {
-                let speeds = locations.map(\.speed).filter { $0 >= 0 }
-                let mean = speeds.isEmpty ? 0 : speeds.reduce(0, +) / Double(speeds.count)
-                mode = await transitStopEvidence.refine(
-                    mode, from: origin, to: destination,
-                    averageSpeed: max(mean, interval > 0 ? observedDistance / interval : 0),
-                    trace: captured
-                )
             }
             let steps = isLocal ? await motionClassifier.stepCount(start: window.startDate, end: window.endDate) : nil
             let duration = window.endDate.timeIntervalSince(window.startDate)
@@ -1264,7 +1203,7 @@ final class LocationSampleReconciliation {
                 transportMode: resolved,
                 confidence: resolved == .unknown || window.routeSamples.contains(where: { $0.horizontalAccuracy > 250 })
                     || ((resolved == .automotive || resolved == .train) && !motorizedCorroborated) ? .weak : .supported,
-                stepCount: steps, evidence: decision
+                stepCount: steps, evidence: decision, isRailUnchecked: followsTracks != false
             ))
         }
         return result

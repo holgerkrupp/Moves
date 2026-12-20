@@ -790,7 +790,7 @@ struct ContentView: View {
             Button("Reconstruct Day") { reconstructSelectedDay() }
             Button(role: .cancel) {}
         } message: {
-            Text("Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown. Railway matching can send rounded map areas to OpenStreetMap via Overpass; individual fixes, timestamps, and device identifiers are not sent.")
+            Text("Re-evaluate automatic movements and inferred stops using saved location and available motion evidence. Existing automatic routes may be replaced. Original fixes, manual edits, comments, imported routes, and Health routes are preserved. Sparse evidence may remain unknown. Railway matching can send map areas to OpenStreetMap via Overpass; for a long trip these are small areas that roughly show its course. Timestamps and device identifiers are not sent.")
         }
         .alert("Repair Timeline", isPresented: $isShowingGapFillResult) {
         } message: {

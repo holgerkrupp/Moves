@@ -1843,13 +1843,6 @@ enum RoadRouteMatcher {
     /// Rail classification requires positive infrastructure alignment. The SDK's
     /// transit type provides ETA only, so station names or failed road directions
     /// cannot stand in for railway geometry.
-    static func supportedMotorizedMode(
-        for locations: [CLLocation], allowsRailwayLookup: Bool = false
-    ) async -> TransportMode? {
-        await RailwayTrackEvidenceStore.shared.supportedTrainMode(for: locations, allowsNetwork: allowsRailwayLookup)
-            ? .train : nil
-    }
-
     private static let memo = RouteMatchMemo()
     private static let transientFallbackMemoTTL: TimeInterval = 3 * 60
 
@@ -2394,7 +2387,6 @@ extension MKPolyline {
 enum RailwayTrackEvidence {
     struct Network: Sendable {
         let railway: [[CLLocationCoordinate2D]]
-        let roads: [[CLLocationCoordinate2D]]
     }
 
     struct Bounds: Sendable, Hashable {
@@ -2432,12 +2424,7 @@ enum RailwayTrackEvidence {
         let lon: Double?
     }
 
-    private static let activeRail = Set(["rail", "light_rail", "subway"])
-    private static let motorRoad = Set([
-        "motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link",
-        "secondary", "secondary_link", "tertiary", "tertiary_link", "unclassified",
-        "residential", "living_street", "service", "track", "road"
-    ])
+    private static let activeRail = Set(["rail", "light_rail", "subway", "narrow_gauge"])
     private static let excludedRailService = Set(["yard", "siding", "spur", "crossover"])
 
     /// Bound both query and output geometry. Round outwards to a coarse grid,
@@ -2466,15 +2453,34 @@ enum RailwayTrackEvidence {
         return bounds
     }
 
-    static func query(for bounds: Bounds) -> String {
-        let box = bounds.queryValue
+    /// One area around the whole trip, or for a long one small areas around
+    /// some of its fixes so that the response stays within limits.
+    static func searchAreas(for locations: [CLLocation]) -> [Bounds] {
+        if let whole = queryBounds(for: locations) { return [whole] }
+        let reliable = reliableLocations(locations)
+        guard reliable.count >= 6, let first = reliable.first, let last = reliable.last,
+              first.distance(from: last) >= 3_000 else { return [] }
+        return RouteCoordinateOps.sampleAnchorIndices(from: reliable.map(\.coordinate), maximumCount: 24).map {
+            let coordinate = reliable[$0].coordinate
+            return Bounds(
+                south: floor((coordinate.latitude - 0.005) * 100) / 100,
+                west: floor((coordinate.longitude - 0.005) * 100) / 100,
+                north: ceil((coordinate.latitude + 0.005) * 100) / 100,
+                east: ceil((coordinate.longitude + 0.005) * 100) / 100
+            )
+        }
+    }
+
+    static func query(for areas: [Bounds]) -> String {
+        let ways = areas.map {
+            "way[\"railway\"~\"^(rail|light_rail|subway|narrow_gauge)$\"](\($0.queryValue));"
+        }.joined(separator: "\n  ")
         return """
         [out:json][timeout:10][maxsize:16777216];
         (
-          way["railway"~"^(rail|light_rail|subway)$"]["service"!~"^(yard|siding|spur|crossover)$"](\(box));
-          way["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service|track|road)$"]["vehicle"!~"^(no|private)$"]["motor_vehicle"!~"^(no|private)$"]["motorcar"!~"^(no|private)$"]["access"!~"^(no|private)$"](\(box));
+          \(ways)
         );
-        out tags geom(\(box));
+        out tags geom;
         """
     }
 
@@ -2486,7 +2492,6 @@ enum RailwayTrackEvidence {
         guard response.remark?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
               response.elements.count <= 30_000 else { throw DecodeError.invalidResponse }
         var railway: [[CLLocationCoordinate2D]] = []
-        var roads: [[CLLocationCoordinate2D]] = []
         var pointCount = 0
         for element in response.elements where element.type == "way" {
             guard let tags = element.tags, let geometry = element.geometry else { continue }
@@ -2497,16 +2502,11 @@ enum RailwayTrackEvidence {
                     (tags[lifecycle] != nil && tags[lifecycle] != "no") || tags["\(lifecycle):railway"] != nil
                         || (tags["railway:\(lifecycle)"] != nil && tags["railway:\(lifecycle)"] != "no")
                 })
-            let isRoad = motorRoad.contains(tags["highway"] ?? "")
-                && !["access", "motor_vehicle", "motorcar", "vehicle"].contains(where: {
-                    ["no", "private"].contains(tags[$0] ?? "")
-                })
-            guard isRail || isRoad else { continue }
+            guard isRail else { continue }
             var segment: [CLLocationCoordinate2D] = []
             func appendSegment() {
                 guard segment.count >= 2 else { segment.removeAll(keepingCapacity: true); return }
-                if isRail { railway.append(segment) }
-                if isRoad { roads.append(segment) }
+                railway.append(segment)
                 segment.removeAll(keepingCapacity: true)
             }
             for point in geometry {
@@ -2521,45 +2521,26 @@ enum RailwayTrackEvidence {
             }
             appendSegment()
         }
-        return Network(railway: railway, roads: roads)
+        return Network(railway: railway)
     }
 
+    /// A train stays on the tracks: most accurate fixes of a moving trip must
+    /// lie on or right beside one.
     static func supportsTrain(observed: [CLLocation], network: Network) -> Bool {
         let reliable = reliableLocations(observed)
-        let indices = RouteCoordinateOps.sampleAnchorIndices(from: reliable.map(\.coordinate), maximumCount: 64)
-        let anchors = indices.map { reliable[$0] }
-        guard anchors.count >= 4, !network.railway.isEmpty, !network.roads.isEmpty,
-              let first = anchors.first, let last = anchors.last else { return false }
+        guard reliable.count >= 6, !network.railway.isEmpty,
+              let first = reliable.first, let last = reliable.last else { return false }
         let elapsed = last.timestamp.timeIntervalSince(first.timestamp)
-        let span = first.distance(from: last)
-        guard elapsed >= 3 * 60, span >= 3_000 else { return false }
-        let traveled = zip(anchors, anchors.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
-        let recordedMotorized = anchors.filter { $0.speed >= 9 }.count >= 2
+        guard elapsed >= 3 * 60, first.distance(from: last) >= 3_000 else { return false }
+        let traveled = zip(reliable, reliable.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }
+        let recordedMotorized = reliable.filter { $0.speed >= 9 }.count >= 2
         guard recordedMotorized || traveled / elapsed >= 5 else { return false }
-        func deviation(_ anchor: CLLocation, from paths: [[CLLocationCoordinate2D]]) -> CLLocationDistance {
-            paths.reduce(.greatestFiniteMagnitude) {
-                min($0, RouteMatchPlausibility.accuracyAdjustedDeviation([anchor], from: $1))
-            }
-        }
-        let railDeviations = anchors.map { deviation($0, from: network.railway) }
-        let covered = railDeviations.filter { $0 <= 40 }.count
-        // Endpoints may include a short access walk; the substantial majority
-        // still needs positive rail fit, not merely poor fit to roads.
-        guard covered >= 4, Double(covered) / Double(anchors.count) >= 0.65 else { return false }
-        var exclusiveInterior: [CLLocation] = []
-        for index in anchors.indices.dropFirst().dropLast() {
-            let anchor = anchors[index]
-            let rail = railDeviations[index]
-            let road = deviation(anchor, from: network.roads)
-            guard rail <= 30, road >= max(75, anchor.horizontalAccuracy * 1.5), road - rail >= 60 else { continue }
-            exclusiveInterior.append(anchor)
-        }
-        for (index, first) in exclusiveInterior.enumerated() {
-            for last in exclusiveInterior.dropFirst(index + 1) {
-                if last.timestamp.timeIntervalSince(first.timestamp) >= 60, first.distance(from: last) >= 1_000 { return true }
-            }
-        }
-        return false
+        let anchors = RouteCoordinateOps.sampleAnchorIndices(from: reliable.map(\.coordinate), maximumCount: 64)
+            .map { reliable[$0] }
+        let onRail = anchors.filter { anchor in
+            network.railway.contains { RouteMatchPlausibility.accuracyAdjustedDeviation([anchor], from: $0) <= 60 }
+        }.count
+        return Double(onRail) / Double(anchors.count) >= 0.8
     }
 
     static func reliableLocations(_ locations: [CLLocation]) -> [CLLocation] {
@@ -2575,7 +2556,7 @@ enum RailwayTrackEvidence {
 actor RailwayTrackEvidenceStore {
     static let shared = RailwayTrackEvidenceStore()
     private struct Entry {
-        let bounds: RailwayTrackEvidence.Bounds
+        let areas: [RailwayTrackEvidence.Bounds]
         let network: RailwayTrackEvidence.Network
         let createdAt: Date
     }
@@ -2592,39 +2573,44 @@ actor RailwayTrackEvidenceStore {
     private var entries: [Entry] = []
     private var requestDates: [Date] = []
     private var failureUntil: Date?
-    private var fetching = Set<RailwayTrackEvidence.Bounds>()
+    private var fetching = Set<[RailwayTrackEvidence.Bounds]>()
 
-    func supportedTrainMode(for locations: [CLLocation], allowsNetwork: Bool) async -> Bool {
+    /// Whether the leg runs on railway tracks, or `nil` when they could not be
+    /// compared. Only an explicit repair may load them.
+    func followsTracks(_ locations: [CLLocation], allowsNetwork: Bool) async -> Bool? {
         let observed = RailwayTrackEvidence.reliableLocations(locations)
-        guard let bounds = RailwayTrackEvidence.queryBounds(for: observed) else { return false }
+        let areas = RailwayTrackEvidence.searchAreas(for: observed)
+        guard !areas.isEmpty else { return nil }
+        func covered(by areas: [RailwayTrackEvidence.Bounds]) -> [CLLocation] {
+            observed.filter { fix in areas.contains { $0.contains([fix]) } }
+        }
         let now = Date.now
         entries.removeAll { now.timeIntervalSince($0.createdAt) >= 24 * 60 * 60 }
         requestDates.removeAll { now.timeIntervalSince($0) >= 60 * 60 }
-        if let entry = entries.last(where: { $0.bounds.contains(observed) }) {
-            return RailwayTrackEvidence.supportsTrain(observed: observed, network: entry.network)
+        if let entry = entries.last(where: { covered(by: $0.areas).count == covered(by: areas).count }) {
+            return RailwayTrackEvidence.supportsTrain(observed: covered(by: entry.areas), network: entry.network)
         }
         guard allowsNetwork, !Task.isCancelled, requestDates.count < 12,
               failureUntil.map({ now >= $0 }) ?? true,
-              !fetching.contains(bounds) else { return false }
-        fetching.insert(bounds)
+              !fetching.contains(areas) else { return nil }
+        fetching.insert(areas)
         requestDates.append(now)
-        defer { fetching.remove(bounds) }
+        defer { fetching.remove(areas) }
         do {
-            let data = try await fetch(bounds: bounds)
+            let data = try await fetch(query: RailwayTrackEvidence.query(for: areas))
             try Task.checkCancellation()
             let network = try RailwayTrackEvidence.decode(data)
-            entries.append(Entry(bounds: bounds, network: network, createdAt: now))
+            entries.append(Entry(areas: areas, network: network, createdAt: now))
             if entries.count > 8 { entries.removeFirst(entries.count - 8) }
-            return RailwayTrackEvidence.supportsTrain(observed: observed, network: network)
+            return RailwayTrackEvidence.supportsTrain(observed: covered(by: areas), network: network)
         } catch {
             // No coordinates, device identifiers, or raw response data in logs.
             if !Task.isCancelled { failureUntil = Date.now.addingTimeInterval(5 * 60) }
-            return false
+            return nil
         }
     }
 
-    private func fetch(bounds: RailwayTrackEvidence.Bounds) async throws -> Data {
-        let query = RailwayTrackEvidence.query(for: bounds)
+    private func fetch(query: String) async throws -> Data {
         var request = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
