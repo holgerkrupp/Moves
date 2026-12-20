@@ -155,6 +155,8 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     let routeCacheSignature: String
     let dayKey: String?
     var isTransportModeGuess: Bool? = nil
+    var startAirportName: String? = nil
+    var endAirportName: String? = nil
 
     var transportMode: TransportMode {
         TransportMode(rawValue: transportModeRawValue) ?? .unknown
@@ -164,8 +166,33 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         manualRouteCoordinates ?? cachedRouteCoordinates ?? rawRouteCoordinates
     }
 
-    var startEndpointTitle: String { startPlace?.displayTitle ?? startRegularPlaceName ?? "Unknown start" }
-    var endEndpointTitle: String { endPlace?.displayTitle ?? endRegularPlaceName ?? "Unknown destination" }
+    var startEndpointTitle: String {
+        Self.endpointTitle(startPlace, airport: startAirportName, regularPlace: startRegularPlaceName) ?? "Unknown start"
+    }
+    var endEndpointTitle: String {
+        Self.endpointTitle(endPlace, airport: endAirportName, regularPlace: endRegularPlaceName) ?? "Unknown destination"
+    }
+
+    /// Names the user chose win; a flight's airport beats a geocoded or
+    /// coordinate title.
+    private static func endpointTitle(
+        _ place: TimelinePlaceSnapshot?, airport: String?, regularPlace: String?
+    ) -> String? {
+        if let place, place.userLabel?.isEmpty == false || place.regularPlaceName?.isEmpty == false {
+            return place.displayTitle
+        }
+        return regularPlace ?? airport ?? place?.displayTitle
+    }
+
+    /// Positions recorded around a flight are often a little outside the
+    /// airport, so this reaches further than the lookup for a stay.
+    private static func airportName(near coordinate: CLLocationCoordinate2D?) -> String? {
+        guard let coordinate else { return nil }
+        return BundledAirportDatabase.make().candidates(
+            near: FlightCoordinate(latitude: coordinate.latitude, longitude: coordinate.longitude),
+            within: 5_000
+        ).first?.name
+    }
 
     var timelineDuration: TimeInterval {
         max(endDate.timeIntervalSince(timelineStartDate), 0)
@@ -230,6 +257,11 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
             routeCacheSignature = "deferred|\(move.id.uuidString)"
             cachedRouteCoordinates = nil
             rawRouteCoordinates = []
+        }
+        if move.transportMode == .plane {
+            let ordered = samples.sorted { $0.timestamp < $1.timestamp }
+            startAirportName = Self.airportName(near: startPlace?.coordinate ?? ordered.first?.coordinate)
+            endAirportName = Self.airportName(near: endPlace?.coordinate ?? ordered.last?.coordinate)
         }
         dayKey = move.dayTimeline?.dayKey
         isTransportModeGuess = move.isTransportModeGuess && !self.usesImportedRoute && !usesHealthWorkoutRoute

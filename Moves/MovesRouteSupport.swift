@@ -240,7 +240,13 @@ struct RenderedRoute: Identifiable {
         transportMode: TransportMode
     ) {
         self.id = id
-        self.coordinates = RouteCoordinateOps.validCoordinates(coordinates)
+        var valid = RouteCoordinateOps.validCoordinates(coordinates)
+        // A flight seen only near its ends is drawn as an arc over its shadow.
+        if transportMode == .plane, !usesHighAccuracyRouteTracking, !usesHealthWorkoutRoute,
+           PlaneRouteGeometry.lacksRecordedTrack(valid) {
+            valid = PlaneRouteGeometry.arcCoordinates(from: valid)
+        }
+        self.coordinates = valid
         self.usesHighAccuracyRouteTracking = usesHighAccuracyRouteTracking
         self.usesHealthWorkoutRoute = usesHealthWorkoutRoute
         self.transportMode = transportMode
@@ -267,7 +273,8 @@ struct RenderedRoute: Identifiable {
         guard transportMode == .plane,
               !usesHighAccuracyRouteTracking,
               let start = coordinates.first,
-              let end = coordinates.last else {
+              let end = coordinates.last,
+              !RouteCoordinateOps.crossesAntimeridian(from: start, to: end) else {
             return []
         }
         return [start, end]
@@ -1466,6 +1473,15 @@ enum RouteMatchPlausibility {
 }
 
 enum PlaneRouteGeometry {
+    /// True when one unobserved hop makes up most of the flight.
+    static func lacksRecordedTrack(_ coordinates: [CLLocationCoordinate2D]) -> Bool {
+        guard let start = coordinates.first, let end = coordinates.last, coordinates.count > 1 else { return false }
+        let longestHop = zip(coordinates, coordinates.dropFirst())
+            .map { RouteCoordinateOps.distanceMeters(from: $0, to: $1) }
+            .max() ?? 0
+        return longestHop > RouteCoordinateOps.distanceMeters(from: start, to: end) / 2
+    }
+
     static func arcCoordinates(from fallback: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
         guard let start = fallback.first, let end = fallback.last else {
             return fallback
@@ -1547,7 +1563,7 @@ enum PlaneRouteGeometry {
         )
 
         let span = max(abs(latitudeDelta), abs(longitudeDelta))
-        let curvature = min(max(span * 0.35, 0.02), 5.5)
+        let curvature = min(max(span * 0.35, 0.02), 20)
         let preferredVerticalDirection = midpoint.latitude >= 0 ? 1.0 : -1.0
         let bendSign = (perpendicular.latitude * preferredVerticalDirection) >= 0 ? 1.0 : -1.0
 

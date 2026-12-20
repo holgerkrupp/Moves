@@ -1469,6 +1469,23 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertLessThan(arcMidPoint.latitude, shadowMidLatitude)
     }
 
+    func testSparseFlightIsDrawnAsArcOverItsShadow() {
+        let route = RenderedRoute(
+            id: "sparse-flight",
+            coordinates: [
+                CLLocationCoordinate2D(latitude: 53.633, longitude: 10.003),
+                CLLocationCoordinate2D(latitude: 53.630, longitude: 10.006),
+                CLLocationCoordinate2D(latitude: 48.354, longitude: 11.799),
+            ],
+            usesHighAccuracyRouteTracking: false,
+            usesHealthWorkoutRoute: false,
+            transportMode: .plane
+        )
+
+        XCTAssertGreaterThan(route.coordinates.count, 20)
+        XCTAssertEqual(route.shadowCoordinates.count, 2)
+    }
+
     func testDetailedPlaneRouteDoesNotAddSyntheticShadow() {
         let coordinates = [
             CLLocationCoordinate2D(latitude: 21.30645, longitude: -157.91229),
@@ -4869,6 +4886,24 @@ final class TimelineDayPresentationWorkerTests: XCTestCase {
 
 @MainActor
 final class TimelineTimeZoneTests: XCTestCase {
+    func testFlightWithoutStayIsNamedByItsAirports() throws {
+        let move = MoveSegment(dedupeKey: "flight", startDate: .now.addingTimeInterval(-3600), endDate: .now,
+                               transportMode: .plane, distanceMeters: 600_000, stepCount: nil)
+        let samples = [(53.6330, 10.0029, -3600.0), (48.3541, 11.7987, 0.0)].map { latitude, longitude, offset in
+            LocationSample(
+                location: CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                                     altitude: 0, horizontalAccuracy: 20, verticalAccuracy: -1,
+                                     timestamp: .now.addingTimeInterval(offset)),
+                source: .significantChange, dedupeKey: "\(latitude)", deviceIdentifier: "test")
+        }
+        let snapshot = TimelineMoveSnapshot(move, startPlace: nil, endPlace: nil, samples: samples,
+                                            usesImportedRoute: false, usesHealthWorkoutRoute: false,
+                                            usesRouteTracking: false, includeRouteGeometry: false)
+
+        XCTAssertTrue(snapshot.startEndpointTitle.contains("Hamburg"), snapshot.startEndpointTitle)
+        XCTAssertTrue(snapshot.endEndpointTitle.contains("Munich"), snapshot.endEndpointTitle)
+    }
+
     func testFixedDisplayZoneUsesItsOwnCalendarDay() throws {
         let zone = try XCTUnwrap(TimeZone(identifier: "UTC"))
         let window = try XCTUnwrap(TimelineDisplayZone.window(dayKey: "2026-12-19", zone: zone))
