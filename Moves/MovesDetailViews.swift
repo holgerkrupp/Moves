@@ -792,7 +792,11 @@ struct MoveMapDetailView: View {
                         Label(metadata.displayName.isEmpty ? "Flight details confirmed" : metadata.displayName, systemImage: "checkmark.seal.fill")
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .foregroundStyle(.green)
-                    } else {
+                        if metadata.providerSourceIdentifier == AeroDataBoxProvider.sourceIdentifier {
+                            Link("Flight data by AeroDataBox", destination: AeroDataBoxProvider.attributionURL)
+                                .font(.caption2)
+                        }
+                    } else if FlightLookupAccess.isAllowed {
                         Button {
                             isShowingFlightMatching = true
                         } label: {
@@ -1715,11 +1719,14 @@ private struct FlightMatchingView: View {
     init(
         segment: MoveSegment,
         routeCoordinates: [CLLocationCoordinate2D],
-        provider: any HistoricalFlightProvider = UnavailableHistoricalFlightProvider()
+        provider: (any HistoricalFlightProvider)? = nil
     ) {
         self.segment = segment
         self.routeCoordinates = routeCoordinates
         self.provider = provider
+            ?? (FlightLookupAccess.isAllowed ? AeroDataBoxCredentials.load() : nil)
+                .map { AeroDataBoxProvider(credentials: $0) }
+            ?? UnavailableHistoricalFlightProvider()
     }
 
     var body: some View {
@@ -1755,7 +1762,8 @@ private struct FlightMatchingView: View {
             ContentUnavailableView(
                 "Historical Search Unavailable",
                 systemImage: "network.slash",
-                description: Text("No historical flight provider is configured. The recorded flight and its local keepsake remain unchanged.")
+                description: Text(response.providerErrorMessage
+                    ?? String(localized: "To look up flight numbers, add your own AeroDataBox key in Settings → Integrations. Your recorded flight stays unchanged."))
             )
         } else if response.matches.isEmpty {
             ContentUnavailableView(
@@ -1771,6 +1779,10 @@ private struct FlightMatchingView: View {
                     Text("Candidates use airport proximity, timing, duration, route distance and provider track data where available. Confirm a candidate before it becomes move metadata.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if response.matches.contains(where: { $0.candidate.sourceIdentifier == AeroDataBoxProvider.sourceIdentifier }) {
+                        Link("Flight data by AeroDataBox", destination: AeroDataBoxProvider.attributionURL)
+                            .font(.caption)
+                    }
 
                     ForEach(response.matches.prefix(5)) { match in
                         Button {
@@ -1823,11 +1835,8 @@ private struct FlightMatchingView: View {
         let fingerprint = FlightFingerprint(move: segment, route: routeCoordinates)
         let service = FlightMatchingService(provider: provider)
         do {
+            // Nothing is stored until the user confirms a flight.
             response = try await service.match(fingerprint)
-            if let bestMatch = response?.bestMatch,
-               segment.storeProviderSuggestion(bestMatch) {
-                try? modelContext.save()
-            }
         } catch {
             errorMessage = error.localizedDescription
         }

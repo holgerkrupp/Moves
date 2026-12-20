@@ -232,7 +232,21 @@ struct StayPointOfInterestQuery: Hashable, Sendable {
         self.accuracy = accuracy
     }
 
+    /// Airport grounds are far larger than the lookup radius, so a known airport
+    /// nearby wins over whichever shop or lift happens to be closest.
+    static let airportRadius: CLLocationDistance = 2_000
+
     func suggestion(from candidates: [NearbyPointOfInterest]) -> StayPointOfInterestSuggestion? {
+        if let airport = BundledAirportDatabase.make()
+            .candidates(near: FlightCoordinate(coordinate), within: Self.airportRadius).first {
+            return StayPointOfInterestSuggestion(
+                pointOfInterest: NearbyPointOfInterest(
+                    name: airport.name, categoryRawValue: "MKPOICategoryAirport",
+                    latitude: airport.coordinate.latitude, longitude: airport.coordinate.longitude
+                ),
+                isUnambiguous: true
+            )
+        }
         let radius = min(120, max(60, accuracy + 30))
         let ranked = candidates
             .map { (point: $0, distance: $0.distance(from: coordinate)) }

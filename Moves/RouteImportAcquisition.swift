@@ -1,6 +1,44 @@
 import Compression
+import CoreLocation
 import CryptoKit
 import Foundation
+
+/// The user's override of the built-in per-file size limit for route imports.
+enum RouteImportSizeLimit: Int, CaseIterable, Identifiable, Sendable {
+    case standard = 0
+    case large = 500
+    case veryLarge = 2_000
+    case unlimited = -1
+
+    static let defaultsKey = "Moves.import.maximumFileMegabytes"
+    var id: Int { rawValue }
+
+    static var current: RouteImportSizeLimit {
+        RouteImportSizeLimit(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .standard
+    }
+
+    var title: LocalizedStringResource {
+        switch self {
+        case .standard: "Standard (100 MB)"
+        case .large: "500 MB"
+        case .veryLarge: "2 GB"
+        case .unlimited: "No limit"
+        }
+    }
+
+    /// Bytes one route file may have; `nil` keeps the built-in default.
+    var maximumFileBytes: Int? {
+        switch self {
+        case .standard: nil
+        case .unlimited: .max
+        default: rawValue * 1024 * 1024
+        }
+    }
+
+    var maximumStagedBytes: Int64 {
+        max(maximumFileBytes.map(Int64.init) ?? 0, 512 * 1024 * 1024)
+    }
+}
 
 struct RouteImportAcquisitionConfiguration: Sendable {
     /// Keep a generous file-count bound for exports that store every route in a separate
@@ -8,7 +46,7 @@ struct RouteImportAcquisitionConfiguration: Sendable {
     var maximumStagedFiles: Int = 25_000
     var maximumStagedBytes: Int64 = 512 * 1024 * 1024
 
-    init(maximumStagedFiles: Int = 25_000, maximumStagedBytes: Int64 = 512 * 1024 * 1024) {
+    init(maximumStagedFiles: Int = 25_000, maximumStagedBytes: Int64 = RouteImportSizeLimit.current.maximumStagedBytes) {
         self.maximumStagedFiles = maximumStagedFiles
         self.maximumStagedBytes = maximumStagedBytes
     }
@@ -64,6 +102,7 @@ enum RouteImportAcquisitionError: LocalizedError, Sendable, Equatable {
     case stagingFileLimitExceeded(maximum: Int)
     case stagingByteLimitExceeded(maximum: Int64)
     case invalidArchive
+    case invalidGoogleHistory
 
     var isRecoverable: Bool { true }
 
@@ -75,9 +114,11 @@ enum RouteImportAcquisitionError: LocalizedError, Sendable, Equatable {
             return "This route import contains more than \(maximum.formatted()) supported files. Select a smaller folder."
         case .stagingByteLimitExceeded(let maximum):
             let formatted = ByteCountFormatter.string(fromByteCount: maximum, countStyle: .file)
-            return "This route import needs more than \(formatted) of temporary space. Select fewer or smaller files."
+            return "This route import needs more than \(formatted) of temporary space. Raise “Largest file to import” in the import options, or select fewer or smaller files."
         case .invalidArchive:
             return "The route archive is invalid or uses an unsupported compression format."
+        case .invalidGoogleHistory:
+            return "The Google location history file is incomplete or damaged. Download it again and retry."
         }
     }
 }
@@ -246,6 +287,16 @@ struct RouteImportAcquirer {
                         String(format: "%06d-%@", sequence, safeFileName(entry.nameURL.lastPathComponent))
                     )
                     try extract(entry: entry, from: resolved.url, to: fileURL)
+                    if GoogleLocationHistoryConverter.recognizes(fileURL) {
+                        defer { try? fileManager.removeItem(at: fileURL) }
+                        try await convertGoogleHistory(
+                            at: fileURL, identifier: sourceIdentifier, sequence: &sequence,
+                            sourceNames: &sourceNames, sourceIdentifiers: &sourceIdentifiers,
+                            accessRoot: RouteImportAccessRoot(path: resolved.url.path, bookmarkData: resolved.bookmark),
+                            onFile: onFile
+                        )
+                        continue
+                    }
                     sequence += 1
                     sourceNames.append(entry.nameURL.lastPathComponent)
                     sourceIdentifiers.append(sourceIdentifier)
@@ -279,6 +330,20 @@ struct RouteImportAcquirer {
                 try Task.checkCancellation()
                 let identity = sourceIdentifier
                 guard seen.insert(identity).inserted else { continue }
+
+                // Converted month by month, so its size does not count against any limit.
+                if GoogleLocationHistoryConverter.recognizes(candidate) {
+                    // Independent of the path, which can differ when resumed after a relaunch.
+                    try await convertGoogleHistory(
+                        at: candidate,
+                        identifier: "google::\(candidate.lastPathComponent)::\(try fileSize(candidate))",
+                        sequence: &sequence,
+                        sourceNames: &sourceNames, sourceIdentifiers: &sourceIdentifiers,
+                        accessRoot: RouteImportAccessRoot(path: resolved.url.path, bookmarkData: resolved.bookmark),
+                        onFile: onFile
+                    )
+                    continue
+                }
 
                 let dataSize: Int64
                 if let archiveData {
@@ -344,6 +409,41 @@ struct RouteImportAcquirer {
             discoveredFileCount: sequence,
             filesAreStaged: stageFiles
         )
+    }
+
+    private func convertGoogleHistory(
+        at url: URL,
+        identifier: String,
+        sequence: inout Int,
+        sourceNames: inout [String],
+        sourceIdentifiers: inout [String],
+        accessRoot: RouteImportAccessRoot,
+        onFile: @Sendable (RouteImportAcquiredFile) async throws -> RouteImportAcquisitionDisposition
+    ) async throws {
+        let converter = try GoogleLocationHistoryConverter(url: url)
+        var part = 0
+        while let chunk = try converter.nextChunk() {
+            try Task.checkCancellation()
+            guard sequence < configuration.maximumStagedFiles else {
+                throw RouteImportAcquisitionError.stagingFileLimitExceeded(maximum: configuration.maximumStagedFiles)
+            }
+            let fileURL = stagingDirectory.appendingPathComponent(
+                String(format: "%06d-", sequence) + chunk.name
+            )
+            try chunk.gpx.write(to: fileURL, options: .atomic)
+            let chunkIdentifier = "\(identifier)::\(part)"
+            sequence += 1
+            part += 1
+            sourceNames.append(chunk.name)
+            sourceIdentifiers.append(chunkIdentifier)
+            let disposition = try await onFile(RouteImportAcquiredFile(
+                url: fileURL, displayName: chunk.name, sourceIdentifier: chunkIdentifier,
+                isStaged: true, accessRoot: accessRoot
+            ))
+            if disposition == .removeStagedFile {
+                try? fileManager.removeItem(at: fileURL)
+            }
+        }
     }
 
     private struct ResolvedSource {
@@ -668,6 +768,196 @@ struct RouteImportAcquirer {
             if destination.count > 64 * 1024 * 1024 { throw RouteImportAcquisitionError.invalidArchive }
             destination.append(Data(repeating: 0, count: destination.count))
         }
+    }
+}
+
+/// Reads a Google Location History export (`Records.json`, `{"locations":[…]}`)
+/// of any size in constant memory and hands it out as one GPX file per month.
+/// The same input always yields the same chunks, which makes an import resumable.
+final class GoogleLocationHistoryConverter {
+    private struct Point {
+        let location: CLLocation
+        let time: String
+        let month: Substring
+        let altitude: Double?
+    }
+
+    static let maximumAccuracy = 500.0
+    static let maximumPointsPerChunk = 100_000
+
+    private let handle: FileHandle
+    private var buffer: [UInt8] = []
+    private var index = 0
+    private var insideArray = false
+    private var finished = false
+    private var part = 0
+    private var anchor: Point?
+    private var held: Point?
+    private var carried: Point?
+    private let dateFormatter = ISO8601DateFormatter()
+    private let fractionalDateFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    static func recognizes(_ url: URL) -> Bool {
+        guard url.pathExtension.caseInsensitiveCompare("json") == .orderedSame,
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 64 * 1024) else { return false }
+        let text = String(decoding: head, as: UTF8.self)
+        return text.contains("\"locations\"") && text.contains("\"latitudeE7\"")
+    }
+
+    init(url: URL) throws {
+        handle = try FileHandle(forReadingFrom: url)
+    }
+
+    deinit { try? handle.close() }
+
+    func nextChunk() throws -> (name: String, gpx: Data)? {
+        var body = ""
+        var count = 0
+        var month: Substring?
+        func append(_ point: Point) {
+            let coordinate = point.location.coordinate
+            body += "<trkpt lat=\"\(coordinate.latitude)\" lon=\"\(coordinate.longitude)\">"
+            if let altitude = point.altitude { body += "<ele>\(altitude)</ele>" }
+            body += "<time>\(point.time)</time></trkpt>\n"
+            month = point.month
+            count += 1
+        }
+        if let carried {
+            append(carried)
+            self.carried = nil
+        }
+
+        while !finished {
+            try Task.checkCancellation()
+            guard let point = try nextPoint() else {
+                finished = true
+                if let held { append(held) }
+                held = nil
+                break
+            }
+            // Keep only the arrival and departure of a stay, so it shows up as a gap
+            // which ends one route and starts the next.
+            if let anchor, point.month == anchor.month,
+               point.location.distance(from: anchor.location)
+                <= max(75, min(point.location.horizontalAccuracy, 200)) {
+                held = point
+                continue
+            }
+            let departure = held
+            held = nil
+            anchor = point
+            if let departure, month == departure.month { append(departure) }
+            if let month, month != point.month || count >= Self.maximumPointsPerChunk {
+                carried = point
+                break
+            }
+            append(point)
+        }
+
+        guard let month, count > 0 else { return nil }
+        // A single point cannot form a route; let the caller see the following chunk.
+        if count < 2 { return try nextChunk() }
+        part += 1
+        let gpx = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            + "<gpx version=\"1.1\" creator=\"Moves\"><trk><trkseg>\n" + body + "</trkseg></trk></gpx>\n"
+        return ("Google-\(month)-\(part).gpx", Data(gpx.utf8))
+    }
+
+    private func nextPoint() throws -> Point? {
+        while let object = try nextObject() {
+            let point: Point? = autoreleasepool {
+                guard let json = try? JSONSerialization.jsonObject(with: object) as? [String: Any],
+                      let latitude = (json["latitudeE7"] as? NSNumber)?.doubleValue,
+                      let longitude = (json["longitudeE7"] as? NSNumber)?.doubleValue else { return nil }
+                let accuracy = (json["accuracy"] as? NSNumber)?.doubleValue ?? 0
+                let coordinate = CLLocationCoordinate2D(latitude: latitude / 1e7, longitude: longitude / 1e7)
+                guard accuracy >= 0, accuracy <= Self.maximumAccuracy,
+                      CLLocationCoordinate2DIsValid(coordinate) else { return nil }
+                let date: Date
+                let time: String
+                if let text = json["timestamp"] as? String,
+                   let parsed = fractionalDateFormatter.date(from: text) ?? dateFormatter.date(from: text) {
+                    date = parsed
+                    time = dateFormatter.string(from: parsed)
+                } else if let text = json["timestampMs"] as? String, let milliseconds = Double(text) {
+                    date = Date(timeIntervalSince1970: milliseconds / 1_000)
+                    time = dateFormatter.string(from: date)
+                } else {
+                    return nil
+                }
+                let altitude = (json["altitude"] as? NSNumber)?.doubleValue
+                return Point(
+                    location: CLLocation(coordinate: coordinate, altitude: altitude ?? 0,
+                                         horizontalAccuracy: accuracy, verticalAccuracy: -1, timestamp: date),
+                    time: time, month: time.prefix(7), altitude: altitude
+                )
+            }
+            if let point { return point }
+        }
+        return nil
+    }
+
+    /// The bytes of the next object in the `locations` array.
+    private func nextObject() throws -> Data? {
+        if !insideArray {
+            while try fill() {
+                if let bracket = buffer[index...].firstIndex(of: UInt8(ascii: "[")) {
+                    index = bracket + 1
+                    insideArray = true
+                    break
+                }
+                index = buffer.count
+            }
+        }
+        var object: [UInt8] = []
+        var depth = 0
+        var inString = false
+        var escaped = false
+        while try fill() {
+            while index < buffer.count {
+                let byte = buffer[index]
+                index += 1
+                if depth == 0 {
+                    if byte == UInt8(ascii: "{") {
+                        depth = 1
+                        object = [byte]
+                    } else if byte == UInt8(ascii: "]") {
+                        return nil
+                    }
+                    continue
+                }
+                object.append(byte)
+                if inString {
+                    if escaped { escaped = false }
+                    else if byte == UInt8(ascii: "\\") { escaped = true }
+                    else if byte == UInt8(ascii: "\"") { inString = false }
+                } else if byte == UInt8(ascii: "\"") {
+                    inString = true
+                } else if byte == UInt8(ascii: "{") {
+                    depth += 1
+                } else if byte == UInt8(ascii: "}") {
+                    depth -= 1
+                    if depth == 0 { return Data(object) }
+                }
+                if object.count > 4 * 1024 * 1024 { throw RouteImportAcquisitionError.invalidGoogleHistory }
+            }
+        }
+        // The file ended inside the array, so it is truncated.
+        throw RouteImportAcquisitionError.invalidGoogleHistory
+    }
+
+    private func fill() throws -> Bool {
+        if index < buffer.count { return true }
+        guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { return false }
+        buffer = [UInt8](data)
+        index = 0
+        return true
     }
 }
 

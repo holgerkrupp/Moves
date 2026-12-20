@@ -1426,18 +1426,39 @@ final class RouteFileImporter: ObservableObject {
         guard !isImporting, let persisted = RouteFileImportStore.state else { return }
         activeJobID = persisted.jobID
         importTask?.cancel()
+        shouldPause = false
+        state = .running
         if persisted.discoveryComplete == false, let roots = persisted.sourceRoots, !roots.isEmpty {
             importTask = Task { [weak self] in
                 try? await self?.streamSources(
-                    urls: roots.map { URL(fileURLWithPath: $0) },
+                    urls: roots.map { Self.resumableSource(path: $0, accessRoots: persisted.accessRoots ?? []) },
                     stageFiles: persisted.filesAreStaged ?? true,
                     resetStaging: false
                 )
             }
         } else {
-            guard persisted.nextIndex < persisted.files.count else { return }
+            guard persisted.nextIndex < persisted.files.count else {
+                state = persisted.state
+                return
+            }
             importTask = Task { [weak self] in await self?.runPersistedImport() }
         }
+    }
+
+    /// A picked file is only readable after a relaunch through its bookmark.
+    private static func resumableSource(path: String, accessRoots: [RouteImportAccessRoot]) -> URL {
+        #if os(macOS)
+        let options: URL.BookmarkResolutionOptions = .withSecurityScope
+        #else
+        let options: URL.BookmarkResolutionOptions = []
+        #endif
+        var isStale = false
+        guard let bookmark = accessRoots.first(where: { $0.path == path })?.bookmarkData,
+              let url = try? URL(resolvingBookmarkData: bookmark, options: options,
+                                 relativeTo: nil, bookmarkDataIsStale: &isStale) else {
+            return URL(fileURLWithPath: path)
+        }
+        return url
     }
 
     func resumeAndWait() async {
@@ -1521,9 +1542,19 @@ final class RouteFileImporter: ObservableObject {
         guard var persisted = RouteFileImportStore.state else {
             return .retainStagedFile
         }
+        // Stop discovering as soon as the user pauses, so a large source waits too.
+        if shouldPause {
+            persisted.state = .paused
+            RouteFileImportStore.state = persisted
+            state = .paused
+            importPhase = "Paused — progress saved"
+            throw CancellationError()
+        }
+
         var sourceIdentifiers = persisted.fileSourceIdentifiers ?? []
-        if sourceIdentifiers.contains(item.sourceIdentifier) {
-            return .removeStagedFile
+        if let index = sourceIdentifiers.firstIndex(of: item.sourceIdentifier) {
+            // Rediscovered on resume. A file still waiting to be imported must stay.
+            return index < persisted.nextIndex ? .removeStagedFile : .retainStagedFile
         }
 
         let itemIndex = persisted.files.count
@@ -1552,7 +1583,11 @@ final class RouteFileImporter: ObservableObject {
 
         await runPersistedImport()
         guard let latest = RouteFileImportStore.state else {
-            return .removeStagedFile
+            // Cancelled: staging is gone, so stop reading the source.
+            throw CancellationError()
+        }
+        if latest.state == .paused || latest.state == .failed {
+            throw CancellationError()
         }
         return latest.nextIndex > itemIndex ? .removeStagedFile : .retainStagedFile
     }
@@ -1786,7 +1821,8 @@ final class RouteFileImporter: ObservableObject {
                 await ShareMapAggregateBuilder.refreshDirty(in: modelContainer)
                 #endif
             }
-        } catch RouteFileImportError.paused {
+        } catch let error where error is RouteFileImportWorker.WorkerError
+            || (error as? RouteFileImportError) == .paused {
             persisted.state = .paused
             persisted.updatedAt = .now
             RouteFileImportStore.state = persisted
@@ -2930,6 +2966,8 @@ private struct RouteWatchFolderSettingsActionRow: View {
 struct RouteFileImportOptionsView: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var configuration: RouteFileImportConfiguration
+    @AppStorage(RouteImportSizeLimit.defaultsKey)
+    private var maximumFileMegabytes = RouteImportSizeLimit.standard.rawValue
 #if os(macOS)
     @AppStorage(RouteFileImportPreferenceKey.showsMacMenuBarStatus)
     private var showsImportStatusInMenuBar = true
@@ -2987,6 +3025,18 @@ struct RouteFileImportOptionsView: View {
                             .toggleStyle(.switch)
                     }
 #endif
+
+                    ImportOptionsCard(
+                        title: "Large files",
+                        subtitle: "Google Location History (Records.json) is read piece by piece and has no limit. Very large GeoJSON files can run out of memory.",
+                        systemImage: "doc.badge.ellipsis"
+                    ) {
+                        Picker("Largest file to import", selection: $maximumFileMegabytes) {
+                            ForEach(RouteImportSizeLimit.allCases) { limit in
+                                Text(limit.title).tag(limit.rawValue)
+                            }
+                        }
+                    }
 
                     ImportOptionsCard(
                         title: "Route mapping",
@@ -4702,6 +4752,45 @@ private enum RouteFileKitAdapter {
     }
 }
 
+/// Builds the full database archive, then lets the user choose where it goes.
+struct TimelineDatabaseExportModifier: ViewModifier {
+    @Environment(\.modelContext) private var modelContext
+    @Binding var isRequested: Bool
+    @State private var archive: URL?
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: isRequested) {
+                guard isRequested else { return }
+                defer { isRequested = false }
+                do {
+                    // Include anything still only in memory.
+                    if modelContext.hasChanges { try modelContext.save() }
+                    guard let store = modelContext.container.configurations
+                        .first(where: { $0.name != "ShareMapCache" })?.url else {
+                        throw TimelineDatabaseExporter.ExportError.storeNotFound
+                    }
+                    archive = try await TimelineDatabaseExporter.export(storeURL: store)
+                    isSaving = true
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+            .fileMover(isPresented: $isSaving, file: archive) { result in
+                if case .failure(let error) = result { errorMessage = error.localizedDescription }
+            }
+            .alert("Database Export Failed", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+            } message: {
+                Text(errorMessage ?? "")
+            }
+    }
+}
+
 enum XMLRouteTrackParser {
     static func parse(data: Data, fileName: String) throws -> [ImportedRouteTrack] {
         try RouteFileKitAdapter.importedTracks(data: data, fileName: fileName)
@@ -4722,7 +4811,14 @@ enum RouteTrackParserWorker {
     private static let pointChunkSize = 4_096
 
     static func parse(url: URL) throws -> [RouteTrackDTO] {
-        try RouteFileParser.parse(url: url).flatMap { track in
+        var limits = RouteFileParseLimits()
+        if let bytes = RouteImportSizeLimit.current.maximumFileBytes {
+            limits.maximumFileBytes = bytes
+            // About 100 bytes per point, so these only follow the byte limit.
+            limits.maximumPointCount = max(limits.maximumPointCount, bytes / 64)
+            limits.maximumTrackCount = max(limits.maximumTrackCount, bytes / 16_384)
+        }
+        return try RouteFileParser.parse(url: url, limits: limits).flatMap { track in
             let points = track.points.map { RouteTrackPointDTO(latitude: $0.latitude, longitude: $0.longitude,
                                                                altitude: $0.altitude, timestamp: $0.timestamp) }
             let mode = TransportMode(rawValue: track.transportMode.rawValue) ?? .unknown

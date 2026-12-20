@@ -1,5 +1,6 @@
 import SwiftData
 import Foundation
+import SQLite3
 
 enum MovesStoreFailureDisposition: String, Codable, Sendable {
     case retryable
@@ -271,5 +272,79 @@ enum MovesTimelineStore {
             for: applicationSchema,
             configurations: [timelineConfiguration, cacheConfiguration]
         )
+    }
+}
+
+/// A complete, readable copy of this device's timeline database for people who
+/// want every stored record, not just the fields a route format can carry.
+enum TimelineDatabaseExporter {
+    enum ExportError: LocalizedError {
+        case storeNotFound
+        case copyFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .storeNotFound: "The timeline database could not be found."
+            case .copyFailed(let reason): "The database could not be copied: \(reason)"
+            }
+        }
+    }
+
+    /// Writes a ZIP with a consistent snapshot of the SQLite store and the large
+    /// values SwiftData keeps beside it. Runs off the main actor.
+    static func export(storeURL: URL, date: Date = .now) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            try makeArchive(storeURL: storeURL, date: date)
+        }.value
+    }
+
+    private static func makeArchive(storeURL: URL, date: Date) throws -> URL {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: storeURL.path) else { throw ExportError.storeNotFound }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmm"
+        let name = "Moves-Database-\(formatter.string(from: date))"
+        let workspace = fileManager.temporaryDirectory.appending(path: "DatabaseExport", directoryHint: .isDirectory)
+        try? fileManager.removeItem(at: workspace)
+        let folder = workspace.appending(path: name, directoryHint: .isDirectory)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        try snapshot(storeURL, to: folder.appending(path: "Moves.sqlite"))
+        // Core Data names the folder for externally stored values after the store.
+        let support = storeURL.deletingLastPathComponent()
+            .appending(path: ".\(storeURL.deletingPathExtension().lastPathComponent)_SUPPORT")
+        if fileManager.fileExists(atPath: support.path) {
+            try fileManager.copyItem(at: support, to: folder.appending(path: "Moves_SUPPORT"))
+        }
+
+        // Coordinating a folder "for uploading" yields a system-made ZIP of it.
+        var coordinationError: NSError?
+        var result: Result<URL, Error> = .failure(ExportError.storeNotFound)
+        NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &coordinationError) { zipURL in
+            result = Result {
+                let destination = workspace.appending(path: "\(name).zip")
+                try fileManager.copyItem(at: zipURL, to: destination)
+                return destination
+            }
+        }
+        try? fileManager.removeItem(at: folder)
+        if let coordinationError { throw coordinationError }
+        return try result.get()
+    }
+
+    /// `VACUUM INTO` includes committed changes still in the write-ahead log and
+    /// is safe while the app keeps writing.
+    private static func snapshot(_ source: URL, to destination: URL) throws {
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard sqlite3_open_v2(source.path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw ExportError.copyFailed(String(cString: sqlite3_errmsg(database)))
+        }
+        sqlite3_busy_timeout(database, 5_000)
+        let escaped = destination.path.replacing("'", with: "''")
+        guard sqlite3_exec(database, "VACUUM INTO '\(escaped)'", nil, nil, nil) == SQLITE_OK else {
+            throw ExportError.copyFailed(String(cString: sqlite3_errmsg(database)))
+        }
     }
 }

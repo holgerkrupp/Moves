@@ -1211,7 +1211,69 @@ final class TransitStopEvidenceTests: XCTestCase {
         TransitStopEvidence(search: { coordinate in
             onSearch()
             return coordinate.latitude < 51 ? true : (coordinate.latitude < 52 ? false : nil)
-        })
+        }, roadRoute: { _, _ in nil })
+    }
+
+    func testSpeedInferredTrainFollowingTheDrivingRouteBecomesAutomotive() async {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func trace(longitude: Double) -> [CLLocation] {
+            (0...20).map { index in
+                CLLocation(coordinate: .init(latitude: 50 + Double(index) * 0.01, longitude: longitude),
+                           altitude: 0, horizontalAccuracy: 5, verticalAccuracy: -1, course: -1,
+                           speed: 20, timestamp: start.addingTimeInterval(Double(index) * 60))
+            }
+        }
+        let subject = TransitStopEvidence(search: { _ in true }, roadRoute: { from, to in [from, to] })
+        let onRoad = trace(longitude: 8)
+        var mode = await subject.refine(.train, from: onRoad[0], to: onRoad[20], averageSpeed: 20, trace: onRoad)
+        XCTAssertEqual(mode, .automotive)
+
+        // Same ends, but the middle runs hundreds of metres beside the road.
+        let offRoad = [onRoad[0]] + trace(longitude: 8.01).dropFirst().dropLast() + [onRoad[20]]
+        mode = await subject.refine(.train, from: offRoad[0], to: offRoad[20], averageSpeed: 20, trace: offRoad)
+        XCTAssertEqual(mode, .train)
+    }
+
+    func testFlightWithOnlyTheTakeoffInMotionHistoryLastsUntilTheArrivalFix() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func time(_ hours: Double) -> Date { start.addingTimeInterval(hours * 3_600) }
+        let samples = [(48.35, 11.80, 0.0), (32.73, -117.21, 12.0), (32.85, -117.25, 12.3)]
+            .enumerated().map { index, fix in
+                TimelineSampleSnapshot(LocationSample(
+                    location: CLLocation(coordinate: .init(latitude: fix.0, longitude: fix.1), altitude: 0,
+                                         horizontalAccuracy: 10, verticalAccuracy: -1, timestamp: time(fix.2)),
+                    source: .significantChange, dedupeKey: "flight-\(index)", deviceIdentifier: "flight"
+                ))
+            }
+        func motion(_ from: Double, _ to: Double, _ mode: TransportMode) -> MotionActivityInterval {
+            MotionActivityInterval(startDate: time(from), endDate: time(to), mode: mode, confidence: 2)
+        }
+        let windows = JourneyEvidenceSegmentation.windows(samples: samples, motion: [
+            motion(0, 1, .stationary), motion(1, 1.5, .automotive), motion(1.5, 12, .stationary),
+            motion(12, 12.3, .automotive),
+        ])
+        let movements = windows.filter { $0.kind == .movement }
+        XCTAssertEqual(movements.first?.startDate, time(1))
+        XCTAssertEqual(movements.first?.endDate, time(12))
+    }
+
+    func testTwoDistantFixesProveAFlightDespiteWeakTiming() {
+        // Hamburg Airport to Munich Airport in 72 minutes, as recorded.
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func fix(_ latitude: Double, _ longitude: Double, after seconds: TimeInterval) -> CLLocation {
+            CLLocation(coordinate: .init(latitude: latitude, longitude: longitude), altitude: 0,
+                       horizontalAccuracy: 20, verticalAccuracy: -1, timestamp: start.addingTimeInterval(seconds))
+        }
+        func mode(arrivingAfter seconds: TimeInterval) -> TransportMode {
+            let fixes = [fix(53.6330, 10.0029, after: 0), fix(48.3553, 11.8023, after: seconds)]
+            return AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: MotionClassificationEvidence(
+                motionCandidate: .automotive, observedSpeeds: [], directDistance: 600_000,
+                elapsedTime: seconds, timingConfidence: .low,
+                observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(in: fixes)
+            )))
+        }
+        XCTAssertEqual(mode(arrivingAfter: 4_301), .plane)
+        XCTAssertEqual(mode(arrivingAfter: 6 * 3_600), .automotive)
     }
 
     func testTrainWithoutAStopAtEitherEndBecomesAutomotive() async {

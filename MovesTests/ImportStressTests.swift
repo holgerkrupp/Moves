@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 import CoreLocation
 import SwiftData
@@ -421,4 +422,165 @@ private extension ImportStressTests {
 private extension Data {
     mutating func appendLE(_ value: UInt16) { append(contentsOf: [UInt8(value & 0xff), UInt8(value >> 8)]) }
     mutating func appendLE(_ value: UInt32) { append(contentsOf: [UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff), UInt8(value >> 24)]) }
+}
+
+final class GoogleHistoryAndDatabaseExportTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func record(_ latitude: Double, _ time: String, accuracy: Int = 10) -> String {
+        """
+        {"latitudeE7": \(Int(latitude * 1e7)), "longitudeE7": 100000000, "accuracy": \(accuracy),
+         "activity": [{"note": "a } \\" { in a string"}], "timestamp": "\(time)"}
+        """
+    }
+
+    func testGoogleHistoryIsSplitByMonthAndKeepsOnlyTheEndsOfAStay() throws {
+        let records = [
+            record(53.500, "2020-01-31T08:00:00.000Z"),
+            record(53.510, "2020-01-31T08:01:00Z"),
+            record(53.510, "2020-01-31T08:10:00Z"),
+            record(53.510, "2020-01-31T09:00:00Z"),
+            record(60.000, "2020-01-31T09:01:00Z", accuracy: 5_000),
+            record(53.520, "2020-01-31T09:02:00Z"),
+            record(53.530, "2020-02-01T10:00:00Z"),
+            record(53.540, "2020-02-01T10:01:00Z"),
+        ]
+        let url = directory.appendingPathComponent("Records.json")
+        try Data("{\n \"locations\": [\(records.joined(separator: ","))]\n}".utf8).write(to: url)
+        XCTAssertTrue(GoogleLocationHistoryConverter.recognizes(url))
+
+        let converter = try GoogleLocationHistoryConverter(url: url)
+        var chunks: [(name: String, gpx: Data)] = []
+        while let chunk = try converter.nextChunk() { chunks.append(chunk) }
+
+        XCTAssertEqual(chunks.map(\.name), ["Google-2020-01-1.gpx", "Google-2020-02-2.gpx"])
+        let january = String(decoding: chunks[0].gpx, as: UTF8.self)
+        XCTAssertEqual(january.components(separatedBy: "<trkpt").count - 1, 4)
+        XCTAssertTrue(january.contains("09:00:00Z"), "The departure from a stay is kept")
+        XCTAssertFalse(january.contains("08:10:00Z"))
+        XCTAssertFalse(january.contains("09:01:00Z"), "Inaccurate fixes are skipped")
+        XCTAssertFalse(try RouteTrackParserWorker.parse(url: {
+            let gpx = directory.appendingPathComponent(chunks[0].name)
+            try chunks[0].gpx.write(to: gpx)
+            return gpx
+        }()).isEmpty)
+    }
+
+    func testTruncatedGoogleHistoryReportsAnError() throws {
+        let url = directory.appendingPathComponent("Records.json")
+        try Data("{\"locations\": [\(record(53.5, "2020-01-01T00:00:00Z")),{\"latitudeE7\":".utf8).write(to: url)
+        let converter = try GoogleLocationHistoryConverter(url: url)
+        XCTAssertThrowsError(try converter.nextChunk())
+    }
+
+    func testGoogleHistoryIsNotHeldToTheStagingByteLimit() async throws {
+        let url = directory.appendingPathComponent("Records.json")
+        let records = [record(53.5, "2020-01-01T00:00:00Z"), record(53.6, "2020-01-01T00:05:00Z")]
+        try Data("{\"locations\": [\(records.joined(separator: ","))]}".utf8).write(to: url)
+        let staging = directory.appendingPathComponent("staging", isDirectory: true)
+        let acquirer = RouteImportAcquirer(
+            stagingDirectory: staging, configuration: .init(maximumStagedBytes: 64)
+        )
+        let summary = try await acquirer.process(urls: [url], stageFiles: false) { _ in .removeStagedFile }
+        XCTAssertEqual(summary.discoveredFileCount, 1)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
+    }
+
+    func testDatabaseExportProducesAZipArchive() async throws {
+        let store = directory.appendingPathComponent("Store.store")
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(store.path, &database), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(database, "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1)", nil, nil, nil), SQLITE_OK)
+        defer { sqlite3_close(database) }
+
+        let archive = try await TimelineDatabaseExporter.export(storeURL: store)
+        XCTAssertEqual(archive.pathExtension, "zip")
+        XCTAssertEqual(try Data(contentsOf: archive).prefix(2), Data("PK".utf8))
+    }
+}
+
+final class AeroDataBoxProviderTests: XCTestCase {
+    private final class Requests: @unchecked Sendable {
+        // Guarded by the lock; the provider calls from its own actor.
+        private let lock = NSLock()
+        private var stored: [URLRequest] = []
+        func add(_ request: URLRequest) { lock.withLock { stored.append(request) } }
+        var all: [URLRequest] { lock.withLock { stored } }
+    }
+
+    private let departure = Date(timeIntervalSince1970: 1_797_670_800) // 2026-12-19 09:00 UTC
+
+    private func fingerprint() -> FlightFingerprint {
+        FlightFingerprint(
+            moveID: UUID(), start: departure.addingTimeInterval(-1_800), end: departure.addingTimeInterval(4_500),
+            startCoordinate: .init(latitude: 53.633012, longitude: 10.002912),
+            endCoordinate: .init(latitude: 48.355312, longitude: 11.802312),
+            sampledRoute: [], distanceMeters: 600_000
+        )
+    }
+
+    private func provider(status: Int = 200, requests: Requests) -> AeroDataBoxProvider {
+        AeroDataBoxProvider(
+            credentials: .init(gateway: .rapidAPI, key: "test-key"), minimumRequestSpacing: .zero
+        ) { request in
+            requests.add(request)
+            let url = request.url!.absoluteString
+            func airport(_ icao: String, _ latitude: Double, _ longitude: Double) -> String {
+                """
+                {"items":[{"icao":"\(icao)","name":"\(icao)","timeZone":"Europe/Berlin",
+                "location":{"lat":\(latitude),"lon":\(longitude)}}]}
+                """
+            }
+            let body: String
+            if url.contains("lat=53.63") {
+                body = airport("EDDH", 53.63, 9.99)
+            } else if url.contains("lat=48.36") {
+                body = airport("EDDM", 48.35, 11.79)
+            } else {
+                body = """
+                {"departures":[
+                 {"number":"LH 2059","airline":{"name":"Lufthansa","iata":"LH"},
+                  "departure":{"scheduledTime":{"utc":"2026-12-19 09:00Z"}},
+                  "arrival":{"airport":{"name":"Munich","icao":"EDDM"},"scheduledTime":{"utc":"2026-12-19 10:15Z"}}},
+                 {"number":"XX 1","departure":{"scheduledTime":{"utc":"2026-12-19 09:05Z"}},
+                  "arrival":{"airport":{"name":"Elsewhere","icao":"EGLL"}}}
+                ]}
+                """
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (Data(body.utf8), response)
+        }
+    }
+
+    func testLookupKeepsOnlyFlightsToTheDestinationAndAsksInAirportTime() async throws {
+        let requests = Requests()
+        let response = try await FlightMatchingService(provider: provider(requests: requests)).match(fingerprint())
+
+        XCTAssertEqual(response.matches.map(\.candidate.marketedFlightNumber), ["LH2059"])
+        XCTAssertEqual(response.bestMatch?.candidate.scheduledDeparture, departure)
+        XCTAssertEqual(requests.all.count, 3)
+        // 05:30 UTC is three hours before the recorded start, 06:30 in Hamburg.
+        XCTAssertTrue(requests.all[2].url!.absoluteString
+            .contains("/flights/airports/Icao/EDDH/2026-12-19T06:30/2026-12-19T18:30"), requests.all[2].url!.absoluteString)
+        XCTAssertEqual(requests.all[0].value(forHTTPHeaderField: "X-RapidAPI-Key"), "test-key")
+        XCTAssertFalse(requests.all[0].url!.absoluteString.contains("53.633"), "Coordinates are rounded")
+    }
+
+    func testRejectedKeyIsReported() async throws {
+        let requests = Requests()
+        let response = try await FlightMatchingService(provider: provider(status: 401, requests: requests))
+            .match(fingerprint())
+        XCTAssertTrue(response.providerUnavailable)
+        XCTAssertEqual(response.providerErrorMessage, AeroDataBoxError.invalidKey.errorDescription)
+        XCTAssertEqual(requests.all.count, 1)
+    }
 }

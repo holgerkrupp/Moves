@@ -5971,6 +5971,9 @@
         }
       }
     },
+    "Preparing share images…" : {
+
+    },
     "Preview" : {
       "localizations" : {
         "de" : {
@@ -8832,6 +8835,7 @@
       }
     },
     "Used by Places Map, All Tracks, Heat Map, and Calendar." : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -8840,6 +8844,9 @@
           }
         }
       }
+    },
+    "Used by Places Map, All Tracks, Heat Map, Busiest Areas, and Calendar." : {
+
     },
     "Uses only enough temporary space for the file currently being imported." : {
       "localizations" : {
@@ -9137,6 +9144,346 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Your Timeline"
+          }
+        }
+      }
+    },
+    "Standard (100 MB)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard (100 MB)"
+          }
+        }
+      }
+    },
+    "500 MB" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "500 MB"
+          }
+        }
+      }
+    },
+    "2 GB" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "2 GB"
+          }
+        }
+      }
+    },
+    "No limit" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Limit"
+          }
+        }
+      }
+    },
+    "Large files" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Große Dateien"
+          }
+        }
+      }
+    },
+    "Largest file to import" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Größte zu importierende Datei"
+          }
+        }
+      }
+    },
+    "Google Location History (Records.json) is read piece by piece and has no limit. Very large GeoJSON files can run out of memory." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Google-Standortverlauf (Records.json) wird stückweise gelesen und hat kein Limit. Sehr große GeoJSON-Dateien können den Arbeitsspeicher überschreiten."
+          }
+        }
+      }
+    },
+    "Full Database" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vollständige Datenbank"
+          }
+        }
+      }
+    },
+    "A ZIP with a copy of this device’s SQLite database: every stored record, including your places and location history. It is not encrypted, and data that iCloud has not delivered to this device yet is not included." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine ZIP-Datei mit einer Kopie der SQLite-Datenbank dieses Geräts: alle gespeicherten Einträge, einschließlich deiner Orte und deines Standortverlaufs. Sie ist nicht verschlüsselt, und Daten, die iCloud noch nicht auf dieses Gerät übertragen hat, fehlen darin."
+          }
+        }
+      }
+    },
+    "Preparing…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird vorbereitet …"
+          }
+        }
+      }
+    },
+    "Export Database (.zip)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Datenbank exportieren (.zip)"
+          }
+        }
+      }
+    },
+    "Export Full Database…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vollständige Datenbank exportieren …"
+          }
+        }
+      }
+    },
+    "Database Export Failed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Datenbankexport fehlgeschlagen"
+          }
+        }
+      }
+    },
+    "When only the speed suggests a train, Moves checks with Apple Maps, which sends the start and end of the trip to Apple. If your fixes follow the driving route, or one end has no public transport, the trip is shown as a drive. Offline or failed lookups change nothing." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn nur die Geschwindigkeit auf einen Zug hindeutet, fragt Moves bei Apple Karten nach und sendet dabei Start und Ziel der Fahrt an Apple. Folgen deine Standortpunkte der Autoroute oder gibt es an einem Ende keinen öffentlichen Nahverkehr, wird die Strecke als Autofahrt angezeigt. Offline oder bei fehlgeschlagenen Anfragen ändert sich nichts."
+          }
+        }
+      }
+    },
+    "Two recorded fixes far apart that only an aircraft could connect mark a trip as a flight. Flight numbers and actual flight paths are not looked up. Times and days use the device’s current time zone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Liegen zwei aufgezeichnete Standortpunkte so weit auseinander, dass nur ein Flugzeug sie verbinden kann, gilt die Strecke als Flug. Flugnummern und tatsächliche Flugrouten werden nicht abgerufen. Uhrzeiten und Tage richten sich nach der aktuellen Zeitzone des Geräts."
+          }
+        }
+      }
+    },
+    "Large files and Google Location History" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Große Dateien und Google-Standortverlauf"
+          }
+        }
+      }
+    },
+    "Use “Largest file to import” in the import options to allow files larger than 100 MB. Very large GeoJSON files can run out of memory." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit „Größte zu importierende Datei“ in den Importoptionen erlaubst du Dateien über 100 MB. Sehr große GeoJSON-Dateien können den Arbeitsspeicher überschreiten."
+          }
+        }
+      }
+    },
+    "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. Phone-exported Google Timeline files are not supported." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine Records.json aus Google Takeout wird unabhängig von ihrer Größe stückweise gelesen und Monat für Monat importiert. Ein angehaltener oder unterbrochener Import wird nach dem letzten fertigen Monat fortgesetzt. Vom Telefon exportierte Google-Zeitachsen-Dateien werden nicht unterstützt."
+          }
+        }
+      }
+    },
+    "Export Database (.zip), or File → Export Full Database on Mac, saves a copy of this device’s SQLite database with every record. It is not encrypted and cannot be imported back into Moves." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„Datenbank exportieren (.zip)“ bzw. auf dem Mac „Ablage → Vollständige Datenbank exportieren“ sichert eine Kopie der SQLite-Datenbank dieses Geräts mit allen Einträgen. Sie ist nicht verschlüsselt und kann nicht wieder in Moves importiert werden."
+          }
+        }
+      }
+    },
+    "To look up flight numbers, add your own AeroDataBox key in Settings → Integrations. Your recorded flight stays unchanged." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Um Flugnummern nachzuschlagen, füge unter Einstellungen → Integrationen deinen eigenen AeroDataBox-Schlüssel hinzu. Dein aufgezeichneter Flug bleibt unverändert."
+          }
+        }
+      }
+    },
+    "Flight data by AeroDataBox" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugdaten von AeroDataBox"
+          }
+        }
+      }
+    },
+    "AeroDataBox did not accept your key. Check the key, the gateway and your plan in Settings → Integrations." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "AeroDataBox hat deinen Schlüssel nicht akzeptiert. Prüfe Schlüssel, Anbieter und Tarif unter Einstellungen → Integrationen."
+          }
+        }
+      }
+    },
+    "Your AeroDataBox plan has no requests left for now. Try again later." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dein AeroDataBox-Tarif hat derzeit keine Anfragen mehr übrig. Versuche es später erneut."
+          }
+        }
+      }
+    },
+    "AeroDataBox could not answer (%lld). Your plan may not reach back to this date." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "AeroDataBox konnte nicht antworten (%lld). Vielleicht reicht dein Tarif nicht bis zu diesem Datum zurück."
+          }
+        }
+      }
+    },
+    "Location servers and flight lookup" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standortserver und Flugsuche"
+          }
+        }
+      }
+    },
+    "Key from" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel von"
+          }
+        }
+      }
+    },
+    "Key saved on this device" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel auf diesem Gerät gespeichert"
+          }
+        }
+      }
+    },
+    "Remove Key" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel entfernen"
+          }
+        }
+      }
+    },
+    "API key" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel"
+          }
+        }
+      }
+    },
+    "Save Key" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel speichern"
+          }
+        }
+      }
+    },
+    "Get a key" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel holen"
+          }
+        }
+      }
+    },
+    "The key could not be saved." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Schlüssel konnte nicht gespeichert werden."
+          }
+        }
+      }
+    },
+    "Flight Lookup (AeroDataBox)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugsuche (AeroDataBox)"
+          }
+        }
+      }
+    },
+    "Find the flight number of a recorded flight with your own AeroDataBox account. When you search, the approximate start and end of that flight and its departure time are sent to AeroDataBox through the service that issued your key. The provider’s plan, limits and terms apply; free plans are for non-commercial use." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finde die Flugnummer eines aufgezeichneten Fluges mit deinem eigenen AeroDataBox-Konto. Bei einer Suche werden ungefährer Start und Ziel des Fluges sowie die Abflugzeit über den Dienst, der deinen Schlüssel ausgestellt hat, an AeroDataBox gesendet. Es gelten Tarif, Limits und Bedingungen des Anbieters; kostenlose Tarife sind für nicht-kommerzielle Nutzung."
           }
         }
       }

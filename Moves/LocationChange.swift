@@ -150,14 +150,18 @@ struct MotionClassificationEvidence: Sendable, Equatable {
     let directDistance: CLLocationDistance
     let elapsedTime: TimeInterval
     let timingConfidence: TransportTimingConfidence
+    /// Speed proven by two recorded fixes far apart; see `observedHopSpeed(in:)`.
+    let observedHopSpeed: CLLocationSpeed
 
     init(
         motionCandidate: TransportMode,
         observedSpeeds: [CLLocationSpeed],
         directDistance: CLLocationDistance,
         elapsedTime: TimeInterval,
-        timingConfidence: TransportTimingConfidence
+        timingConfidence: TransportTimingConfidence,
+        observedHopSpeed: CLLocationSpeed = 0
     ) {
+        self.observedHopSpeed = max(observedHopSpeed, 0)
         self.motionCandidate = motionCandidate
         self.observedSpeeds = observedSpeeds.filter { $0.isFinite && $0 >= 0 }
         self.directDistance = max(directDistance, 0)
@@ -173,6 +177,7 @@ struct FlightInferenceEvidence: Sendable, Equatable {
     let motionCandidate: TransportMode
     let timingConfidence: TransportTimingConfidence
     let terrestrialRouteEvidence: TerrestrialRouteEvidence
+    let observedHopSpeed: CLLocationSpeed
 
     init(
         motion: MotionClassificationEvidence,
@@ -183,6 +188,7 @@ struct FlightInferenceEvidence: Sendable, Equatable {
         observedSpeeds = motion.observedSpeeds
         motionCandidate = motion.motionCandidate
         timingConfidence = motion.timingConfidence
+        observedHopSpeed = motion.observedHopSpeed
         self.terrestrialRouteEvidence = terrestrialRouteEvidence
     }
 }
@@ -191,11 +197,31 @@ struct FlightInferenceEvidence: Sendable, Equatable {
 /// this resolver decides whether the candidate is sufficiently supported.
 enum AutomaticPlaneResolver {
     static let longDistanceThreshold: CLLocationDistance = 1_000_000
+    static let observedHopMinimumDistance: CLLocationDistance = 150_000
+    /// 360 km/h: faster than any train manages between two arbitrary points.
+    static let observedHopFlightSpeed: CLLocationSpeed = 100
+
+    /// Fastest average speed between consecutive recorded fixes at least 150 km
+    /// apart. Both fixes are observations, so the traveller covered that distance
+    /// in at most that time, however weak the inferred departure time is. Pass
+    /// captured fixes only, never synthetic place anchors or re-timed boundaries.
+    static func observedHopSpeed(in locations: [CLLocation]) -> CLLocationSpeed {
+        let accurate = locations
+            .filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 2_000 }
+            .sorted { $0.timestamp < $1.timestamp }
+        return zip(accurate, accurate.dropFirst()).reduce(0) { fastest, hop in
+            let distance = hop.1.distance(from: hop.0)
+            let duration = hop.1.timestamp.timeIntervalSince(hop.0.timestamp)
+            guard distance >= observedHopMinimumDistance, duration >= 60 else { return fastest }
+            return max(fastest, distance / duration)
+        }
+    }
 
     static func resolve(_ evidence: FlightInferenceEvidence) -> TransportMode {
         let route = evidence.terrestrialRouteEvidence
 
-        if evidence.directDistance > longDistanceThreshold {
+        if evidence.directDistance > longDistanceThreshold
+            || evidence.observedHopSpeed >= observedHopFlightSpeed {
             return .plane
         }
 
@@ -430,7 +456,8 @@ final class CoreMotionTransportClassifier: MotionClassifier {
             observedSpeeds: movement.map(\.speed),
             directDistance: TransportEvidenceResolver.straightLineDistance(movement),
             elapsedTime: end.timeIntervalSince(start),
-            timingConfidence: timingConfidence
+            timingConfidence: timingConfidence,
+            observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(in: locations)
         )
     }
 
@@ -810,7 +837,10 @@ final class DefaultTimelineAssembler: TimelineAssembler {
                 observedSpeeds: movementLocations.map(\.speed),
                 directDistance: TransportEvidenceResolver.straightLineDistance(movementLocations),
                 elapsedTime: endDate.timeIntervalSince(startDate),
-                timingConfidence: departureInference.confidence
+                timingConfidence: departureInference.confidence,
+                observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(
+                    in: betweenSamples.map { JourneyEvidenceSegmentation.location(TimelineSampleSnapshot($0)) }
+                )
             )
         }
         var transportMode: TransportMode
@@ -848,7 +878,8 @@ final class DefaultTimelineAssembler: TimelineAssembler {
             let mean = speeds.isEmpty ? 0 : speeds.reduce(0, +) / Double(speeds.count)
             transportMode = await transitStopEvidence.refine(
                 transportMode, from: origin, to: destination,
-                averageSpeed: max(mean, Self.totalDistance(for: movementLocations) / endDate.timeIntervalSince(startDate))
+                averageSpeed: max(mean, Self.totalDistance(for: movementLocations) / endDate.timeIntervalSince(startDate)),
+                trace: betweenSamples.map { JourneyEvidenceSegmentation.location(TimelineSampleSnapshot($0)) }
             )
         }
 

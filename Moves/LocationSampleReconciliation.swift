@@ -432,12 +432,15 @@ enum TransportEvidenceResolver {
     }
 }
 
-/// Second opinion on a train that was inferred from speed alone: a train needs
+/// Second opinion on a train that was inferred from speed alone. A recorded
+/// trace that follows the driving route is a road trip; otherwise a train needs
 /// public transport at both ends, so a fast highway drive can be told apart.
 @MainActor
 final class TransitStopEvidence {
     /// `true`/`false` for a completed lookup, `nil` when it could not be made.
     typealias Search = @MainActor (CLLocationCoordinate2D) async -> Bool?
+    /// The driving route between two points, or `nil` when it could not be made.
+    typealias RoadRoute = @MainActor (CLLocationCoordinate2D, CLLocationCoordinate2D) async -> [CLLocationCoordinate2D]?
 
     static let shared = TransitStopEvidence()
 
@@ -449,20 +452,26 @@ final class TransitStopEvidence {
     private static let maximumCachedAreas = 256
 
     private let search: Search
+    private let roadRoute: RoadRoute
     private let now: () -> Date
     private var cache: [String: Bool] = [:]
     private var recentRequests: [Date] = []
 
-    init(search: @escaping Search = TransitStopEvidence.mapKitSearch, now: @escaping () -> Date = { .now }) {
+    init(search: @escaping Search = TransitStopEvidence.mapKitSearch,
+         roadRoute: @escaping RoadRoute = TransitStopEvidence.mapKitRoadRoute,
+         now: @escaping () -> Date = { .now }) {
         self.search = search
+        self.roadRoute = roadRoute
         self.now = now
     }
 
-    /// Returns `.automotive` only when both lookups succeeded and at least one
-    /// endpoint has no public transport nearby. Everything else keeps `mode`.
+    /// Returns `.automotive` when the trace follows the driving route, or when
+    /// both stop lookups succeeded and at least one endpoint has no public
+    /// transport nearby. Everything else keeps `mode`.
     func refine(_ mode: TransportMode, from start: CLLocation, to end: CLLocation,
-                averageSpeed: CLLocationSpeed) async -> TransportMode {
+                averageSpeed: CLLocationSpeed, trace: [CLLocation] = []) async -> TransportMode {
         guard mode == .train, averageSpeed.isFinite, averageSpeed < Self.maximumDowngradeSpeed else { return mode }
+        if await followsRoad(trace) { return .automotive }
         for endpoint in [start, end] {
             // A fix taken at speed is somewhere along the line, not where the
             // journey began or ended, so a missing station there says nothing.
@@ -475,13 +484,49 @@ final class TransitStopEvidence {
         return atStart && atEnd ? mode : .automotive
     }
 
+    /// Needs enough accurate fixes between the endpoints; most must lie within
+    /// 60 m of the route. Parallel rail lines rarely stay that close for long.
+    private func followsRoad(_ trace: [CLLocation]) async -> Bool {
+        let accurate = trace
+            .filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 50 }
+            .sorted { $0.timestamp < $1.timestamp }
+        guard accurate.count >= 8, let first = accurate.first, let last = accurate.last,
+              first.distance(from: last) >= 5_000, reserveRequest(),
+              let route = await roadRoute(first.coordinate, last.coordinate),
+              route.count >= 2, !Task.isCancelled else { return false }
+        // The ends are on the route by construction and prove nothing.
+        let margin = 500.0
+        let interior = accurate.filter { $0.distance(from: first) > margin && $0.distance(from: last) > margin }
+        guard interior.count >= 6 else { return false }
+        let onRoad = interior.filter {
+            RouteMatchPlausibility.accuracyAdjustedDeviation([$0], from: route) <= 60
+        }.count
+        return Double(onRoad) / Double(interior.count) >= 0.8
+    }
+
+    private func reserveRequest() -> Bool {
+        let date = now()
+        recentRequests.removeAll { date.timeIntervalSince($0) >= Self.requestWindow }
+        guard !Task.isCancelled, recentRequests.count < Self.maximumRequestsPerWindow else { return false }
+        recentRequests.append(date)
+        return true
+    }
+
+    static func mapKitRoadRoute(from start: CLLocationCoordinate2D, to end: CLLocationCoordinate2D) async -> [CLLocationCoordinate2D]? {
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: start))
+        request.destination = MKMapItem(placemark: MKPlacemark(coordinate: end))
+        request.transportType = .automobile
+        guard let polyline = try? await MKDirections(request: request).calculate().routes.first?.polyline else { return nil }
+        var coordinates = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: polyline.pointCount)
+        polyline.getCoordinates(&coordinates, range: NSRange(location: 0, length: polyline.pointCount))
+        return coordinates
+    }
+
     private func hasStops(near coordinate: CLLocationCoordinate2D) async -> Bool? {
         let key = "\((coordinate.latitude * 1_000).rounded())|\((coordinate.longitude * 1_000).rounded())"
         if let cached = cache[key] { return cached }
-        let date = now()
-        recentRequests.removeAll { date.timeIntervalSince($0) >= Self.requestWindow }
-        guard !Task.isCancelled, recentRequests.count < Self.maximumRequestsPerWindow else { return nil }
-        recentRequests.append(date)
+        guard reserveRequest() else { return nil }
         guard let found = await search(coordinate) else { return nil }
         if cache.count >= Self.maximumCachedAreas { cache.removeAll() }
         cache[key] = found
@@ -607,7 +652,13 @@ enum JourneyEvidenceSegmentation {
                 if !isStay, duration >= 2 * minimumStayDuration,
                    let travel = restingGap(from: first, to: last, activity: activity, motion: motion,
                                            visits: visits.filter { $0.deviceIdentifier == device }) {
-                    if travel.start > first.timestamp {
+                    if travel.isLongHop {
+                        // A leg of its own: what follows the arrival is a new trip.
+                        appendRun(through: index)
+                        if travel.start > first.timestamp { appendStay(first, from: first.timestamp, to: travel.start) }
+                        runStart = index; runKind = .movement; runStartDate = travel.start
+                        runMode = travel.mode
+                    } else if travel.start > first.timestamp {
                         appendRun(through: index)
                         appendStay(first, from: first.timestamp, to: travel.start)
                         runStart = index; runKind = .movement; runStartDate = travel.start
@@ -621,6 +672,9 @@ enum JourneyEvidenceSegmentation {
                     if travel.end < last.timestamp {
                         appendRun(through: index + 1, endDate: travel.end, isMotionOnlyRoundTrip: travel.isRoundTrip)
                         appendStay(last, from: travel.end, to: last.timestamp)
+                        runStart = index + 1; runKind = nil; runStartDate = nil
+                    } else if travel.isLongHop {
+                        appendRun(through: index + 1)
                         runStart = index + 1; runKind = nil; runStartDate = nil
                     }
                     continue
@@ -876,7 +930,7 @@ enum JourneyEvidenceSegmentation {
     private static func restingGap(
         from first: TimelineSampleSnapshot, to last: TimelineSampleSnapshot,
         activity: MotionActivityInterval?, motion: [MotionActivityInterval], visits: [TimelinePlaceSnapshot]
-    ) -> (start: Date, end: Date, mode: TransportMode, isRoundTrip: Bool)? {
+    ) -> (start: Date, end: Date, mode: TransportMode, isRoundTrip: Bool, isLongHop: Bool)? {
         let displacement = max(0, location(first).distance(from: location(last))
                                - first.horizontalAccuracy - last.horizontalAccuracy)
         guard displacement >= 50 else {
@@ -886,7 +940,7 @@ enum JourneyEvidenceSegmentation {
                   let span = travelSpan(from: first.timestamp, to: last.timestamp, distance: 0, motion: motion),
                   span.start.timeIntervalSince(first.timestamp) >= minimumStayDuration,
                   last.timestamp.timeIntervalSince(span.end) >= minimumStayDuration else { return nil }
-            return (span.start, span.end, span.mode, true)
+            return (span.start, span.end, span.mode, true, false)
         }
         let departure = visits.compactMap { visit -> Date? in
             guard let departure = visit.departureDate,
@@ -908,8 +962,18 @@ enum JourneyEvidenceSegmentation {
         // Short margins belong to the trip rather than becoming tiny stays.
         if start.timeIntervalSince(first.timestamp) < minimumStayDuration { start = first.timestamp }
         if last.timestamp.timeIntervalSince(end) < minimumStayDuration { end = last.timestamp }
-        guard start > first.timestamp || end < last.timestamp else { return nil }
-        return (start, end, span?.mode ?? .unknown, false)
+        // Motion often sees only a flight's takeoff. A burst too short to cover
+        // the distance is not the whole trip: it lasted until the next fix.
+        let distance = location(first).distance(from: location(last))
+        func isImpossiblyFast() -> Bool {
+            distance >= 150_000
+                && distance / max(end.timeIntervalSince(start), 1) > 300
+        }
+        let isLongHop = isImpossiblyFast()
+        if isLongHop { end = last.timestamp }
+        if isImpossiblyFast() { start = first.timestamp }
+        guard isLongHop || start > first.timestamp || end < last.timestamp else { return nil }
+        return (start, end, span?.mode ?? .unknown, false, isLongHop)
     }
 
     /// The longest burst of vehicle activity in the interval, or else the latest
@@ -1131,7 +1195,8 @@ final class LocationSampleReconciliation {
                 evidence = MotionClassificationEvidence(
                     motionCandidate: resolved.mode, observedSpeeds: locations.map(\.speed),
                     directDistance: TransportEvidenceResolver.straightLineDistance(locations),
-                    elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low
+                    elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low,
+                    observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(in: captured)
                 )
             }
             var mode: TransportMode
@@ -1182,7 +1247,8 @@ final class LocationSampleReconciliation {
                 let mean = speeds.isEmpty ? 0 : speeds.reduce(0, +) / Double(speeds.count)
                 mode = await transitStopEvidence.refine(
                     mode, from: origin, to: destination,
-                    averageSpeed: max(mean, interval > 0 ? observedDistance / interval : 0)
+                    averageSpeed: max(mean, interval > 0 ? observedDistance / interval : 0),
+                    trace: captured
                 )
             }
             let steps = isLocal ? await motionClassifier.stepCount(start: window.startDate, end: window.endDate) : nil

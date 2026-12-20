@@ -80,11 +80,30 @@ movement beyond about 25 km/h over at least a kilometre. When motion history
 shows a walk of several minutes before or after a drive or ride, and a location
 fix was recorded near the changeover, the walk becomes its own trip.
 
-A train estimate based only on speed is checked against Apple Maps: Moves looks
-for public transport within about 600 m of where the trip started and ended,
-which sends those two coordinates to Apple Maps. If both lookups succeed and one
-end has no public transport, the trip is shown as a drive. Offline or failed
-lookups change nothing.
+A train estimate based only on speed is checked against Apple Maps, which sends
+the start and end coordinates of the trip to Apple. If the recorded fixes follow
+the driving route between them, the trip is shown as a drive. Otherwise Moves
+looks for public transport within about 600 m of both ends; if both lookups
+succeed and one end has none, the trip is also shown as a drive. Offline or
+failed lookups change nothing.
+
+Two recorded fixes at least 150 km apart that imply more than 360 km/h mark the
+trip as a flight, even when the exact departure time is unknown. When motion
+history only shows the takeoff, the flight lasts until the first fix at the
+destination. A stay close to a major airport from Moves' built-in list suggests
+the airport name. Times and days are shown in the device's current time zone.
+
+## Flight lookup
+
+On iPhone and iPad, **Find flight details…** on a flight can look up its flight
+number with your own AeroDataBox account. Get a key from RapidAPI, API.Market or
+AeroDataBox and add it in **Settings → Integrations**; it stays in this device's
+Keychain. A search sends the start and end of the flight rounded to about 1 km
+and its departure time to AeroDataBox through the service that issued the key.
+It uses two airport searches and one departure list, and looks for departures
+from three hours before the recorded start to nine hours after it. Nothing is
+saved until you confirm a flight. Plans limit how far back you can search, free
+plans are for non-commercial use, and actual flight paths are not downloaded.
 
 If you have set the same motorized mode (car, motorcycle, train or boat) by hand
 on at least two earlier trips between two places, and chose it more often than
@@ -119,6 +138,24 @@ Imports, Health geometry, route matching, interpolation, and flight connectors d
 not contribute rows. Export does not reconstruct discarded observations and is
 independent of Route appearance. Files contain precise location history; choose
 the intended save or share destination.
+
+## Large imports and Google Location History
+
+Import options include **Largest file to import** (100 MB by default, 500 MB,
+2 GB or no limit). Very large GeoJSON files are read as a whole and can run out
+of memory. A Google Takeout `Records.json` is recognised automatically, read
+piece by piece and imported month by month, so the limit does not apply to it.
+Fixes less accurate than 500 m are skipped and long stays become gaps between
+routes. A paused or interrupted import continues from the last finished month.
+Newer phone-exported Google Timeline files (`semanticSegments`) are not supported.
+
+## Full database export
+
+**Settings → Export & Backup → Export Database (.zip)** (Mac: **File → Export
+Full Database…**) saves a copy of this device's SQLite database, plus the large
+values stored beside it, for use with SQLite tools. It contains every record
+including precise location history, is not encrypted, and does not include data
+iCloud has not yet delivered to this device. Moves cannot import it again.
 
 ## Multimodal reconstruction and selected-day repair
 

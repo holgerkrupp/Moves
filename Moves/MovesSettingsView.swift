@@ -151,7 +151,7 @@ struct MovesSettingsView: View {
                     } label: {
                         SettingsMenuRow(
                             title: "Integrations",
-                            subtitle: "Location servers and automatic uploads",
+                            subtitle: "Location servers and flight lookup",
                             systemImage: "arrow.triangle.2.circlepath",
                             tint: .purple
                         )
@@ -857,12 +857,66 @@ private struct SettingsIntegrationDetailView: View {
             } footer: {
                 Text("Optionally upload recorded points to one or more supported cloud or self-hosted location servers.")
             }
+
+            if FlightLookupAccess.isAllowed {
+                FlightLookupSettingsSection()
+            }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .settingsDetailBackground()
         .navigationTitle("Integrations")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct FlightLookupSettingsSection: View {
+    @State private var gateway = AeroDataBoxGateway.rapidAPI
+    @State private var key = ""
+    @State private var isSaved = false
+    @State private var saveFailed = false
+
+    var body: some View {
+        Section {
+            Picker("Key from", selection: $gateway) {
+                ForEach(AeroDataBoxGateway.allCases) { gateway in
+                    Text(verbatim: gateway.title).tag(gateway)
+                }
+            }
+            .disabled(isSaved)
+            if isSaved {
+                Label("Key saved on this device", systemImage: "checkmark.circle.fill")
+                Button("Remove Key", role: .destructive) {
+                    AeroDataBoxCredentials.remove()
+                    isSaved = false
+                }
+            } else {
+                SecureField("API key", text: $key)
+                    .textContentType(.password)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Save Key") {
+                    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    isSaved = AeroDataBoxCredentials(gateway: gateway, key: trimmed).save()
+                    saveFailed = !isSaved
+                    if isSaved { key = "" }
+                }
+                .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Link("Get a key", destination: gateway.signupURL)
+            }
+            if saveFailed {
+                Text("The key could not be saved.").foregroundStyle(.red)
+            }
+        } header: {
+            Text("Flight Lookup (AeroDataBox)")
+        } footer: {
+            Text("Find the flight number of a recorded flight with your own AeroDataBox account. When you search, the approximate start and end of that flight and its departure time are sent to AeroDataBox through the service that issued your key. The provider’s plan, limits and terms apply; free plans are for non-commercial use.")
+        }
+        .task {
+            guard let saved = AeroDataBoxCredentials.load() else { return }
+            gateway = saved.gateway
+            isSaved = true
+        }
     }
 }
 
@@ -876,6 +930,7 @@ private struct SettingsExportDetailView: View {
     @Binding var isRunningDailyBackup: Bool
     let export: (TimelineExportFormat, TimelineExportScope) -> Void
     let backUpYesterday: () -> Void
+    @State private var isExportingDatabase = false
 
     private var dailyBackupDescription: String {
         let fileExtension = DailyTimelineBackupFormat(rawValue: dailyBackupFormat)?
@@ -922,6 +977,19 @@ private struct SettingsExportDetailView: View {
                     }
                 }
 
+                SettingsCard(title: "Full Database") {
+                    Text("A ZIP with a copy of this device’s SQLite database: every stored record, including your places and location history. It is not encrypted, and data that iCloud has not delivered to this device yet is not included.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    SettingsActionRow(
+                        title: isExportingDatabase ? "Preparing…" : "Export Database (.zip)",
+                        systemImage: "cylinder.split.1x2",
+                        isDisabled: isExportingDatabase
+                    ) {
+                        isExportingDatabase = true
+                    }
+                }
+
                 SettingsCard(title: "Daily iCloud Drive Backup") {
                     Toggle("Back up yesterday every night", isOn: $dailyBackupIsEnabled)
                     if dailyBackupIsEnabled {
@@ -953,6 +1021,7 @@ private struct SettingsExportDetailView: View {
             .padding(.bottom, 18)
         }
         .settingsDetailBackground()
+        .modifier(TimelineDatabaseExportModifier(isRequested: $isExportingDatabase))
         .navigationTitle("Export & Backup")
         .navigationBarTitleDisplayMode(.inline)
     }

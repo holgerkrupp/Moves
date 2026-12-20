@@ -483,6 +483,7 @@ private struct MovesMacCommandActions {
     let toggleInspector: () -> Void
     let exportTimeline: (MacTimelineExportFormat, MacTimelineExportScope) -> Void
     let toggleDemoMode: () -> Void
+    let exportDatabase: () -> Void
     let canSelectToday: Bool
     let canSelectOlderDay: Bool
     let canSelectNewerDay: Bool
@@ -533,6 +534,9 @@ private struct MovesMacCommands: Commands {
                 Button("Raw Location Fixes (.csv)…") { actions?.exportTimeline(.rawFixesCSV, .allDays) }
             }
             .disabled(actions?.canExportAllDays != true)
+
+            Button("Export Full Database…") { actions?.exportDatabase() }
+                .disabled(actions == nil)
         }
 
         CommandGroup(after: .help) {
@@ -1533,6 +1537,7 @@ private struct MovesMacBrowser: View {
     @State private var importConfiguration = RouteFileImportConfiguration()
     @State private var isExporting = false
     @State private var exportDocument: MacTimelineExportDocument?
+    @State private var isExportingDatabase = false
     @State private var exportContentType: UTType = .data
     @State private var exportFilename = "moves-export"
     @State private var exportMessage = ""
@@ -1724,6 +1729,7 @@ private struct MovesMacBrowser: View {
                 toggleInspector: toggleInspector,
                 exportTimeline: exportTimeline,
                 toggleDemoMode: { isDemoMode.toggle() },
+                exportDatabase: { isExportingDatabase = true },
                 canSelectToday: todayTimeline != nil,
                 canSelectOlderDay: canSelectOlderDay,
                 canSelectNewerDay: canSelectNewerDay,
@@ -1852,6 +1858,7 @@ private struct MovesMacBrowser: View {
             }
             isShowingExportMessage = true
         }
+        .modifier(TimelineDatabaseExportModifier(isRequested: $isExportingDatabase))
         .alert("Export", isPresented: $isShowingExportMessage) {
         } message: {
             Text(exportMessage)

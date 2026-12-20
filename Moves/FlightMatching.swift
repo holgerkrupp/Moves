@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import Security
 
 /// The identifier used by flight matching is deliberately independent of any
 /// provider's identifiers. A Move's UUID is stable for the lifetime of the
@@ -110,6 +111,8 @@ struct AirportRecord: Codable, Equatable, Hashable, Sendable, Identifiable {
     let municipality: String?
     let countryCode: String?
     let airportType: AirportType
+    /// Needed to ask a provider for flights in the airport's local time.
+    var timeZoneIdentifier: String? = nil
 
     var id: String { icaoCode }
 }
@@ -159,7 +162,7 @@ struct StaticAirportDatabase: AirportDatabase, Sendable {
 /// A deliberately small, versioned starter set. The database is replaceable so
 /// a fuller independently licensed airport dataset can be shipped later.
 enum BundledAirportDatabase {
-    static let version = "starter-1"
+    static let version = "starter-2"
 
     static func make() -> StaticAirportDatabase {
         StaticAirportDatabase(records: [
@@ -175,6 +178,31 @@ enum BundledAirportDatabase {
             airport("RKSI", "ICN", "Incheon International Airport", 37.4602, 126.4407, "Incheon", "KR"),
             airport("YSSY", "SYD", "Sydney Airport", -33.9399, 151.1753, "Sydney", "AU"),
             airport("YMML", "MEL", "Melbourne Airport", -37.6733, 144.8430, "Melbourne", "AU"),
+            airport("KSAN", "SAN", "San Diego International Airport", 32.7336, -117.1897, "San Diego", "US"),
+            airport("KLAX", "LAX", "Los Angeles International Airport", 33.9425, -118.4081, "Los Angeles", "US"),
+            airport("KORD", "ORD", "Chicago O'Hare International Airport", 41.9786, -87.9048, "Chicago", "US"),
+            airport("KATL", "ATL", "Atlanta Hartsfield-Jackson Airport", 33.6367, -84.4281, "Atlanta", "US"),
+            airport("KDFW", "DFW", "Dallas Fort Worth International Airport", 32.8968, -97.0380, "Dallas", "US"),
+            airport("KDEN", "DEN", "Denver International Airport", 39.8561, -104.6737, "Denver", "US"),
+            airport("KSEA", "SEA", "Seattle-Tacoma International Airport", 47.4490, -122.3093, "Seattle", "US"),
+            airport("KBOS", "BOS", "Boston Logan International Airport", 42.3643, -71.0052, "Boston", "US"),
+            airport("KEWR", "EWR", "Newark Liberty International Airport", 40.6925, -74.1687, "Newark", "US"),
+            airport("CYYZ", "YYZ", "Toronto Pearson International Airport", 43.6777, -79.6248, "Toronto", "CA"),
+            airport("EDDL", "DUS", "Düsseldorf Airport", 51.2895, 6.7668, "Düsseldorf", "DE"),
+            airport("EDDK", "CGN", "Cologne Bonn Airport", 50.8659, 7.1427, "Cologne", "DE"),
+            airport("EDDS", "STR", "Stuttgart Airport", 48.6899, 9.2220, "Stuttgart", "DE"),
+            airport("EDDV", "HAJ", "Hannover Airport", 52.4611, 9.6851, "Hannover", "DE"),
+            airport("EHAM", "AMS", "Amsterdam Schiphol Airport", 52.3105, 4.7683, "Amsterdam", "NL"),
+            airport("LSZH", "ZRH", "Zurich Airport", 47.4582, 8.5555, "Zurich", "CH"),
+            airport("LOWW", "VIE", "Vienna International Airport", 48.1103, 16.5697, "Vienna", "AT"),
+            airport("EKCH", "CPH", "Copenhagen Airport", 55.6180, 12.6508, "Copenhagen", "DK"),
+            airport("ESSA", "ARN", "Stockholm Arlanda Airport", 59.6498, 17.9238, "Stockholm", "SE"),
+            airport("LEMD", "MAD", "Madrid-Barajas Airport", 40.4983, -3.5676, "Madrid", "ES"),
+            airport("LEBL", "BCN", "Barcelona-El Prat Airport", 41.2974, 2.0833, "Barcelona", "ES"),
+            airport("LIRF", "FCO", "Rome Fiumicino Airport", 41.8003, 12.2389, "Rome", "IT"),
+            airport("LTFM", "IST", "Istanbul Airport", 41.2753, 28.7519, "Istanbul", "TR"),
+            airport("OMDB", "DXB", "Dubai International Airport", 25.2532, 55.3657, "Dubai", "AE"),
+            airport("WSSS", "SIN", "Singapore Changi Airport", 1.3644, 103.9915, "Singapore", "SG"),
         ])
     }
 
@@ -285,6 +313,14 @@ protocol HistoricalFlightProvider: Sendable {
         destination: AirportCandidate,
         around: DateInterval
     ) async throws -> [HistoricalFlightCandidate]
+
+    /// The provider's own airports near a flight's end, or `nil` to use the
+    /// bundled database.
+    func airports(near coordinate: FlightCoordinate) async throws -> [AirportCandidate]?
+}
+
+extension HistoricalFlightProvider {
+    func airports(near coordinate: FlightCoordinate) async throws -> [AirportCandidate]? { nil }
 }
 
 struct UnavailableHistoricalFlightProvider: HistoricalFlightProvider {
@@ -434,6 +470,8 @@ struct FlightMatchResponse: Codable, Equatable, Sendable {
     let airportResolution: FlightAirportResolution
     let matches: [FlightMatch]
     let providerUnavailable: Bool
+    /// Why the provider could not answer, when it said why.
+    var providerErrorMessage: String? = nil
 
     var bestMatch: FlightMatch? { matches.first }
     var hasAmbiguity: Bool {
@@ -462,16 +500,31 @@ actor FlightMatchingService {
         let cacheKey = Self.cacheKey(for: fingerprint)
         if let cached = cache[cacheKey] { return cached }
 
-        let resolution = FlightAirportResolver.resolve(fingerprint: fingerprint, database: database)
+        var resolution = FlightAirportResolver.resolve(fingerprint: fingerprint, database: database)
+        var providerErrorMessage: String?
+        do {
+            if let start = fingerprint.startCoordinate, let end = fingerprint.endCoordinate,
+               let origins = try await provider.airports(near: start),
+               let destinations = try await provider.airports(near: end) {
+                resolution = FlightAirportResolution(originCandidates: origins, destinationCandidates: destinations)
+            }
+        } catch {
+            return FlightMatchResponse(
+                fingerprint: fingerprint, airportResolution: resolution, matches: [],
+                providerUnavailable: true, providerErrorMessage: error.localizedDescription
+            )
+        }
         guard !resolution.originCandidates.isEmpty, !resolution.destinationCandidates.isEmpty else {
             let response = FlightMatchResponse(fingerprint: fingerprint, airportResolution: resolution, matches: [], providerUnavailable: false)
             cache[cacheKey] = response
             return response
         }
 
+        // The recorded start is at or before takeoff: the last fix on the ground
+        // or the first motion. Twelve hours is one request on every provider plan.
         let interval = DateInterval(
-            start: fingerprint.start.addingTimeInterval(-12 * 3_600),
-            end: fingerprint.end.addingTimeInterval(12 * 3_600)
+            start: fingerprint.start.addingTimeInterval(-3 * 3_600),
+            duration: 12 * 3_600
         )
         var candidates: [HistoricalFlightCandidate] = []
         var providerUnavailable = false
@@ -482,6 +535,7 @@ actor FlightMatchingService {
                     candidates += try await provider.flights(origin: origin, destination: destination, around: interval)
                 } catch {
                     providerUnavailable = true
+                    providerErrorMessage = error.localizedDescription
                 }
             }
         }
@@ -500,9 +554,10 @@ actor FlightMatchingService {
             fingerprint: fingerprint,
             airportResolution: resolution,
             matches: ranked,
-            providerUnavailable: providerUnavailable
+            providerUnavailable: providerUnavailable,
+            providerErrorMessage: providerErrorMessage
         )
-        cache[cacheKey] = response
+        if !providerUnavailable { cache[cacheKey] = response }
         return response
     }
 
@@ -675,5 +730,266 @@ extension MoveSegment {
         guard var metadata = flightMetadata, metadata.provenance == .providerSuggested else { return }
         metadata.isStale = true
         flightMetadata = metadata
+    }
+}
+
+// MARK: - AeroDataBox
+
+/// The one place that decides who may look flights up. Today anyone with their
+/// own provider key may; a purchase requirement would be checked here.
+enum FlightLookupAccess {
+    static var isAllowed: Bool { true }
+}
+
+/// Where the user's AeroDataBox key was issued. Each gateway has its own address
+/// and header.
+enum AeroDataBoxGateway: String, CaseIterable, Codable, Identifiable, Sendable {
+    case rapidAPI
+    case apiMarket
+    case direct
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .rapidAPI: "RapidAPI"
+        case .apiMarket: "API.Market"
+        case .direct: "AeroDataBox"
+        }
+    }
+
+    var signupURL: URL {
+        switch self {
+        case .rapidAPI: URL(string: "https://rapid.aerodatabox.com/")!
+        case .apiMarket: URL(string: "https://apimarket.aerodatabox.com/")!
+        case .direct: URL(string: "https://aerodatabox.com/pricing/")!
+        }
+    }
+
+    var baseURL: String {
+        switch self {
+        case .rapidAPI: "https://aerodatabox.p.rapidapi.com"
+        case .apiMarket: "https://prod.api.market/api/v1/aedbx/aerodatabox"
+        case .direct: "https://api.aerodatabox.com"
+        }
+    }
+
+    func headers(key: String) -> [String: String] {
+        switch self {
+        case .rapidAPI: ["X-RapidAPI-Key": key, "X-RapidAPI-Host": "aerodatabox.p.rapidapi.com"]
+        case .apiMarket: ["x-api-market-key": key]
+        case .direct: ["X-Api-Key": key]
+        }
+    }
+}
+
+struct AeroDataBoxCredentials: Codable, Equatable, Sendable {
+    var gateway: AeroDataBoxGateway
+    var key: String
+
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "de.holgerkrupp.Moves.aerodatabox",
+        kSecAttrAccount as String: "api-key",
+    ]
+
+    /// Kept in this device's Keychain only, never synced or exported.
+    static func load() -> AeroDataBoxCredentials? {
+        var request = query
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    @discardableResult
+    func save() -> Bool {
+        guard let data = try? JSONEncoder().encode(self) else { return false }
+        SecItemDelete(Self.query as CFDictionary)
+        var item = Self.query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func remove() {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+enum AeroDataBoxError: LocalizedError, Equatable {
+    case invalidKey
+    case limitReached
+    case rejected(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidKey: String(localized: "AeroDataBox did not accept your key. Check the key, the gateway and your plan in Settings → Integrations.")
+        case .limitReached: String(localized: "Your AeroDataBox plan has no requests left for now. Try again later.")
+        case .rejected(let status): String(localized: "AeroDataBox could not answer (\(status)). Your plan may not reach back to this date.")
+        }
+    }
+}
+
+/// Looks up past departures with the user's own key. One lookup is two airport
+/// searches and one departure list. Results are only stored on a flight the user
+/// confirms, which AeroDataBox's terms allow as the user's own record.
+actor AeroDataBoxProvider: HistoricalFlightProvider {
+    typealias Load = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    static let sourceIdentifier = "aerodatabox"
+    static let attributionURL = URL(string: "https://aerodatabox.com/")!
+
+    private let credentials: AeroDataBoxCredentials
+    private let load: Load
+    private let minimumRequestSpacing: Duration
+    private var lastRequest: ContinuousClock.Instant?
+
+    init(
+        credentials: AeroDataBoxCredentials,
+        minimumRequestSpacing: Duration = .milliseconds(1_100),
+        load: @escaping Load = { try await URLSession(configuration: .ephemeral).data(for: $0) }
+    ) {
+        self.credentials = credentials
+        self.minimumRequestSpacing = minimumRequestSpacing
+        self.load = load
+    }
+
+    private struct Airport: Decodable {
+        struct Location: Decodable { let lat: Double; let lon: Double }
+        let icao: String?
+        let iata: String?
+        let name: String
+        let municipalityName: String?
+        let countryCode: String?
+        let timeZone: String?
+        let location: Location?
+    }
+
+    private struct AirportSearch: Decodable { let items: [Airport]? }
+
+    private struct Time: Decodable { let utc: String }
+
+    private struct Movement: Decodable {
+        let airport: Airport?
+        let scheduledTime: Time?
+        let revisedTime: Time?
+        let runwayTime: Time?
+    }
+
+    private struct Flight: Decodable {
+        struct Airline: Decodable { let name: String; let iata: String?; let icao: String? }
+        struct Aircraft: Decodable { let reg: String?; let model: String? }
+        let departure: Movement?
+        let arrival: Movement?
+        let number: String
+        let callSign: String?
+        let airline: Airline?
+        let aircraft: Aircraft?
+    }
+
+    private struct Departures: Decodable { let departures: [Flight]? }
+
+    func airports(near coordinate: FlightCoordinate) async throws -> [AirportCandidate]? {
+        // About a kilometre is precise enough to find an airport.
+        let found: AirportSearch? = try await get("/airports/search/location", query: [
+            "lat": String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), coordinate.latitude),
+            "lon": String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), coordinate.longitude),
+            "radiusKm": "60", "limit": "5", "withFlightInfoOnly": "true",
+        ])
+        let candidates = (found?.items ?? []).compactMap { airport -> AirportCandidate? in
+            guard let icao = airport.icao, let location = airport.location else { return nil }
+            let position = FlightCoordinate(latitude: location.lat, longitude: location.lon)
+            return AirportCandidate(
+                airport: AirportRecord(
+                    icaoCode: icao, iataCode: airport.iata, name: airport.name, coordinate: position,
+                    municipality: airport.municipalityName, countryCode: airport.countryCode,
+                    airportType: .largeAirport, timeZoneIdentifier: airport.timeZone
+                ),
+                distanceMeters: position.distance(to: coordinate)
+            )
+        }
+        // Only the nearest: every further pair costs the user another request.
+        return Array(candidates.sorted { $0.distanceMeters < $1.distanceMeters }.prefix(1))
+    }
+
+    func flights(
+        origin: AirportCandidate,
+        destination: AirportCandidate,
+        around interval: DateInterval
+    ) async throws -> [HistoricalFlightCandidate] {
+        guard let timeZone = origin.airport.timeZoneIdentifier.flatMap(TimeZone.init(identifier:)) else {
+            throw HistoricalFlightProviderError.invalidRequest
+        }
+        let local = DateFormatter()
+        local.locale = Locale(identifier: "en_US_POSIX")
+        local.calendar = Calendar(identifier: .gregorian)
+        local.timeZone = timeZone
+        local.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        let path = "/flights/airports/Icao/\(origin.icaoCode)/"
+            + "\(local.string(from: interval.start))/\(local.string(from: interval.end))"
+        let result: Departures? = try await get(path, query: [
+            "direction": "Departure", "withLeg": "true", "withCancelled": "false",
+            "withCodeshared": "false", "withCargo": "false", "withPrivate": "false",
+        ])
+        return (result?.departures ?? []).compactMap { flight in
+            guard let arrival = flight.arrival, arrival.airport?.icao == destination.icaoCode else { return nil }
+            let scheduledDeparture = Self.date(flight.departure?.scheduledTime)
+            let number = flight.number.replacing(" ", with: "")
+            return HistoricalFlightCandidate(
+                id: "\(number)-\(flight.departure?.scheduledTime?.utc ?? "")",
+                airlineName: flight.airline?.name,
+                airlineIATA: flight.airline?.iata,
+                airlineICAO: flight.airline?.icao,
+                marketedFlightNumber: number,
+                callsign: flight.callSign,
+                origin: origin,
+                destination: destination,
+                scheduledDeparture: scheduledDeparture,
+                actualDeparture: Self.date(flight.departure?.runwayTime ?? flight.departure?.revisedTime),
+                scheduledArrival: Self.date(arrival.scheduledTime),
+                actualArrival: Self.date(arrival.runwayTime ?? arrival.revisedTime),
+                aircraftRegistration: flight.aircraft?.reg,
+                aircraftType: flight.aircraft?.model,
+                historicalTrack: [],
+                routeDistanceMeters: nil,
+                sourceIdentifier: Self.sourceIdentifier
+            )
+        }
+    }
+
+    /// AeroDataBox writes UTC as `2026-12-19 12:00Z`; accept ISO 8601 too.
+    private static func date(_ time: Time?) -> Date? {
+        guard let time else { return nil }
+        var text = time.utc.replacing(" ", with: "T")
+        if text.count == 17, text.hasSuffix("Z") { text = text.dropLast() + ":00Z" }
+        return ISO8601DateFormatter().date(from: text)
+    }
+
+    /// `nil` when the provider has nothing for the request.
+    private func get<Value: Decodable>(_ path: String, query: [String: String]) async throws -> Value? {
+        if let lastRequest {
+            try await Task.sleep(until: lastRequest.advanced(by: minimumRequestSpacing), clock: .continuous)
+        }
+        lastRequest = .now
+        guard var components = URLComponents(string: credentials.gateway.baseURL + path) else {
+            throw HistoricalFlightProviderError.invalidRequest
+        }
+        components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = components.url else { throw HistoricalFlightProviderError.invalidRequest }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        for (name, value) in credentials.gateway.headers(key: credentials.key) {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        let (data, response) = try await load(request)
+        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+        case 200: return try JSONDecoder().decode(Value.self, from: data)
+        case 204, 404: return nil
+        case 401, 403: throw AeroDataBoxError.invalidKey
+        case 429: throw AeroDataBoxError.limitReached
+        case let status: throw AeroDataBoxError.rejected(status)
+        }
     }
 }

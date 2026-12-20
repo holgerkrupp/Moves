@@ -112,8 +112,10 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "If a visit is still open when a later trip clearly starts there, Moves closes it at the start of that trip and shows it as an approximate stay. A departure reported later by the system replaces the estimate. Transport estimates weigh the recorded motion activity, so a few slow or stopped location fixes do not turn a bicycle ride into a walk.",
                     "A trip is not labelled as walking or running when accurate location fixes show sustained movement faster than a person on foot.",
                     "A walk of several minutes to or from a car or bicycle can appear as its own trip when motion history shows it and a location fix was recorded near the changeover.",
-                    "When only the speed suggests a train, Moves asks Apple Maps whether there is public transport near the start and end of the trip, which sends those two coordinates to Apple. If one end has none, the trip is shown as a drive. Offline or failed lookups change nothing.",
+                    "When only the speed suggests a train, Moves checks with Apple Maps, which sends the start and end of the trip to Apple. If your fixes follow the driving route, or one end has no public transport, the trip is shown as a drive. Offline or failed lookups change nothing.",
+                    "Two recorded fixes far apart that only an aircraft could connect mark a trip as a flight. Times and days use the device’s current time zone.",
                     "If you have set the same motorized transport mode by hand on at least two earlier trips between two places, and chose it more often than any other mode, new automatic trips between those places use it.",
+                    "On iPhone and iPad, a flight’s details can look up its flight number with your own AeroDataBox key, entered in Settings → Integrations. A search sends the approximate start and end of the flight and its departure time to AeroDataBox. Nothing is saved until you confirm a flight. Actual flight paths are not downloaded.",
                     "Appearance settings can show raw operating-system location fixes or reconstructed routes. Raw fixes are observations. Reconstructed routes can connect distinct captured fixes when no move exists; the path between sparse fixes is an estimate, not recorded GPS."
                 ]),
                 .init("Correcting a timeline", bullets: [
@@ -199,6 +201,10 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "When times overlap existing data, choose whether to keep existing data, skip dates that already have data, expand around existing ranges, or overwrite overlapping ranges.",
                     "Review the import queue to monitor progress and pause, resume, retry, or inspect failed work where available. Already committed files remain when a later file fails."
                 ]),
+                .init("Large files and Google Location History", bullets: [
+                    "Use “Largest file to import” in the import options to allow files larger than 100 MB. Very large GeoJSON files can run out of memory.",
+                    "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. Phone-exported Google Timeline files are not supported."
+                ]),
                 .init("Other route sources", paragraphs: [
                     "Health workout route import and automatic watch-folder imports are available on supported devices and configurations. Follow the permission and folder controls shown in Settings → Import."
                 ])
@@ -209,6 +215,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "From Export & Backup, export the selected day or all history in a supported format such as GPX, GeoJSON, or CSV.",
                     "Choose Raw Location Fixes (.csv) for captured OS observations, including fixes without moves. On iPhone and iPad use Settings → Export & Backup; on Mac use File → Export Selected Day or Export All History. The file includes original coordinates, UTC and Unix timestamps, accuracy, altitude, speed, source, and installation identifiers. Imported geometry, matched routes, and inferred connectors are excluded. Negative accuracy or speed means unavailable. This exports the fixes retained by Moves, not an unfiltered iOS location log. With motion access, iPhone exports also contain rows with the motion activity and confidence reported by iOS. iOS discards its history after about seven days, so Moves keeps a compact copy with your timeline, syncs it through iCloud, and uses it when you repair an older day. Deleting a day deletes its copy. History that iOS had already discarded cannot be recovered.",
                     "Individual places and moves may also offer export or sharing actions in their detail or context menus.",
+                    "Export Database (.zip), or File → Export Full Database on Mac, saves a copy of this device’s SQLite database with every record. It is not encrypted and cannot be imported back into Moves.",
                     "Available fields vary by format. Exported files can contain precise location and time data; choose a private destination and share them deliberately."
                 ]),
                 .init("Backup is separate from sync", paragraphs: [
