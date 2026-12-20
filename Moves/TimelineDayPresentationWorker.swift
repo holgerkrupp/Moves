@@ -356,8 +356,11 @@ actor TimelineDayPresentationWorker {
         let key = dayKey ?? DayTimeline.makeDayKey(for: recordedDayStart.addingTimeInterval(12 * 60 * 60))
         let fixes = try zoneFixes(around: recordedDayStart)
         let projected = TimelineDayProjection.window(dayKey: key, fixes: fixes.map(\.fix))
-        let dayStart = projected?.start ?? recordedDayStart
-        let dayEnd = projected?.end
+        // A fixed display zone moves the day's boundaries. The travel line
+        // below still describes the traveler's own day.
+        let shown = TimelineDisplayZone.window(dayKey: key) ?? projected
+        let dayStart = shown?.start ?? recordedDayStart
+        let dayEnd = shown?.end
             ?? Calendar.current.date(byAdding: .day, value: 1, to: recordedDayStart)
             ?? recordedDayStart.addingTimeInterval(24 * 60 * 60)
         let movePredicate = #Predicate<MoveSegment> { $0.startDate < dayEnd && $0.endDate >= dayStart }

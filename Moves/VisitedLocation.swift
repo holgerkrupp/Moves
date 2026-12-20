@@ -728,7 +728,33 @@ enum TimelineDayProjection {
     }
 }
 
+/// The optional fixed zone for showing days. Nil is automatic: every entry in
+/// the local time of where it happened.
+enum TimelineDisplayZone {
+    static let storageKey = "Moves.timelineDisplayTimeZone"
+
+    static var fixed: TimeZone? {
+        TimelineTimeZones.zone(UserDefaults.standard.string(forKey: storageKey))
+    }
+
+    /// Saved day presentations are only reusable for the same zone choice.
+    static var archiveIdentifier: String {
+        let device = Calendar.autoupdatingCurrent.timeZone.identifier
+        return fixed.map { "\(device)|\($0.identifier)" } ?? device
+    }
+
+    /// The calendar date in the fixed zone, when one is chosen.
+    static func window(dayKey: String, zone: TimeZone? = fixed) -> DateInterval? {
+        zone.flatMap { TimelineDayProjection.window(dayKey: dayKey, fixes: [TimelineZoneFix(since: .distantPast, zone: $0)]) }
+    }
+}
+
 enum TimelineTimeZones {
+    /// The zone in which to show a time recorded at a place.
+    static func displayZone(_ identifier: String?) -> TimeZone {
+        TimelineDisplayZone.fixed ?? zone(identifier) ?? .current
+    }
+
     static func zone(_ identifier: String?) -> TimeZone? {
         identifier.flatMap { TimeZone(identifier: $0) }
     }
@@ -3241,14 +3267,44 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
     /// Retain the preceding observation and visit for each installation so day
     /// boundaries do not silently discard an outgoing anchor.
+    /// The absolute time a recorded day's observations cover. A day is stored with
+    /// the midnight where it began, so after flying west its later fixes lie
+    /// more than 24 hours after `dayStart` and still belong to it.
+    private func evidenceInterval(of day: DayTimeline) throws -> DateInterval {
+        var start = day.dayStart
+        var end = Calendar.current.date(byAdding: .day, value: 1, to: start)
+            ?? start.addingTimeInterval(24 * 60 * 60)
+        let key: String? = day.dayKey
+        let lower = start.addingTimeInterval(-24 * 60 * 60), nominalStart = start
+        var earliest = FetchDescriptor<LocationSample>(
+            predicate: #Predicate {
+                $0.timestamp >= lower && $0.timestamp < nominalStart && $0.dayTimeline?.dayKey == key
+            },
+            sortBy: [SortDescriptor(\.timestamp)]
+        )
+        earliest.fetchLimit = 1
+        let upper = end.addingTimeInterval(24 * 60 * 60), nominalEnd = end
+        var latest = FetchDescriptor<LocationSample>(
+            predicate: #Predicate {
+                $0.timestamp >= nominalEnd && $0.timestamp < upper && $0.dayTimeline?.dayKey == key
+            },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        latest.fetchLimit = 1
+        if let sample = try modelContext.fetch(earliest).first { start = sample.timestamp }
+        // Callers use a half-open range.
+        if let sample = try modelContext.fetch(latest).first { end = sample.timestamp.addingTimeInterval(1) }
+        return DateInterval(start: start, end: end)
+    }
+
     func journeyEvidence(onDayWithKey dayKey: String) throws -> JourneyReconstructionEvidence {
         var dayQuery = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
         dayQuery.fetchLimit = 1
-        guard let day = try modelContext.fetch(dayQuery).first,
-              let end = Calendar.current.date(byAdding: .day, value: 1, to: day.dayStart) else {
+        guard let day = try modelContext.fetch(dayQuery).first else {
             return JourneyReconstructionEvidence(samples: [], visits: [])
         }
-        let start = day.dayStart
+        let span = try evidenceInterval(of: day)
+        let start = span.start, end = span.end
         let samplesQuery = FetchDescriptor<LocationSample>(
             predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end },
             sortBy: [SortDescriptor(\.timestamp)]
@@ -3870,9 +3926,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     func recoverRouteFromLocationFixes(onDayWithKey dayKey: String) throws -> Int {
         var dayDescriptor = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
         dayDescriptor.fetchLimit = 1
-        guard let day = try modelContext.fetch(dayDescriptor).first,
-              let end = Calendar.current.date(byAdding: .day, value: 1, to: day.dayStart) else { return 0 }
-        let start = day.dayStart
+        guard let day = try modelContext.fetch(dayDescriptor).first else { return 0 }
+        let span = try evidenceInterval(of: day)
+        let start = span.start, end = span.end
         var descriptor = FetchDescriptor<LocationSample>(
             predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end },
             sortBy: [SortDescriptor(\.timestamp)]

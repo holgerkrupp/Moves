@@ -1871,12 +1871,12 @@ private enum PlaceClock {
         time: Date.FormatStyle.TimeStyle
     ) -> String {
         var style = Date.FormatStyle(date: date, time: time)
-        style.timeZone = TimelineTimeZones.zone(place?.timeZoneIdentifier) ?? .current
+        style.timeZone = TimelineTimeZones.displayZone(place?.timeZoneIdentifier)
         return instant.formatted(style)
     }
 
     static func shortTime(_ instant: Date, at place: VisitPlace?) -> String {
-        let zone = TimelineTimeZones.zone(place?.timeZoneIdentifier) ?? .current
+        let zone = TimelineTimeZones.displayZone(place?.timeZoneIdentifier)
         let result = TimelineTimeZones.time(instant, in: zone)
         guard TimelineTimeZones.differs(zone, .current, at: instant) else { return result }
         return "\(result) \(TimelineTimeZones.label(zone, at: instant))"

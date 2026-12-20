@@ -120,6 +120,11 @@ search and exports still group by the recorded day.
 A question mark means Moves is not sure how you traveled. Tap Confirm, or
 Change to pick the right mode. Your choice is kept.
 
+Settings > Appearance > Time Zone chooses how days are shown. Automatic uses
+the local time of where you were. A fixed time zone, including UTC, shows all
+timeline times and day boundaries in that zone; the travel line with the day's
+length stays. The setting applies to the iOS timeline.
+
 ## Flight lookup
 
 On iPhone and iPad, **Find flight details…** on a flight can look up its flight

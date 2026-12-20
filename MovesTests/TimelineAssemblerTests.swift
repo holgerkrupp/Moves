@@ -4869,6 +4869,15 @@ final class TimelineDayPresentationWorkerTests: XCTestCase {
 
 @MainActor
 final class TimelineTimeZoneTests: XCTestCase {
+    func testFixedDisplayZoneUsesItsOwnCalendarDay() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let window = try XCTUnwrap(TimelineDisplayZone.window(dayKey: "2026-12-19", zone: zone))
+
+        XCTAssertEqual(window.start, ISO8601DateFormatter().date(from: "2026-12-19T00:00:00Z"))
+        XCTAssertEqual(window.duration, 24 * 60 * 60)
+        XCTAssertNil(TimelineDisplayZone.window(dayKey: "2026-12-19", zone: nil))
+    }
+
     private let munich = TimeZone(identifier: "Europe/Berlin")!
     private let sanDiego = TimeZone(identifier: "America/Los_Angeles")!
     private let tokyo = TimeZone(identifier: "Asia/Tokyo")!

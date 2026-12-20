@@ -1,6 +1,56 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Time Zone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeitzone"
+          }
+        }
+      }
+    },
+    "Show days in" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tage anzeigen in"
+          }
+        }
+      }
+    },
+    "Automatic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch"
+          }
+        }
+      }
+    },
+    "Automatic shows each entry in the local time of where you were. A fixed time zone shows all times and day boundaries in that zone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch zeigt jeden Eintrag in der Ortszeit deines Aufenthaltsorts. Eine feste Zeitzone zeigt alle Zeiten und Tagesgrenzen in dieser Zone."
+          }
+        }
+      }
+    },
+    "Settings > Appearance > Time Zone chooses how days are shown. Automatic uses the local time of where you were. A fixed time zone, including UTC, shows all timeline times and day boundaries in that zone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unter Einstellungen > Darstellung > Zeitzone legst du fest, wie Tage angezeigt werden. Automatisch verwendet die Ortszeit deines Aufenthaltsorts. Eine feste Zeitzone, auch UTC, zeigt alle Zeiten und Tagesgrenzen der Zeitleiste in dieser Zone."
+          }
+        }
+      }
+    },
     "" : {
       "localizations" : {
         "de" : {
@@ -64,16 +114,6 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "%@"
-          }
-        }
-      }
-    },
-    "%@ was skipped crossing the date line" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ wurde beim Überqueren der Datumsgrenze übersprungen"
           }
         }
       }
@@ -148,6 +188,16 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "%1$@ matching visits · %2$@, %3$@"
+          }
+        }
+      }
+    },
+    "%@ was skipped crossing the date line" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ wurde beim Überqueren der Datumsgrenze übersprungen"
           }
         }
       }
@@ -5954,6 +6004,16 @@
         }
       }
     },
+    "Only trips whose fixes lie on railway tracks are identified as train rides. Reconstruct from Recorded Fixes loads the tracks from OpenStreetMap: the area around a trip, or for a long one small areas around some of its positions. A trip that also follows the driving route from Apple Maps, which receives its start and end, is shown as a drive. A saved train label stays when the tracks cannot be loaded." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Als Zugfahrt werden nur Strecken erkannt, deren Standortpunkte auf Bahngleisen liegen. „Aus aufgezeichneten Positionsbestimmungen rekonstruieren“ lädt die Gleise von OpenStreetMap: die Umgebung einer Strecke oder bei langen Strecken kleine Bereiche um einige ihrer Positionen. Folgt eine Strecke außerdem der Autoroute von Apple Karten, das dafür Start und Ziel erhält, wird sie als Autofahrt angezeigt. Ein gespeicherter Zug bleibt erhalten, wenn die Gleise nicht geladen werden können."
+          }
+        }
+      }
+    },
     "Open %@ setup documentation" : {
       "localizations" : {
         "de" : {
@@ -7413,16 +7473,6 @@
         }
       }
     },
-    "Settings > Tracking > Check railway tracks automatically (off by default) compares newly recorded trips with OpenStreetMap railway tracks. The areas around those trips are sent to overpass-api.de; for a long trip these are small areas that roughly show its course. Timestamps and device identifiers are not sent." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Einstellungen > Tracking > Bahngleise automatisch prüfen (standardmäßig aus) vergleicht neu aufgezeichnete Fahrten mit Bahngleisen aus OpenStreetMap. Die Gebiete rund um diese Fahrten werden an overpass-api.de gesendet; bei langen Fahrten sind das kleine Gebiete, die den Verlauf grob erkennen lassen. Zeitstempel und Gerätekennungen werden nicht gesendet."
-          }
-        }
-      }
-    },
     "Settings → Export & Backup controls the daily backup option, format, and folder organization. Verify that a backup file was created before relying on it." : {
       "localizations" : {
         "de" : {
@@ -7435,6 +7485,16 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Settings → Export & Backup controls the daily backup option, format, and folder organization. Verify that a backup file was created before relying on it."
+          }
+        }
+      }
+    },
+    "Settings > Tracking > Check railway tracks automatically (off by default) compares newly recorded trips with OpenStreetMap railway tracks. The areas around those trips are sent to overpass-api.de; for a long trip these are small areas that roughly show its course. Timestamps and device identifiers are not sent." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einstellungen > Tracking > Bahngleise automatisch prüfen (standardmäßig aus) vergleicht neu aufgezeichnete Fahrten mit Bahngleisen aus OpenStreetMap. Die Gebiete rund um diese Fahrten werden an overpass-api.de gesendet; bei langen Fahrten sind das kleine Gebiete, die den Verlauf grob erkennen lassen. Zeitstempel und Gerätekennungen werden nicht gesendet."
           }
         }
       }
@@ -9013,6 +9073,7 @@
       }
     },
     "Two recorded fixes far apart that only an aircraft could connect mark a trip as a flight. Times and days use the device’s current time zone." : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -9496,16 +9557,6 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Wenn iOS zwei aufeinanderfolgende Besuche ohne Bewegung dazwischen meldet, erstellt Moves anhand der verfügbaren Standort- und Bewegungsdaten eine geschätzte Bewegung."
-          }
-        }
-      }
-    },
-    "Only trips whose fixes lie on railway tracks are identified as train rides. Reconstruct from Recorded Fixes loads the tracks from OpenStreetMap: the area around a trip, or for a long one small areas around some of its positions. A trip that also follows the driving route from Apple Maps, which receives its start and end, is shown as a drive. A saved train label stays when the tracks cannot be loaded." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Als Zugfahrt werden nur Strecken erkannt, deren Standortpunkte auf Bahngleisen liegen. „Aus aufgezeichneten Positionsbestimmungen rekonstruieren“ lädt die Gleise von OpenStreetMap: die Umgebung einer Strecke oder bei langen Strecken kleine Bereiche um einige ihrer Positionen. Folgt eine Strecke außerdem der Autoroute von Apple Karten, das dafür Start und Ziel erhält, wird sie als Autofahrt angezeigt. Ein gespeicherter Zug bleibt erhalten, wenn die Gleise nicht geladen werden können."
           }
         }
       }

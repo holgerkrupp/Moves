@@ -750,6 +750,7 @@ private struct SettingsAppearanceDetailView: View {
     @Binding var showsBigMarkers: Bool
     @Binding var controlsOnLeft: Bool
     @AppStorage(TrackingRouteDisplayMode.storageKey) private var routeDisplayMode: TrackingRouteDisplayMode = .reconstructed
+    @AppStorage(TimelineDisplayZone.storageKey) private var displayTimeZoneIdentifier = ""
 
     var body: some View {
         ScrollView {
@@ -780,6 +781,19 @@ private struct SettingsAppearanceDetailView: View {
                         .settingsHelpText()
                 }
 
+                SettingsCard(title: "Time Zone") {
+                    NavigationLink {
+                        TimelineTimeZonePicker()
+                    } label: {
+                        LabeledContent("Show days in") {
+                            Text(verbatim: displayTimeZoneIdentifier.isEmpty
+                                 ? String(localized: "Automatic") : displayTimeZoneIdentifier)
+                        }
+                    }
+                    Text("Automatic shows each entry in the local time of where you were. A fixed time zone shows all times and day boundaries in that zone.")
+                        .settingsHelpText()
+                }
+
                 AppIconPickerSection()
             }
             .padding(.horizontal, 14)
@@ -789,6 +803,53 @@ private struct SettingsAppearanceDetailView: View {
         .settingsDetailBackground()
         .navigationTitle("Appearance")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct TimelineTimeZonePicker: View {
+    @AppStorage(TimelineDisplayZone.storageKey) private var selection = ""
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+
+    private var identifiers: [String] {
+        let all = ["UTC"] + TimeZone.knownTimeZoneIdentifiers.filter { $0 != "UTC" && $0 != "GMT" }
+        guard !search.isEmpty else { return all }
+        return all.filter { $0.replacing("_", with: " ").localizedStandardContains(search) }
+    }
+
+    var body: some View {
+        List {
+            if search.isEmpty {
+                row("", title: String(localized: "Automatic"))
+            }
+            ForEach(identifiers, id: \.self) { identifier in
+                row(identifier, title: identifier.replacing("_", with: " "))
+            }
+        }
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always))
+        .navigationTitle("Time Zone")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func row(_ identifier: String, title: String) -> some View {
+        Button {
+            selection = identifier
+            dismiss()
+        } label: {
+            HStack {
+                Text(verbatim: title)
+                    .foregroundStyle(.primary)
+                Spacer()
+                if let zone = TimelineTimeZones.zone(identifier) {
+                    Text(verbatim: TimelineTimeZones.label(zone, at: .now))
+                        .foregroundStyle(.secondary)
+                }
+                if selection == identifier {
+                    Image(systemName: "checkmark")
+                }
+            }
+        }
+        .accessibilityAddTraits(selection == identifier ? .isSelected : [])
     }
 }
 

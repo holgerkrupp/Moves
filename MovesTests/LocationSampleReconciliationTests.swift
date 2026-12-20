@@ -172,6 +172,23 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), 0)
     }
 
+    /// Flying west makes a date longer than the 24 hours after the midnight
+    /// where it began. Those fixes must still be reconstructed.
+    func testEvidenceCoversFixesOwnedByADayLongerThanTwentyFourHours() throws {
+        let fixture = try makeFixture()
+        let samples = try fixture.repository.appendSamples(from: [
+            location(latitude: 48.35, longitude: 11.80, timestamp: fixture.start.addingTimeInterval(3600)),
+            location(latitude: 32.73, longitude: -117.19, timestamp: fixture.start.addingTimeInterval(30 * 3600)),
+        ], source: .significantChange)
+        let day = try XCTUnwrap(fixture.origin.dayTimeline)
+        samples.forEach { $0.dayTimeline = day }
+        try fixture.context.save()
+
+        let evidence = try fixture.repository.journeyEvidence(onDayWithKey: day.dayKey)
+
+        XCTAssertEqual(evidence.samples.map(\.timestamp), samples.map(\.timestamp))
+    }
+
     func testRecoveryGrowsWithNewFixesButPreservesManualEdits() throws {
         let fixture = try makeFixture()
         let start = Calendar.current.startOfDay(for: fixture.start)

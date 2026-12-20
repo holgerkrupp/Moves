@@ -96,6 +96,7 @@ struct DayTimelinePageContent: View {
     private static let provisionalPlaceNameResolver = CLGeocoderPlaceNameResolver()
 
     @AppStorage(TrackingRouteDisplayMode.storageKey) private var routeDisplayMode: TrackingRouteDisplayMode = .reconstructed
+    @AppStorage(TimelineDisplayZone.storageKey) private var displayTimeZoneIdentifier = ""
     @State private var provisionalSampleResolvedTitle: String?
     @State private var provisionalSampleResolvedKey: String?
     @State private var presentationCache: DayTimelinePresentationCache
@@ -572,6 +573,10 @@ struct DayTimelinePageContent: View {
                 }
                 presentationGeneration &+= 1
             }
+        }
+        .onChange(of: displayTimeZoneIdentifier) { _, _ in
+            TimelinePresentationCacheInvalidator.invalidateAll()
+            presentationGeneration &+= 1
         }
         .onChange(of: regularPlaceModels.map(RegularPlaceDefinitionDTO.init)) { _, _ in
             // Small definition-table changes (including sync) invalidate saved names,
@@ -2655,7 +2660,7 @@ private enum TimelinePresentationDiskStore {
         archive.scopeToken == scopeToken,
         archive.dayKey == dayKey,
         archive.rawMode == rawMode,
-        archive.timeZoneIdentifier == Calendar.autoupdatingCurrent.timeZone.identifier,
+        archive.timeZoneIdentifier == TimelineDisplayZone.archiveIdentifier,
         abs(archive.dayStart.timeIntervalSince(dayStart)) < 1 else {
             return nil
         }
@@ -2677,7 +2682,7 @@ private enum TimelinePresentationDiskStore {
             scopeToken: scopeToken,
             dayKey: dayKey,
             dayStart: dayStart,
-            timeZoneIdentifier: Calendar.autoupdatingCurrent.timeZone.identifier,
+            timeZoneIdentifier: TimelineDisplayZone.archiveIdentifier,
             rawMode: rawMode,
             rows: timeline.flatMap { $0.timelineRows.compactMap(LastKnownTimelineRow.init) }
                 ?? existing?.rows ?? [],
@@ -2730,7 +2735,7 @@ private enum TimelinePresentationDiskStore {
               archive.scopeToken == scopeToken,
               archive.dayKey == dayKey,
               archive.rawMode == rawMode,
-              archive.timeZoneIdentifier == Calendar.autoupdatingCurrent.timeZone.identifier,
+              archive.timeZoneIdentifier == TimelineDisplayZone.archiveIdentifier,
               abs(archive.dayStart.timeIntervalSince(dayStart)) < 1 else {
             return nil
         }
@@ -4905,9 +4910,11 @@ enum TimelineRowTimeZones {
     /// Rebuilds row texts with the local time of the place or leg of each row.
     static func apply(
         to rows: [TimelineEntryRow],
-        device: TimeZone = .current
+        device: TimeZone = .current,
+        fixed: TimeZone? = TimelineDisplayZone.fixed
     ) -> [TimelineEntryRow] {
         let known = rows.map { row -> (start: TimeZone?, end: TimeZone?) in
+            if let fixed { return (fixed, fixed) }
             switch row.entry {
             case .place(let place), .start(let place, _):
                 let zone = TimelineTimeZones.zone(place.timeZoneIdentifier)
