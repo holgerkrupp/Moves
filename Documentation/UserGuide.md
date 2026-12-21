@@ -179,7 +179,9 @@ of memory. A Google Takeout `Records.json` is recognised automatically, read
 piece by piece and imported month by month, so the limit does not apply to it.
 Fixes less accurate than 500 m are skipped and long stays become gaps between
 routes. A paused or interrupted import continues from the last finished month.
-Newer phone-exported Google Timeline files (`semanticSegments`) are not supported.
+A Timeline export from the Google Maps app on your phone (`Timeline.json`, a list of
+visits, activities and paths) is imported the same way. Newer Android exports
+(`semanticSegments`) are not supported.
 
 ## Full database export
 

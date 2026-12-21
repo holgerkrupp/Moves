@@ -475,6 +475,37 @@ final class GoogleHistoryAndDatabaseExportTests: XCTestCase {
         }()).isEmpty)
     }
 
+    func testGoogleMapsPhoneExportIsSortedAndImported() throws {
+        let json = """
+        [
+          {"endTime": "2020-03-01T09:00:00.000+01:00", "startTime": "2020-03-01T08:00:00.000+01:00",
+           "visit": {"hierarchyLevel": "0", "topCandidate": {"placeLocation": "geo:50.0000,10.0000"}}},
+          {"endTime": "2020-03-01T09:00:00.000+01:00", "startTime": "2020-03-01T08:00:00.000+01:00",
+           "visit": {"hierarchyLevel": "1", "topCandidate": {"placeLocation": "geo:51.0000,11.0000"}}},
+          {"endTime": "2020-03-01T08:30:00Z", "startTime": "2020-03-01T07:00:00Z",
+           "timelinePath": [{"point": "geo:50.1000,10.1000", "durationMinutesOffsetFromStartTime": "70"},
+                            {"point": "geo:50.2000,10.2000", "durationMinutesOffsetFromStartTime": "80"}]},
+          {"endTime": "2020-03-01T08:20:00.000+01:00", "startTime": "2020-03-01T08:10:00.000+01:00",
+           "activity": {"start": "geo:50.0500,10.0500", "end": "geo:50.0600,10.0600", "distanceMeters": "900",
+                        "topCandidate": {"type": "walking"}}}
+        ]
+        """
+        let url = directory.appendingPathComponent("Timeline.json")
+        try Data(json.utf8).write(to: url)
+        XCTAssertTrue(GoogleLocationHistoryConverter.recognizes(url))
+
+        let converter = try GoogleLocationHistoryConverter(url: url)
+        let chunk = try XCTUnwrap(try converter.nextChunk())
+        let gpx = String(decoding: chunk.gpx, as: UTF8.self)
+        XCTAssertEqual(chunk.name, "Google-2020-03-1.gpx")
+        // The coarser level 1 visit is ignored; the others are in time order.
+        XCTAssertFalse(gpx.contains("51.0"))
+        let times = gpx.components(separatedBy: "<time>").dropFirst().map { String($0.prefix(20)) }
+        XCTAssertEqual(times, times.sorted())
+        XCTAssertEqual(times.count, 6)
+        XCTAssertNil(try converter.nextChunk())
+    }
+
     func testTruncatedGoogleHistoryReportsAnError() throws {
         let url = directory.appendingPathComponent("Records.json")
         try Data("{\"locations\": [\(record(53.5, "2020-01-01T00:00:00Z")),{\"latitudeE7\":".utf8).write(to: url)

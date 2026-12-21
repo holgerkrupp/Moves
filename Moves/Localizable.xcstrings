@@ -528,12 +528,12 @@
         }
       }
     },
-    "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. Phone-exported Google Timeline files are not supported." : {
+    "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. A Timeline export from the Google Maps app on your phone (Timeline.json) is imported the same way. Newer Android exports (semanticSegments) are not supported." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Eine Records.json aus Google Takeout wird unabhängig von ihrer Größe stückweise gelesen und Monat für Monat importiert. Ein angehaltener oder unterbrochener Import wird nach dem letzten fertigen Monat fortgesetzt. Vom Telefon exportierte Google-Zeitachsen-Dateien werden nicht unterstützt."
+            "value" : "Eine Records.json aus Google Takeout wird unabhängig von ihrer Größe stückweise gelesen und Monat für Monat importiert. Ein angehaltener oder unterbrochener Import wird nach dem letzten fertigen Monat fortgesetzt. Ein Zeitachsen-Export aus der Google-Maps-App auf dem Telefon (Timeline.json) wird genauso importiert. Neuere Android-Exporte (semanticSegments) werden nicht unterstützt."
           }
         }
       }

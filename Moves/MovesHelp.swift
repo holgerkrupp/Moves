@@ -209,7 +209,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 ]),
                 .init("Large files and Google Location History", bullets: [
                     "Use “Largest file to import” in the import options to allow files larger than 100 MB. Very large GeoJSON files can run out of memory.",
-                    "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. Phone-exported Google Timeline files are not supported."
+                    "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. A Timeline export from the Google Maps app on your phone (Timeline.json) is imported the same way. Newer Android exports (semanticSegments) are not supported."
                 ]),
                 .init("Other route sources", paragraphs: [
                     "Health workout route import and automatic watch-folder imports are available on supported devices and configurations. Follow the permission and folder controls shown in Settings → Import."

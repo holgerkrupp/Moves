@@ -807,11 +807,26 @@ final class GoogleLocationHistoryConverter {
         defer { try? handle.close() }
         guard let head = try? handle.read(upToCount: 64 * 1024) else { return false }
         let text = String(decoding: head, as: UTF8.self)
-        return text.contains("\"locations\"") && text.contains("\"latitudeE7\"")
+        return (text.contains("\"locations\"") && text.contains("\"latitudeE7\""))
+            || isPhoneExport(text)
     }
+
+    /// The Timeline export of the Google Maps app: a top-level list of visits,
+    /// activities and timeline paths.
+    private static func isPhoneExport(_ text: String) -> Bool {
+        guard text.drop(while: { $0.isWhitespace }).first == "[", text.contains("\"startTime\"") else { return false }
+        return text.contains("\"timelinePath\"") || text.contains("\"activity\"") || text.contains("\"visit\"")
+    }
+
+    /// Phone exports are not in time order, so their points are collected and sorted first.
+    private var phonePoints: [(time: Date, latitude: Double, longitude: Double)]?
+    private var phoneIndex = 0
 
     init(url: URL) throws {
         handle = try FileHandle(forReadingFrom: url)
+        let head = String(decoding: (try? handle.read(upToCount: 64 * 1024)) ?? Data(), as: UTF8.self)
+        try handle.seek(toOffset: 0)
+        if Self.isPhoneExport(head) { phonePoints = try readPhoneExport() }
     }
 
     deinit { try? handle.close() }
@@ -870,6 +885,19 @@ final class GoogleLocationHistoryConverter {
     }
 
     private func nextPoint() throws -> Point? {
+        if let phonePoints {
+            guard phoneIndex < phonePoints.count else { return nil }
+            let entry = phonePoints[phoneIndex]
+            phoneIndex += 1
+            let time = dateFormatter.string(from: entry.time)
+            return Point(
+                location: CLLocation(
+                    coordinate: CLLocationCoordinate2D(latitude: entry.latitude, longitude: entry.longitude),
+                    altitude: 0, horizontalAccuracy: 0, verticalAccuracy: -1, timestamp: entry.time
+                ),
+                time: time, month: time.prefix(7), altitude: nil
+            )
+        }
         while let object = try nextObject() {
             let point: Point? = autoreleasepool {
                 guard let json = try? JSONSerialization.jsonObject(with: object) as? [String: Any],
@@ -901,6 +929,58 @@ final class GoogleLocationHistoryConverter {
             if let point { return point }
         }
         return nil
+    }
+
+    private func readPhoneExport() throws -> [(time: Date, latitude: Double, longitude: Double)] {
+        var points: [(time: Date, latitude: Double, longitude: Double)] = []
+        func date(_ value: Any?) -> Date? {
+            guard let text = value as? String else { return nil }
+            return fractionalDateFormatter.date(from: text) ?? dateFormatter.date(from: text)
+        }
+        func coordinate(_ value: Any?) -> (Double, Double)? {
+            // "geo:52.5,13.4", sometimes followed by ";u=…".
+            guard let text = value as? String, text.hasPrefix("geo:") else { return nil }
+            let parts = text.dropFirst(4).prefix(while: { $0 != ";" }).split(separator: ",")
+            guard parts.count >= 2, let latitude = Double(parts[0]), let longitude = Double(parts[1]),
+                  CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: latitude, longitude: longitude))
+            else { return nil }
+            return (latitude, longitude)
+        }
+        while let object = try nextObject() {
+            try Task.checkCancellation()
+            guard let json = try? JSONSerialization.jsonObject(with: object) as? [String: Any],
+                  let start = date(json["startTime"]) else { continue }
+            let end = date(json["endTime"])
+            if let activity = json["activity"] as? [String: Any] {
+                if let (latitude, longitude) = coordinate(activity["start"]) {
+                    points.append((start, latitude, longitude))
+                }
+                // Some activities claim to last many hours over a short distance.
+                let hours = end.map { $0.timeIntervalSince(start) / 3_600 } ?? 0
+                let distance = Double(activity["distanceMeters"] as? String ?? "") ?? 0
+                if let end, let (latitude, longitude) = coordinate(activity["end"]),
+                   !(hours > 1 && distance / (hours * 3_600) < 0.3) {
+                    points.append((end, latitude, longitude))
+                }
+            } else if let visit = json["visit"] as? [String: Any] {
+                // Level 0 is the visit itself; higher levels repeat it as a coarser place.
+                guard (visit["hierarchyLevel"] as? String ?? "0") == "0",
+                      let candidate = visit["topCandidate"] as? [String: Any],
+                      let (latitude, longitude) = coordinate(candidate["placeLocation"]) else { continue }
+                points.append((start, latitude, longitude))
+                if let end { points.append((end, latitude, longitude)) }
+            } else if let path = json["timelinePath"] as? [[String: Any]] {
+                for entry in path {
+                    guard let (latitude, longitude) = coordinate(entry["point"]) else { continue }
+                    let minutes = Double(entry["durationMinutesOffsetFromStartTime"] as? String ?? "") ?? 0
+                    points.append((start.addingTimeInterval(minutes * 60), latitude, longitude))
+                }
+            }
+        }
+        // Stable for equal times, so the same file always gives the same chunks.
+        return points.enumerated()
+            .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }
+            .map(\.element)
     }
 
     /// The bytes of the next object in the `locations` array.
