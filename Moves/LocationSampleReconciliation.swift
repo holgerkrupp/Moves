@@ -3,6 +3,7 @@ import CoreLocation
 import MapKit
 #if os(iOS)
 import AVFAudio
+import CoreMotion
 #endif
 
 enum JourneyWindowKind: Sendable, Equatable { case movement, stationary, unknown, unobserved }
@@ -1509,5 +1510,103 @@ private extension TransportModeProvenance {
         case .automatic:
             return false
         }
+    }
+}
+
+/// A stretch of walking, running or cycling that the phone's motion data
+/// recorded but that no location fix explains.
+struct MotionOnlyEpisode: Sendable, Equatable {
+    let start: Date
+    let end: Date
+    let mode: TransportMode
+    var distanceMeters: Double?
+    var stepCount: Int?
+}
+
+enum MotionOnlyWalks {
+    /// Pauses at a crossing do not end a walk.
+    static let maximumGap: TimeInterval = 5 * 60
+    static let minimumDistance: CLLocationDistance = 200
+    static let minimumDurationWithoutDistance: TimeInterval = 5 * 60
+
+    /// Candidate episodes from motion intervals, leaving out time that a
+    /// recorded move already explains.
+    static func candidates(
+        from intervals: [MotionActivityInterval], excluding covered: [DateInterval]
+    ) -> [MotionOnlyEpisode] {
+        let moving: Set<TransportMode> = [.walking, .running, .cycling]
+        let relevant = intervals
+            .filter { moving.contains($0.mode) && $0.confidence >= 2 && $0.endDate > $0.startDate }
+            .sorted { $0.startDate < $1.startDate }
+        var groups: [[MotionActivityInterval]] = []
+        for interval in relevant {
+            if let last = groups.last?.last, interval.startDate.timeIntervalSince(last.endDate) <= maximumGap {
+                groups[groups.count - 1].append(interval)
+            } else {
+                groups.append([interval])
+            }
+        }
+        return groups.compactMap { group in
+            guard let first = group.first, let end = group.map(\.endDate).max() else { return nil }
+            let episode = DateInterval(start: first.startDate, end: end)
+            guard !covered.contains(where: { $0.intersects(episode) }) else { return nil }
+            var seconds: [TransportMode: TimeInterval] = [:]
+            for interval in group { seconds[interval.mode, default: 0] += interval.endDate.timeIntervalSince(interval.startDate) }
+            guard let mode = seconds.max(by: { $0.value < $1.value })?.key else { return nil }
+            return MotionOnlyEpisode(start: first.startDate, end: end, mode: mode)
+        }
+    }
+
+    /// Short shuffles around a building are not worth a row.
+    static func isWorthShowing(_ episode: MotionOnlyEpisode) -> Bool {
+        if let distance = episode.distanceMeters { return distance >= minimumDistance }
+        return episode.end.timeIntervalSince(episode.start) >= minimumDurationWithoutDistance
+    }
+
+    /// Deterministic, so a row keeps its identity from one load to the next.
+    static func identifier(for start: Date) -> UUID {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        withUnsafeBytes(of: Int64(start.timeIntervalSince1970).bigEndian) { raw in
+            for index in 0..<8 { bytes[index] = raw[index] }
+        }
+        for (index, byte) in "motionwk".utf8.enumerated() { bytes[8 + index] = byte }
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    /// Motion-only moves for a day, from the motion history iOS still keeps
+    /// (about seven days). Nothing is stored.
+    @MainActor
+    static func moves(for snapshot: TimelineDaySnapshot, dayKey: String) async -> [TimelineMoveSnapshot] {
+        #if os(iOS)
+        guard CMMotionActivityManager.isActivityAvailable(),
+              CMMotionActivityManager.authorizationStatus() == .authorized,
+              let window = snapshot.window else { return [] }
+        let end = min(window.end, .now)
+        guard end > window.start else { return [] }
+        let intervals = await CoreMotionTransportClassifier().activityIntervals(from: window.start, to: end)
+        let covered = snapshot.moves.map { DateInterval(start: $0.startDate, end: max($0.endDate, $0.startDate)) }
+            .map { DateInterval(start: $0.start.addingTimeInterval(-120), end: $0.end.addingTimeInterval(120)) }
+        let pedometer = CMPedometer()
+        var result: [TimelineMoveSnapshot] = []
+        for var episode in candidates(from: intervals, excluding: covered) {
+            if CMPedometer.isDistanceAvailable() {
+                let data: CMPedometerData? = await withCheckedContinuation { continuation in
+                    pedometer.queryPedometerData(from: episode.start, to: episode.end) { data, _ in
+                        continuation.resume(returning: data)
+                    }
+                }
+                episode.distanceMeters = data?.distance?.doubleValue
+                episode.stepCount = data?.numberOfSteps.intValue
+            }
+            guard isWorthShowing(episode) else { continue }
+            result.append(TimelineMoveSnapshot(
+                motionOnly: episode, deviceIdentifier: DeviceIdentityStore.currentIdentifier, dayKey: dayKey
+            ))
+        }
+        return result
+        #else
+        return []
+        #endif
     }
 }

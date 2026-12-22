@@ -528,6 +528,16 @@
         }
       }
     },
+    "When iOS delivers no location at all during a walk, but motion history shows sustained walking, running or cycling (about 200 m or more), the timeline shows it as a trip marked “location unknown”, with the distance and steps from the pedometer. It has no route and cannot be opened or edited. iOS keeps motion history for about seven days." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn iOS während eines Spaziergangs gar keinen Standort liefert, die Bewegungsdaten aber anhaltendes Gehen, Laufen oder Radfahren zeigen (ab etwa 200 m), zeigt die Zeitleiste es als Fahrt mit dem Vermerk „Standort unbekannt“, mit Distanz und Schritten vom Schrittzähler. Sie hat keine Route und lässt sich weder öffnen noch bearbeiten. iOS behält Bewegungsdaten etwa sieben Tage."
+          }
+        }
+      }
+    },
     "A Google Takeout Records.json file is read piece by piece and imported month by month, whatever its size. A paused or interrupted import continues from the last finished month. A Timeline export from the Google Maps app on your phone (Timeline.json) is imported the same way. Newer Android exports (semanticSegments) are not supported." : {
       "localizations" : {
         "de" : {

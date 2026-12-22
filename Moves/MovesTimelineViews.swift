@@ -224,7 +224,8 @@ struct DayTimelinePageContent: View {
             return $0.startDate < $1.startDate
         }
 
-        if let firstMove = displayedMoves.min(by: { $0.timelineStartDate < $1.timelineStartDate }),
+        if let firstMove = displayedMoves.filter({ !$0.isMotionOnly })
+            .min(by: { $0.timelineStartDate < $1.timelineStartDate }),
            let startPlace = firstMove.startPlace {
             let hasDayStartPlaceAlready = candidatePlaces.contains(where: { $0.id == startPlace.id })
 
@@ -1023,6 +1024,9 @@ struct DayTimelinePageContent: View {
             }
             .buttonStyle(.plain)
 
+        case .move(let move) where move.isMotionOnly:
+            EmptyView()
+
         case .move(let move):
             NavigationLink {
                 TimelineMoveDetailByIDView(id: move.id)
@@ -1060,6 +1064,9 @@ struct DayTimelinePageContent: View {
                 )
             }
             .buttonStyle(.plain)
+
+        case .move(let segment) where segment.isMotionOnly:
+            StorylineRow(presentation: row.presentation, isFirst: isFirst, isLast: isLast)
 
         case .move(let segment):
             NavigationLink {
@@ -1965,7 +1972,7 @@ enum DayPresentationValueSourceCache {
                         TimelineDayPresentationWorker(modelContainer: modelContainer)
                     }
                     try Task.checkCancellation()
-                    return try await inBackground {
+                    var snapshot = try await inBackground {
                         try await worker.snapshot(
                             dayStart: dayStart,
                             dayKey: dayKey,
@@ -1974,6 +1981,9 @@ enum DayPresentationValueSourceCache {
                             includeRouteGeometry: includeRouteGeometry
                         )
                     }
+                    try Task.checkCancellation()
+                    snapshot.moves += await MotionOnlyWalks.moves(for: snapshot, dayKey: dayKey)
+                    return snapshot
                 }
             )
             inFlight[key] = flight
@@ -4777,14 +4787,15 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             clockText = timeString(from: timelineStartDate)
             let start = segment.startEndpointTitle
             let end = segment.endEndpointTitle
-            titleText = "\(start) to \(end)"
+            titleText = segment.isMotionOnly ? "\(segment.transportMode.title), location unknown" : "\(start) to \(end)"
 
             let duration = DurationFormatter.text(for: segment.timelineDuration)
             let distance = Measurement(value: max(segment.distanceMeters, 0), unit: UnitLength.meters)
                 .formatted(.measurement(width: .abbreviated, usage: .road))
             let modeTitle = segment.isTransportModeGuess == true && segment.transportMode != .unknown
                 ? "\(segment.transportMode.title)?" : segment.transportMode.title
-            var subtitleDetails = [modeTitle, duration, distance]
+            var subtitleDetails = [modeTitle, duration]
+            if !segment.isMotionOnly || segment.distanceMeters > 0 { subtitleDetails.append(distance) }
             if moveSources.contains(.healthWorkout) {
                 subtitleDetails.append("Apple Health")
             }
@@ -4797,7 +4808,9 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             if let stepCount = segment.stepCount, stepCount > 0 {
                 tertiaryDetails.append("\(stepCount.formatted(.number)) steps")
             }
-            if DurationFormatter.showsNonzeroMinutes(for: segment.timelineDuration) {
+            if segment.isMotionOnly { tertiaryDetails.append("From motion data, no location recorded") }
+            if DurationFormatter.showsNonzeroMinutes(for: segment.timelineDuration),
+               !segment.isMotionOnly || segment.distanceMeters > 0 {
                 let kilometersPerHour = max(segment.distanceMeters, 0) / segment.timelineDuration * 3.6
                 tertiaryDetails.append(MovesMeasurementFormatter.speed(kilometersPerHour: kilometersPerHour))
             }
@@ -4973,7 +4986,8 @@ enum TimelineEntry: Identifiable {
 
     var isDeletable: Bool {
         switch self {
-        case .place, .move, .sample, .rawFix: true
+        case .move(let move): !move.isMotionOnly
+        case .place, .sample, .rawFix: true
         case .liveRoute, .start: false
         }
     }

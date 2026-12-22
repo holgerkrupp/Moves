@@ -1469,6 +1469,48 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertLessThan(arcMidPoint.latitude, shadowMidLatitude)
     }
 
+    func testMotionOnlyWalksMergeShortPausesAndSkipRecordedMoves() {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        func interval(_ start: Double, _ minutes: Double, _ mode: TransportMode, confidence: Int = 3) -> MotionActivityInterval {
+            MotionActivityInterval(
+                startDate: base.addingTimeInterval(start * 60),
+                endDate: base.addingTimeInterval((start + minutes) * 60), mode: mode, confidence: confidence
+            )
+        }
+        let intervals = [
+            interval(0, 3, .walking), interval(3, 2, .stationary), interval(5, 4, .walking),   // one walk, 0–9 min
+            interval(60, 6, .cycling, confidence: 1),                                          // too uncertain
+            interval(120, 5, .walking),                                                        // covered by a move
+            interval(200, 4, .running), interval(204, 1, .walking),                            // mostly running
+        ]
+        let covered = [DateInterval(start: base.addingTimeInterval(118 * 60), end: base.addingTimeInterval(126 * 60))]
+        let episodes = MotionOnlyWalks.candidates(from: intervals, excluding: covered)
+
+        XCTAssertEqual(episodes.map(\.mode), [.walking, .running])
+        XCTAssertEqual(episodes[0].start, base)
+        XCTAssertEqual(episodes[0].end, base.addingTimeInterval(9 * 60))
+    }
+
+    func testMotionOnlyWalkNeedsDistanceOrTimeAndRowsCannotBeOpened() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var short = MotionOnlyEpisode(start: start, end: start.addingTimeInterval(240), mode: .walking)
+        XCTAssertFalse(MotionOnlyWalks.isWorthShowing(short))
+        short.distanceMeters = 80
+        XCTAssertFalse(MotionOnlyWalks.isWorthShowing(short))
+        short.distanceMeters = 900
+        XCTAssertTrue(MotionOnlyWalks.isWorthShowing(short))
+        let longWithoutDistance = MotionOnlyEpisode(start: start, end: start.addingTimeInterval(600), mode: .walking)
+        XCTAssertTrue(MotionOnlyWalks.isWorthShowing(longWithoutDistance))
+
+        let snapshot = TimelineMoveSnapshot(motionOnly: short, deviceIdentifier: "phone", dayKey: "2026-12-21")
+        XCTAssertTrue(snapshot.isMotionOnly)
+        XCTAssertEqual(snapshot.id, MotionOnlyWalks.identifier(for: start))
+        let entry = TimelineEntry.move(snapshot)
+        XCTAssertFalse(entry.isDeletable)
+        let row = TimelineRowPresentation(entry: entry)
+        XCTAssertEqual(row.titleText, "Walking, location unknown")
+    }
+
     func testSparseFlightIsDrawnAsArcOverItsShadow() {
         let route = RenderedRoute(
             id: "sparse-flight",

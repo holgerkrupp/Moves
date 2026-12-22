@@ -150,6 +150,14 @@ timeline store. Repairing an older day, or a day recorded on another device,
 uses that copy. Deleting a day deletes it. Without motion permission nothing is
 kept, and already discarded history cannot be recovered.
 
+### Walks without a location
+
+When iOS delivers no location fix during a walk, run or bike ride, the timeline
+still shows it if motion history and the pedometer recorded at least about
+200 m: a trip marked "location unknown" with its time, distance and steps. It
+has no route and cannot be opened, edited or deleted, because it is only read
+from the live motion history (about seven days) and nothing is stored.
+
 ## Raw location fix export
 
 **Raw Location Fixes (.csv)** exports retained OS `LocationSample` observations,

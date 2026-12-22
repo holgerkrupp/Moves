@@ -157,6 +157,11 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     var isTransportModeGuess: Bool? = nil
     var startAirportName: String? = nil
     var endAirportName: String? = nil
+    /// Walking the phone's motion data saw but no location explains. Not a stored
+    /// move, so it has no route and no details to open.
+    var isMotionOnlyEpisode: Bool? = nil
+
+    var isMotionOnly: Bool { isMotionOnlyEpisode == true }
 
     var transportMode: TransportMode {
         TransportMode(rawValue: transportModeRawValue) ?? .unknown
@@ -196,6 +201,31 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
 
     var timelineDuration: TimeInterval {
         max(endDate.timeIntervalSince(timelineStartDate), 0)
+    }
+
+    init(motionOnly episode: MotionOnlyEpisode, deviceIdentifier: String, dayKey: String?) {
+        let id = MotionOnlyWalks.identifier(for: episode.start)
+        self.id = id
+        self.deviceIdentifier = deviceIdentifier
+        startDate = episode.start
+        endDate = episode.end
+        timelineStartDate = episode.start
+        transportModeRawValue = episode.mode.rawValue
+        distanceMeters = episode.distanceMeters ?? 0
+        stepCount = episode.stepCount
+        comment = nil
+        isExcludedFromConnectionStatistics = true
+        usesImportedRoute = false
+        usesHealthWorkoutRoute = false
+        usesRouteTracking = false
+        startPlace = nil
+        endPlace = nil
+        manualRouteCoordinates = nil
+        cachedRouteCoordinates = nil
+        rawRouteCoordinates = []
+        routeCacheSignature = "motion-only|\(id.uuidString)"
+        self.dayKey = dayKey
+        isMotionOnlyEpisode = true
     }
 
     init(
@@ -337,7 +367,7 @@ enum TimelineRouteGeometryPreparer {
 
 struct TimelineDaySnapshot: Sendable {
     let places: [TimelinePlaceSnapshot]
-    let moves: [TimelineMoveSnapshot]
+    var moves: [TimelineMoveSnapshot]
     let samples: [TimelineSampleSnapshot]
     let sourcesByMoveID: [UUID: UInt8]
     let importedMoveIDs: Set<UUID>
