@@ -567,9 +567,13 @@ final class TimelineDayWindowStore: ObservableObject {
         return days.first(where: \.hasRecordedActivity) ?? days.first
     }
 
+    func refreshToday() {
+        if let modelContext { hydrateToday(using: modelContext) }
+    }
+
     /// Replaces every held day after duplicates were merged, because merged copies are deleted.
     func reloadAfterMerge(dayKey: String?) async {
-        if let modelContext { hydrateToday(using: modelContext) }
+        refreshToday()
         if let dayKey, await loadDayKeyInBackground(dayKey) { return }
         await reloadLatestInBackground()
     }
@@ -959,21 +963,17 @@ struct ContentView: View {
                 return
             }
             importedRouteDataSummary.setProcessingEnabled(true)
-            let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
-            guard !lastForegroundDayKey.isEmpty else { return }
-            if lastForegroundDayKey == todayKey {
-                if selectedDayKey == todayKey {
-                    captureManager.requestLocationFixForTodayTimeline()
-                }
-                return
+            if !showNewDayIfNeeded(), !selectedDayKey.isEmpty, selectedDayKey == lastForegroundDayKey {
+                captureManager.requestLocationFixForTodayTimeline()
             }
-            ensureCurrentDayExists()
-            if selectedDayKey == lastForegroundDayKey {
-                openCurrentDay(checkTodayExists: false)
-            } else if !timelineWindow.selectLoadedDay(dayKey: todayKey) {
-                timelineWindow.reloadLatest()
+        }
+        .task {
+            // Midnight, or a time zone change, while the app stays open.
+            for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged) {
+                guard !Task.isCancelled else { return }
+                // `scenePhase` would keep the value it had when this task started.
+                if UIApplication.shared.applicationState == .active { showNewDayIfNeeded() }
             }
-            lastForegroundDayKey = todayKey
         }
         .onOpenURL(perform: handleDeepLink)
         .dropDestination(for: RouteFileDropItem.self) { items, _ in
@@ -1587,6 +1587,23 @@ struct ContentView: View {
             print("Failed to create day timelines: \(error.localizedDescription)")
         }
         #endif
+    }
+
+    /// Adds today once the date has changed, and moves there if yesterday was open as "today".
+    @discardableResult
+    private func showNewDayIfNeeded() -> Bool {
+        let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
+        guard !lastForegroundDayKey.isEmpty, lastForegroundDayKey != todayKey else { return false }
+        ensureCurrentDayExists()
+        timelineWindow.refreshToday()
+        if selectedDayKey == lastForegroundDayKey {
+            openCurrentDay(checkTodayExists: false)
+        } else {
+            // The day being viewed stays open; today becomes reachable from it.
+            timelineWindow.reloadPreserving(dayKey: selectedDayKey)
+        }
+        lastForegroundDayKey = todayKey
+        return true
     }
 
     private func repairDuplicateDayTimelinesIfNeeded() async {
