@@ -1332,7 +1332,7 @@ final class RouteFileImporter: ObservableObject {
         state = .running
         importProgress = 0
         importPhase = "Preparing files"
-        importTask?.cancel()
+        shouldPause = false
         let initialJob = ImportJobRecord(
             displayName: urls.count == 1 ? urls[0].lastPathComponent : "Route file import",
             source: ImportJobSourceMetadata(
@@ -1345,7 +1345,7 @@ final class RouteFileImporter: ObservableObject {
             phase: .acquiring
         )
         activeJobID = try? importCoordinator.enqueue(initialJob)
-        importTask = Task { [weak self] in
+        replaceImportTask { [weak self] in
             guard let self else { return }
             do {
                 let mustStageArchive = urls.contains {
@@ -1377,6 +1377,8 @@ final class RouteFileImporter: ObservableObject {
                     resetStaging: true
                 )
             } catch is CancellationError {
+            } catch _ where Task.isCancelled {
+                // Stopping removes the staged files, so later file errors are expected.
             } catch {
                 self.state = .failed
                 self.lastErrorMessage = error.localizedDescription
@@ -1425,11 +1427,10 @@ final class RouteFileImporter: ObservableObject {
     func resume() {
         guard !isImporting, let persisted = RouteFileImportStore.state else { return }
         activeJobID = persisted.jobID
-        importTask?.cancel()
         shouldPause = false
         state = .running
         if persisted.discoveryComplete == false, let roots = persisted.sourceRoots, !roots.isEmpty {
-            importTask = Task { [weak self] in
+            replaceImportTask { [weak self] in
                 try? await self?.streamSources(
                     urls: roots.map { Self.resumableSource(path: $0, accessRoots: persisted.accessRoots ?? []) },
                     stageFiles: persisted.filesAreStaged ?? true,
@@ -1441,7 +1442,20 @@ final class RouteFileImporter: ObservableObject {
                 state = persisted.state
                 return
             }
-            importTask = Task { [weak self] in await self?.runPersistedImport() }
+            replaceImportTask { [weak self] in await self?.runPersistedImport() }
+        }
+    }
+
+    /// Runs one import at a time: a stopped import finishes unwinding before the next one
+    /// touches the staging folder. Whoever cancels the task has already set the new state,
+    /// so a cancelled import must not write its own.
+    private func replaceImportTask(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = importTask
+        previous?.cancel()
+        importTask = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await operation()
         }
     }
 
@@ -1511,12 +1525,13 @@ final class RouteFileImporter: ObservableObject {
         let staging = RouteFileImportStore.stagingDirectory
         let configuration = RouteImportAcquisitionConfiguration()
         let acquirer = RouteImportAcquirer(stagingDirectory: staging, configuration: configuration)
-        let summary = try await Task.detached(priority: .utility) { [weak self] in
+        let summary = try await inBackground(priority: .utility) { [weak self] in
             try await acquirer.process(urls: urls, stageFiles: stageFiles) { item in
                 guard let self else { throw CancellationError() }
                 return try await self.acceptAcquiredFile(item)
             }
-        }.value
+        }
+        try Task.checkCancellation()
 
         guard summary.discoveredFileCount > 0 else { throw RouteFileImportError.noFiles }
         guard var persisted = RouteFileImportStore.state else { return }
@@ -1539,8 +1554,9 @@ final class RouteFileImporter: ObservableObject {
     private func acceptAcquiredFile(
         _ item: RouteImportAcquiredFile
     ) async throws -> RouteImportAcquisitionDisposition {
+        try Task.checkCancellation()
         guard var persisted = RouteFileImportStore.state else {
-            return .retainStagedFile
+            throw CancellationError()
         }
         // Stop discovering as soon as the user pauses, so a large source waits too.
         if shouldPause {
@@ -1582,8 +1598,8 @@ final class RouteFileImporter: ObservableObject {
         }
 
         await runPersistedImport()
+        try Task.checkCancellation()
         guard let latest = RouteFileImportStore.state else {
-            // Cancelled: staging is gone, so stop reading the source.
             throw CancellationError()
         }
         if latest.state == .paused || latest.state == .failed {
@@ -1619,7 +1635,6 @@ final class RouteFileImporter: ObservableObject {
 
     func cancel() {
         importTask?.cancel()
-        importTask = nil
         if let persisted = RouteFileImportStore.state {
             retainFailureReport(for: persisted)
         }
@@ -1651,6 +1666,7 @@ final class RouteFileImporter: ObservableObject {
                 try Task.checkCancellation()
                 if shouldPause { throw RouteFileImportError.paused }
                 await Task.yield()
+                try Task.checkCancellation()
                 let sourceURL = URL(fileURLWithPath: persisted.files[persisted.nextIndex])
                 let sourceIdentifier = persisted.fileSourceIdentifiers?[safe: persisted.nextIndex] ?? sourceURL.path
                 let originalFileName = (persisted.filesAreStaged ?? true)
@@ -1685,6 +1701,7 @@ final class RouteFileImporter: ObservableObject {
                     let hashed = try await Task.detached(priority: .utility) {
                         try RouteImportFingerprinting.hash(file: workingFile.url)
                     }.value
+                    try Task.checkCancellation()
                     fingerprint = ImportFingerprintRecord(
                         digest: hashed.digest,
                         byteCount: hashed.byteCount,
@@ -1761,6 +1778,7 @@ final class RouteFileImporter: ObservableObject {
                             }
                         )
                     }
+                    try Task.checkCancellation()
                     persisted.routeCount += result.routeCount
                     persisted.sampleCount += result.sampleCount
                     dirtyAggregatePeriodKeys.formUnion(result.dirtyAggregatePeriodKeys)
@@ -1821,6 +1839,8 @@ final class RouteFileImporter: ObservableObject {
                 await ShareMapAggregateBuilder.refreshDirty(in: modelContainer)
                 #endif
             }
+        } catch _ where Task.isCancelled {
+            // Stopped or restarted: the persisted state no longer belongs to this run.
         } catch let error where error is RouteFileImportWorker.WorkerError
             || (error as? RouteFileImportError) == .paused {
             persisted.state = .paused

@@ -1,0 +1,115 @@
+import CoreLocation
+import SwiftData
+import XCTest
+@testable import Moves
+
+/// Runs the whole importer against generated files. iOS only: the importer keeps its state in
+/// fixed locations, which on a Mac would be the developer's own import queue.
+@MainActor
+final class RouteFileImporterTests: XCTestCase {
+    private var directory: URL!
+    private let stateKey = "Moves.routeFileImport.state"
+
+    override func setUp() async throws {
+        resetImportState()
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        resetImportState()
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    func testStoppingAnImportEndsItAndForgetsTheJob() async throws {
+        let container = try makeContainer()
+        let importer = makeImporter(container)
+        importer.start(urls: try makeFiles(40), configuration: .init())
+        try await wait { try self.moveCount(container) >= 3 }
+
+        importer.cancel()
+        let atCancel = try moveCount(container)
+        try await Task.sleep(for: .seconds(3))
+
+        XCTAssertLessThanOrEqual(try moveCount(container), atCancel + 1)
+        XCTAssertEqual(importer.state, .idle)
+        XCTAssertFalse(hasStoredState)
+        XCTAssertNil(importer.lastErrorMessage)
+
+        // A new import must not be disturbed by the one that was stopped.
+        importer.start(urls: try makeFiles(2, year: 2017), configuration: .init())
+        await importer.resumeAndWait()
+        XCTAssertEqual(importer.state, .completed)
+        XCTAssertEqual(importer.lastReport?.fileCount, 2)
+    }
+
+    // MARK: - Helpers
+
+    private var hasStoredState: Bool { UserDefaults.standard.data(forKey: stateKey) != nil }
+
+    private func resetImportState() {
+        for key in [stateKey, "Moves.routeFileImport.failedImports"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Moves")
+        for name in ["ImportQueue.json", "ImportRecovery.json", "ImportFingerprints.json", "RouteImport"] {
+            try? FileManager.default.removeItem(at: base.appendingPathComponent(name))
+        }
+    }
+
+    private func makeContainer() throws -> ModelContainer {
+        try MovesTimelineStore.makeApplicationContainer(isStoredInMemoryOnly: true)
+    }
+
+    private func makeImporter(_ container: ModelContainer) -> RouteFileImporter {
+        RouteFileImporter(modelContext: ModelContext(container))
+    }
+
+    private func moveCount(_ container: ModelContainer) throws -> Int {
+        try ModelContext(container).fetchCount(FetchDescriptor<MoveSegment>())
+    }
+
+    private func wait(
+        seconds: Double = 30, _ condition: @MainActor () throws -> Bool,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(seconds)
+        while try !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out", file: file, line: line)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private func date(_ year: Int) -> Date {
+        ISO8601DateFormatter().date(from: "\(year)-01-01T10:00:00Z")!
+    }
+
+    /// One file per day, each with a single route.
+    private func makeFiles(_ count: Int, year: Int = 2015) throws -> [URL] {
+        try (0..<count).map { index in
+            let start = date(year).addingTimeInterval(Double(index) * 86_400)
+            return try write(track(start, latitude: 40 + Double(index % 50) * 0.1),
+                             to: String(format: "%d-%05d.gpx", year, index))
+        }
+    }
+
+    private func write(_ tracks: String, to name: String) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try Data("<?xml version=\"1.0\"?><gpx version=\"1.1\" creator=\"t\">\(tracks)</gpx>".utf8).write(to: url)
+        return url
+    }
+
+    private func track(_ start: Date, latitude: Double) -> String {
+        let formatter = ISO8601DateFormatter()
+        let points = (0..<20).map { index in
+            "<trkpt lat=\"\(latitude + Double(index) * 0.001)\" lon=\"8.0\"><time>"
+                + formatter.string(from: start.addingTimeInterval(Double(index) * 30)) + "</time></trkpt>"
+        }
+        return "<trk><trkseg>\(points.joined())</trkseg></trk>"
+    }
+}
