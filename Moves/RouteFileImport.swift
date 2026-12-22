@@ -1097,6 +1097,8 @@ private struct PersistedRouteFileImport: Codable {
     var fileSourceIdentifiers: [String]? = nil
     var sourceRoots: [String]? = nil
     var discoveryComplete: Bool? = true
+    /// Days this import created, which "skip existing dates" must not mistake for older data.
+    var importedDayKeys: [String]? = nil
     var state: RouteFileImportState
     var updatedAt: Date
 
@@ -1768,10 +1770,12 @@ final class RouteFileImporter: ObservableObject {
                     persisted.failedFileCount = (persisted.failedFileCount ?? 0) + 1
                 } else if let parsedDTOs {
                     let configuration = persisted.configuration
+                    let importedDayKeys = Set(persisted.importedDayKeys ?? [])
                     let result = try await inBackground(priority: .utility) { [weak self] in
                         try await worker.importTracks(
                             parsedDTOs,
                             configuration: configuration,
+                            importedDayKeys: importedDayKeys,
                             shouldPause: {
                                 guard let self else { return true }
                                 return await MainActor.run { self.shouldPause }
@@ -1782,6 +1786,9 @@ final class RouteFileImporter: ObservableObject {
                     persisted.routeCount += result.routeCount
                     persisted.sampleCount += result.sampleCount
                     dirtyAggregatePeriodKeys.formUnion(result.dirtyAggregatePeriodKeys)
+                    if configuration.existingDataPolicy == .skipDate {
+                        persisted.importedDayKeys = importedDayKeys.union(result.importedDayKeys).sorted()
+                    }
                     didImportSuccessfully = true
                 }
                 completeCurrentFile(&persisted)

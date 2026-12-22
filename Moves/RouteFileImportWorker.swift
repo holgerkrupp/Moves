@@ -9,6 +9,7 @@ actor RouteFileImportWorker {
         var routeCount = 0
         var sampleCount = 0
         var dirtyAggregatePeriodKeys = Set<String>()
+        var importedDayKeys = Set<String>()
     }
 
     enum WorkerError: Error, Sendable {
@@ -22,6 +23,7 @@ actor RouteFileImportWorker {
     func importTracks(
         _ tracks: [RouteTrackDTO],
         configuration: RouteFileImportConfiguration,
+        importedDayKeys: Set<String> = [],
         shouldPause: @Sendable @escaping () async -> Bool
     ) async throws -> Result {
         UserDefaults.standard.set(true, forKey: "Moves.routeImport.isActive")
@@ -39,9 +41,11 @@ actor RouteFileImportWorker {
 
         for track in importedTracks where track.locations.count >= 2 {
             try await checkpoint(shouldPause)
-            changedDayKeys.formUnion(track.locations.map { DayTimeline.makeDayKey(for: $0.timestamp) })
+            let trackDayKeys = Set(track.locations.map { DayTimeline.makeDayKey(for: $0.timestamp) })
+            changedDayKeys.formUnion(trackDayKeys)
             if configuration.existingDataPolicy == .skipDate,
-               try hasExistingData(for: track.locations) {
+               try hasExistingData(for: track.locations,
+                                   ignoring: importedDayKeys.union(result.importedDayKeys)) {
                 previousImportedMove = nil
                 continue
             }
@@ -76,6 +80,7 @@ actor RouteFileImportWorker {
                 if let move {
                     result.routeCount += 1
                     result.sampleCount += chunk.count
+                    result.importedDayKeys.formUnion(trackDayKeys)
                     result.dirtyAggregatePeriodKeys.formUnion(
                         aggregatePeriodKeys(for: chunk.map(\.timestamp))
                     )
@@ -178,7 +183,7 @@ actor RouteFileImportWorker {
         })
     }
 
-    private func hasExistingData(for locations: [CLLocation]) throws -> Bool {
+    private func hasExistingData(for locations: [CLLocation], ignoring importedDayKeys: Set<String>) throws -> Bool {
         guard let start = locations.map(\.timestamp).min(),
               let end = locations.map(\.timestamp).max() else { return false }
         let dayStart = Calendar.current.startOfDay(for: start)
@@ -190,7 +195,9 @@ actor RouteFileImportWorker {
         // window. SwiftData cannot currently express `hasRecordedActivity` because it
         // is derived from optional relationship storage, so only the bounded candidates
         // are inspected in memory.
-        return try modelContext.fetch(FetchDescriptor(predicate: predicate)).contains(where: { $0.hasRecordedActivity })
+        return try modelContext.fetch(FetchDescriptor(predicate: predicate)).contains {
+            !importedDayKeys.contains($0.dayKey) && $0.hasRecordedActivity
+        }
     }
 
     private func expandedImportChunks(for locations: [CLLocation]) throws -> [[CLLocation]] {

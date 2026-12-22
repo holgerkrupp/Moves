@@ -44,6 +44,26 @@ final class RouteFileImporterTests: XCTestCase {
         XCTAssertEqual(importer.lastReport?.fileCount, 2)
     }
 
+    func testSkipExistingDatesKeepsEveryNewTripButSkipsOlderDays() async throws {
+        let container = try makeContainer()
+        let importer = makeImporter(container)
+        let day = date(2016)
+        importer.start(urls: [try write(track(day, latitude: 40), to: "old.gpx")], configuration: .init())
+        await importer.resumeAndWait()
+
+        let newDay = day.addingTimeInterval(3 * 86_400)
+        let urls = [
+            try write(track(newDay, latitude: 41) + track(newDay.addingTimeInterval(3 * 3_600), latitude: 42), to: "a.gpx"),
+            try write(track(newDay.addingTimeInterval(6 * 3_600), latitude: 43), to: "b.gpx"),
+            try write(track(day.addingTimeInterval(3 * 3_600), latitude: 44), to: "c.gpx")
+        ]
+        importer.start(urls: urls, configuration: .init(existingDataPolicy: .skipDate))
+        await importer.resumeAndWait()
+
+        // One old trip, three new trips on the new day, and nothing added to the old day.
+        XCTAssertEqual(try moveCount(container), 4)
+    }
+
     // MARK: - Helpers
 
     private var hasStoredState: Bool { UserDefaults.standard.data(forKey: stateKey) != nil }
