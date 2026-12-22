@@ -420,6 +420,24 @@ final class ExplorationContinuationTests: XCTestCase {
         XCTAssertFalse(result.street)
     }
 
+    @MainActor
+    func testBackgroundWindowDrawsTheZoomLevelsItDeferred() async throws {
+        let fixture = try makeFixture(routeCount: 1)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        _ = try await ExplorationPreparation.runBackgroundWindow(in: fixture.container, rootURL: fixture.root,
+                                                                 maximumDuration: 60)
+        let hierarchy = ExplorationRenderHierarchy(rootURL: fixture.root)
+        let dirty = try await hierarchy.dirtyBlocks()
+        XCTAssertEqual(dirty, [])
+        let cache = ExplorationMergedCache(rootURL: fixture.root, shardStore: ExplorationShardFileStore(rootURL: fixture.root))
+        let shard = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: "day:\(fixture.day.dayKey)")
+        let block = try XCTUnwrap(shard?.blocks.first?.id)
+        let merged = try await cache.renderBlocks([block])
+        XCTAssertNotNil(merged[block])
+        let world = try await hierarchy.read(.init(level: 16, x: 0, y: 0))
+        XCTAssertNotNil(world)
+    }
+
     func testDayRevisionsKeepOtherSourcesWhenAddingAndRemovingCells() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

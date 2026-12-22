@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import Synchronization
 
 private final class ExplorationResourceBundleAnchor: NSObject {}
 
@@ -86,11 +87,23 @@ private func validBoundaryPolygons(_ polygons: [[[[Double]]]]) -> Bool {
     }
 }
 
+/// What a tenth-of-a-degree tile holds. Without a boundary inside it, every
+/// point of the tile has the same answer.
+private enum ExplorationCountryTile: Sendable {
+    case mixed
+    case uniform(String?)
+}
+
+private final class ExplorationCountryTileCache: Sendable {
+    let tiles = Mutex<[Int: ExplorationCountryTile]>([:])
+}
+
 /// Offline country resolver backed by the vendored Natural Earth admin-0
 /// dataset. Country assignment is separate from the Fog raster identity.
 struct ExplorationCountryResolver: Sendable {
     let datasetVersion: Int
     let datasetSource: String
+    private let tileCache = ExplorationCountryTileCache()
     private let countries: [BoundaryCountry]
     private let bucketIndex: [Int: [Int]]
 
@@ -215,6 +228,10 @@ struct ExplorationCountryResolver: Sendable {
         if abs(delta) + abs(y1 - y0) < 1e-12 {
             return country(at: start).map { [$0.id: 1] } ?? [:]
         }
+        // Days repeat the same places, so most segments need no boundary math.
+        if case .uniform(let id) = tile(west: min(x0, x1), south: min(y0, y1), east: max(x0, x1), north: max(y0, y1)) {
+            return id.map { [$0: 1] } ?? [:]
+        }
         if min(x0, x1) >= -180, max(x0, x1) <= 180,
            let interior = interiorCountry(in: FogCellGeographicBounds(
                west: min(x0, x1), south: min(y0, y1), east: max(x0, x1), north: max(y0, y1))) {
@@ -237,6 +254,7 @@ struct ExplorationCountryResolver: Sendable {
                     guard ring.count > 1 else { continue }
                     for i in ring.indices {
                         let a = ring[i], b = ring[(i + 1) % ring.count]
+                        if (a[1] < south && b[1] < south) || (a[1] > north && b[1] > north) { continue }
                         // Shift each edge near this segment; do not interpolate
                         // the long way around the international date line.
                         var ax = a[0], bx = b[0]
@@ -244,6 +262,7 @@ struct ExplorationCountryResolver: Sendable {
                         while ax - x0 < -180 { ax += 360 }
                         while bx - ax > 180 { bx -= 360 }
                         while bx - ax < -180 { bx += 360 }
+                        if (ax < west && bx < west) || (ax > east && bx > east) { continue }
                         if let t = explorationSegmentIntersection(
                             x0: x0, y0: y0, x1: x1, y1: y1,
                             ax: ax, ay: a[1], bx: bx, by: b[1]) { cuts.append(t) }
@@ -259,6 +278,35 @@ struct ExplorationCountryResolver: Sendable {
                                                longitude: FogRasterV1.normalizedLongitude(x0 + delta * t))
             if let country = country(at: point) { result[country.id, default: 0] += upper - lower }
         }
+        return result
+    }
+
+    /// The shared answer of the tiles under a short segment, else `.mixed`.
+    private func tile(west: Double, south: Double, east: Double, north: Double) -> ExplorationCountryTile {
+        guard west >= -180, east < 180, south >= -90, north < 90 else { return .mixed }
+        let columns = Int(floor(west * 10))...Int(floor(east * 10))
+        let rows = Int(floor(south * 10))...Int(floor(north * 10))
+        guard columns.count <= 2, rows.count <= 2 else { return .mixed }
+        var shared: String??
+        for row in rows {
+            for column in columns {
+                guard case .uniform(let id) = tile(column: column, row: row), shared == nil || shared == .some(id) else { return .mixed }
+                shared = .some(id)
+            }
+        }
+        return shared.map { .uniform($0) } ?? .mixed
+    }
+
+    private func tile(column: Int, row: Int) -> ExplorationCountryTile {
+        let key = (row + 900) * 3_600 + column + 1_800
+        if let cached = tileCache.tiles.withLock({ $0[key] }) { return cached }
+        let bounds = FogCellGeographicBounds(west: Double(column) / 10, south: Double(row) / 10,
+                                             east: Double(column + 1) / 10, north: Double(row + 1) / 10)
+        let result: ExplorationCountryTile = candidateCountries(for: bounds).contains(where: { $0.hasBoundary(in: bounds) })
+            ? .mixed
+            : .uniform(country(at: CLLocationCoordinate2D(latitude: (bounds.south + bounds.north) / 2,
+                                                          longitude: (bounds.west + bounds.east) / 2))?.id)
+        tileCache.tiles.withLock { $0[key] = result }
         return result
     }
 
@@ -377,33 +425,34 @@ struct ExplorationCountryResolver: Sendable {
         }
 
         func containsEntirely(_ bounds: FogCellGeographicBounds) -> Bool {
-            let points = [
-                (longitude: bounds.west, latitude: bounds.south),
-                (longitude: bounds.west, latitude: bounds.north),
-                (longitude: bounds.east, latitude: bounds.south),
-                (longitude: bounds.east, latitude: bounds.north),
-                (longitude: (bounds.west + bounds.east) / 2, latitude: (bounds.south + bounds.north) / 2)
-            ]
-            guard points.allSatisfy({ contains(longitude: $0.longitude, latitude: $0.latitude) }) else { return false }
-            // Corner tests alone miss enclaves, holes and concave coastlines.
-            // A ring entering the box makes it an edge case, not an interior.
+            // A ring entering the box (enclave, hole, coastline) makes it an
+            // edge case, not an interior. Without one, all of it is on the same side.
+            !hasBoundary(in: bounds)
+                && contains(longitude: (bounds.west + bounds.east) / 2, latitude: (bounds.south + bounds.north) / 2)
+        }
+
+        func hasBoundary(in bounds: FogCellGeographicBounds) -> Bool {
             for polygon in polygons {
                 for ring in polygon {
                     for i in ring.indices {
                         let a = ring[i], b = ring[(i + 1) % ring.count]
+                        // Almost every edge lies wholly to one side of the box.
+                        if (a[0] < bounds.west && b[0] < bounds.west) || (a[0] > bounds.east && b[0] > bounds.east)
+                            || (a[1] < bounds.south && b[1] < bounds.south) || (a[1] > bounds.north && b[1] > bounds.north) { continue }
                         if a[0] >= bounds.west, a[0] <= bounds.east,
-                           a[1] >= bounds.south, a[1] <= bounds.north { return false }
+                           a[1] >= bounds.south, a[1] <= bounds.north { return true }
                         for edge in [(bounds.west, bounds.south, bounds.east, bounds.south),
                                      (bounds.east, bounds.south, bounds.east, bounds.north),
                                      (bounds.east, bounds.north, bounds.west, bounds.north),
                                      (bounds.west, bounds.north, bounds.west, bounds.south)] {
                             if explorationSegmentIntersection(x0: a[0], y0: a[1], x1: b[0], y1: b[1],
-                                ax: edge.0, ay: edge.1, bx: edge.2, by: edge.3) != nil { return false }
+                                ax: edge.0, ay: edge.1, bx: edge.2, by: edge.3) != nil { return true }
                         }
                     }
                 }
             }
-            return true
+            // No boundary enters the box, so all of it is on the same side.
+            return false
         }
 
         func coveredArea(in bounds: FogCellGeographicBounds) -> Double {
@@ -431,16 +480,18 @@ struct ExplorationCountryResolver: Sendable {
 }
 
 private func pointInRing(longitude: Double, latitude: Double, ring: [[Double]]) -> Bool {
-    guard ring.count >= 3,
-          ring.allSatisfy({ $0.count >= 2 && $0[0].isFinite && $0[1].isFinite }) else { return false }
+    // The datasets' coordinates are validated when they are decoded.
+    guard ring.count >= 3 else { return false }
     var inside = false
     var previous = ring[ring.count - 1]
     for current in ring {
-        let currentLongitude = longitudeNear(current[0], center: longitude)
-        let previousLongitude = longitudeNear(previous[0], center: longitude)
-        let intersects = ((current[1] > latitude) != (previous[1] > latitude))
-            && longitude < (previousLongitude - currentLongitude) * (latitude - current[1]) / (previous[1] - current[1]) + currentLongitude
-        if intersects { inside.toggle() }
+        if (current[1] > latitude) != (previous[1] > latitude) {
+            let currentLongitude = longitudeNear(current[0], center: longitude)
+            let previousLongitude = longitudeNear(previous[0], center: longitude)
+            if longitude < (previousLongitude - currentLongitude) * (latitude - current[1]) / (previous[1] - current[1]) + currentLongitude {
+                inside.toggle()
+            }
+        }
         previous = current
     }
     return inside

@@ -421,7 +421,9 @@ struct ExplorationPreparationDebugView: View {
             let result = try await ExplorationPreparation.runSlice(in: modelContext.container)
             statistics = ExplorationPreparationStatistics(checkpoint: result.checkpoint)
             queueSnapshot = try await ExplorationWorkQueue.shared.snapshot()
-            if result.daysProcessed == 0 {
+            if result.daysProcessed == 0, result.checkpoint.pendingDerivedWork {
+                sliceMessage = "This slice did not finish a day. Run it again to continue."
+            } else if result.daysProcessed == 0 {
                 sliceMessage = "No unprepared DayTimeline work unit is available."
             } else {
                 sliceMessage = "Prepared \(result.daysProcessed.formatted()) day, \(result.routesProcessed.formatted()) route(s), and \(result.blocksWritten.formatted()) block(s)."

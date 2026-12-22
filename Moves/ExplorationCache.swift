@@ -89,9 +89,12 @@ actor ExplorationMergedCache {
         try await replaceShard(shard)
     }
 
-    func replaceShard(_ shard: ExplorationShard, updateCountryPresence: Bool = true, deadline: ContinuousClock.Instant? = nil) async throws {
+    /// `defersRendering` leaves the zoom levels of a day source for `renderDirtyTiles`.
+    func replaceShard(_ shard: ExplorationShard, updateCountryPresence: Bool = true, deadline: ContinuousClock.Instant? = nil,
+                      defersRendering: Bool = false) async throws {
         if deadline != nil || shard.sourceID.hasPrefix("day:") {
-            try await replacePreparationShard(shard, updateCountryPresence: updateCountryPresence, deadline: deadline)
+            try await replacePreparationShard(shard, updateCountryPresence: updateCountryPresence, deadline: deadline,
+                                              defersRendering: defersRendering)
             return
         }
         try await replaceShards([shard], updateCountryPresence: updateCountryPresence, deadline: deadline)
@@ -118,7 +121,8 @@ actor ExplorationMergedCache {
         if fileManager.fileExists(atPath: shardURL.path) { try fileManager.removeItem(at: shardURL) }
     }
 
-    private func replacePreparationShard(_ shard: ExplorationShard, updateCountryPresence: Bool, deadline: ContinuousClock.Instant?) async throws {
+    private func replacePreparationShard(_ shard: ExplorationShard, updateCountryPresence: Bool, deadline: ContinuousClock.Instant?,
+                                         defersRendering: Bool) async throws {
         try check(deadline)
         let pendingURL = pendingURL(for: shard.sourceID)
         var pending: PendingPreparationMerge
@@ -158,7 +162,8 @@ actor ExplorationMergedCache {
             try savePending(pending, to: pendingURL)
         }
         let hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
-        while pending.renderCursor < pending.blockIDs.count {
+        // Deferred blocks stay in the durable dirty list marked above.
+        while !defersRendering, pending.renderCursor < pending.blockIDs.count {
             try check(deadline)
             let end = min(pending.renderCursor + Self.renderBatchSize, pending.blockIDs.count)
             try await hierarchy.rebuild(affectedBlocks: pending.blockIDs[pending.renderCursor..<end].map(\.value),
@@ -282,7 +287,7 @@ actor ExplorationMergedCache {
         // a delayed older revision cannot resurrect deleted coverage.
         let tombstone = ExplorationShard(sourceID: sourceID, revision: old.revision + 1,
             logicalStart: old.logicalStart, logicalEnd: old.logicalEnd, blocks: [])
-        try await replacePreparationShard(tombstone, updateCountryPresence: true, deadline: nil)
+        try await replacePreparationShard(tombstone, updateCountryPresence: true, deadline: nil, defersRendering: false)
     }
 
     func invalidateBlocks(_ ids: some Sequence<FogBlockID>) throws {
@@ -367,6 +372,18 @@ actor ExplorationMergedCache {
         try? await ExplorationStatisticsStore(rootURL: rootURL).remove()
         try? await ExplorationCountryPresenceIndexStore(rootURL: rootURL).remove()
         try await hierarchy.rebuildAll()
+    }
+
+    /// Draws blocks whose merged cache is current but whose zoom levels were
+    /// deferred. Days around one place share tiles, so doing this once for many
+    /// days is far cheaper. Each finished batch leaves the dirty list.
+    func renderDirtyTiles(deadline: ContinuousClock.Instant? = nil) async throws {
+        let hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
+        let dirty = try await hierarchy.dirtyBlocks()
+        for start in stride(from: 0, to: dirty.count, by: 256) {
+            try await hierarchy.rebuild(affectedBlocks: dirty[start..<min(start + 256, dirty.count)],
+                                        cache: self, deadline: deadline)
+        }
     }
 
     /// Replays durable render dirtiness after cancellation or process exit.

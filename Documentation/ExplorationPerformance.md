@@ -30,6 +30,11 @@ Current bounds:
 - block rebuilds use a versioned block-to-source manifest; updates that only add
   cells union into the existing canonical block, while removals read only source
   shards that contribute to affected blocks;
+- background windows publish each day's merged blocks at once but draw the zoom
+  levels once per 32 days (and at the end of the window); deferred blocks wait in
+  the dirty-block journal. A single slice still draws its own day;
+- country attribution skips border edges that cannot reach a segment and
+  remembers, per process, which 0.1° tiles contain no border at all;
 - render updates consume affected canonical blocks, and country presence is
   stored as per-day files so normal day processing does not rewrite all history;
 - render hierarchy updates rebuild only changed leaf tiles and their 16

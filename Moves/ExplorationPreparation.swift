@@ -222,6 +222,8 @@ struct ExplorationPreparationBudget: Sendable {
     var maximumRoutes = 64
     var maximumAssemblyBlocks = 128
     var maximumSourceRecords = 64
+    /// Set by background windows, which draw the zoom levels for many days at once.
+    var defersRendering = false
     /// Optional observation seam for deterministic source-publication races.
     var afterSourcePublication: (@Sendable () async throws -> Void)?
 
@@ -1206,7 +1208,8 @@ enum ExplorationPreparation {
         await diagnostics.start(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
         // Always use the cache's durable publication journal, including foreground slices.
         let publicationDeadline = budget.deadline ?? ContinuousClock.now.advanced(by: .seconds(30))
-        try await cache.replaceShard(shard, updateCountryPresence: false, deadline: publicationDeadline)
+        try await cache.replaceShard(shard, updateCountryPresence: false, deadline: publicationDeadline,
+                                     defersRendering: budget.defersRendering)
         try await budget.afterSourcePublication?()
         try budget.check(minimumRemaining: 1)
         await diagnostics.finish(stage: "merged-cache", dayKey: input.dayKey, routeCount: input.routes.count)
@@ -1348,12 +1351,18 @@ enum ExplorationPreparation {
         }
 #endif
 
+        let cache = ExplorationMergedCache(rootURL: rootURL, shardStore: ExplorationShardFileStore(rootURL: rootURL))
+        // Keep part of the window for drawing what was prepared in it.
+        let renderReserve = min(30, maximumDuration / 5)
+        let preparationDeadline = deadline.advanced(by: .seconds(-renderReserve))
+        var unrenderedDays = 0
+
         while results.count < maximumSlices,
-              clock.now.advanced(by: .seconds(sliceBudget.deadlineSafetyInterval + 1)) < deadline {
+              clock.now.advanced(by: .seconds(sliceBudget.deadlineSafetyInterval + 1)) < preparationDeadline {
             try Task.checkCancellation()
             try ExplorationPreparationResourceGate.check(context: .background)
 
-            let boundedBudget = ExplorationPreparationBudget(
+            var boundedBudget = ExplorationPreparationBudget(
                 maximumDays: 1,
                 deadline: deadline,
                 deadlineSafetyInterval: sliceBudget.deadlineSafetyInterval,
@@ -1364,6 +1373,7 @@ enum ExplorationPreparation {
                 maximumSourceRecords: sliceBudget.maximumSourceRecords,
                 afterSourcePublication: sliceBudget.afterSourcePublication
             )
+            boundedBudget.defersRendering = true
             let result: ExplorationPreparationResult
             do {
                 result = try await runSlice(
@@ -1383,12 +1393,22 @@ enum ExplorationPreparation {
             }
             consecutiveFailures = 0
             results.append(result)
+            unrenderedDays += result.daysProcessed
+            if unrenderedDays >= 32 {
+                do { try await cache.renderDirtyTiles(deadline: deadline) }
+                catch is CancellationError where !Task.isCancelled { break }
+                unrenderedDays = 0
+            }
 
             // A zero-day result means there is no next DayTimeline work unit.
             if result.daysProcessed == 0 && !result.checkpoint.pendingDerivedWork { break }
             await Task.yield()
         }
 
+        do { try await cache.renderDirtyTiles(deadline: deadline) }
+        catch is CancellationError where !Task.isCancelled {
+            // The dirty list keeps the rest for the next window.
+        }
         return results
     }
 
