@@ -63,6 +63,36 @@ private struct MovesShareTrack: Identifiable, Sendable {
     let id: UUID
     let transportMode: TransportMode
     let coordinates: [CLLocationCoordinate2D]
+    /// The straight line below an inferred flight arc, as in the app's map.
+    var shadowCoordinates: [CLLocationCoordinate2D] = []
+
+    /// A flight known only by its ends is drawn as an arc over a faint straight
+    /// line, like in the app. Recorded flight tracks are kept as they are.
+    init(
+        id: UUID,
+        transportMode: TransportMode,
+        coordinates: [CLLocationCoordinate2D],
+        usesDetailedRoute: Bool = false
+    ) {
+        self.id = id
+        self.transportMode = transportMode
+        if transportMode == .plane, !usesDetailedRoute,
+           PlaneRouteGeometry.lacksRecordedTrack(coordinates),
+           let start = coordinates.first, let end = coordinates.last {
+            self.coordinates = PlaneRouteGeometry.arcCoordinates(from: coordinates)
+            shadowCoordinates = RouteCoordinateOps.crossesAntimeridian(from: start, to: end)
+                ? [] : [start, end]
+        } else {
+            self.coordinates = coordinates
+        }
+    }
+
+    init(_ track: MovesShareTrack, coordinates: [CLLocationCoordinate2D]) {
+        id = track.id
+        transportMode = track.transportMode
+        self.coordinates = coordinates
+        shadowCoordinates = track.shadowCoordinates
+    }
 }
 
 private struct MovesShareHeatTrack: Identifiable, Sendable {
@@ -250,7 +280,8 @@ private struct MovesShareSnapshot: Sendable {
                 MovesShareTrack(
                     id: $0.id,
                     transportMode: $0.transportMode,
-                    coordinates: $0.coordinates
+                    coordinates: $0.coordinates,
+                    usesDetailedRoute: $0.usesDetailedRoute
                 )
             }
         } else if period.buildsTracksDirectly {
@@ -264,7 +295,8 @@ private struct MovesShareSnapshot: Sendable {
                 return MovesShareTrack(
                     id: move.id,
                     transportMode: move.transportMode,
-                    coordinates: coordinates
+                    coordinates: coordinates,
+                    usesDetailedRoute: move.usesHighAccuracyRouteTracking
                 )
             }
         } else {
@@ -287,11 +319,7 @@ private struct MovesShareSnapshot: Sendable {
                     date: day.dayStart,
                     placeCoordinates: day.places.map(\.coordinate),
                     tracks: day.moves.compactMap { tracksByID[$0.id] }.map {
-                        MovesShareTrack(
-                            id: $0.id,
-                            transportMode: $0.transportMode,
-                            coordinates: downsampled($0.coordinates, maximumCount: 90)
-                        )
+                        MovesShareTrack($0, coordinates: downsampled($0.coordinates, maximumCount: 90))
                     },
                     placeCount: day.uniqueLocationCount,
                     moveCount: day.moves.count,
@@ -1659,6 +1687,13 @@ private enum MovesShareMapRenderer {
         for track in tracks where track.coordinates.count > 1 {
             let path = frame.path(for: track.coordinates)
 
+            if track.shadowCoordinates.count > 1 {
+                context.addPath(frame.path(for: track.shadowCoordinates))
+                context.setStrokeColor(trackColor(for: track.transportMode).withAlphaComponent(0.32).cgColor)
+                context.setLineWidth(4)
+                context.strokePath()
+            }
+
             context.addPath(path)
             context.setStrokeColor(UIColor.black.withAlphaComponent(0.32).cgColor)
             context.setLineWidth(12)
@@ -1682,6 +1717,13 @@ private enum MovesShareMapRenderer {
 
         for track in tracks where track.coordinates.count > 1 {
             let path = frame.path(for: track.coordinates)
+
+            if track.shadowCoordinates.count > 1 {
+                context.addPath(frame.path(for: track.shadowCoordinates))
+                context.setStrokeColor(trackColor(for: track.transportMode).withAlphaComponent(0.32).cgColor)
+                context.setLineWidth(2.5)
+                context.strokePath()
+            }
 
             context.addPath(path)
             context.setStrokeColor(UIColor.black.withAlphaComponent(0.42).cgColor)
