@@ -1537,6 +1537,7 @@ private struct MovesMacBrowser: View {
     @State private var isShowingFileImporter = false
     @State private var importConfiguration = RouteFileImportConfiguration()
     @State private var isExporting = false
+    @State private var isBuildingExport = false
     @State private var exportDocument: MacTimelineExportDocument?
     @State private var isExportingDatabase = false
     @State private var exportContentType: UTType = .data
@@ -1887,7 +1888,8 @@ private struct MovesMacBrowser: View {
     }
 
     private func exportTimeline(_ format: MacTimelineExportFormat, scope: MacTimelineExportScope) {
-        let days: [DayTimeline]
+        guard !isBuildingExport else { return }
+        let dayKeys: [String]?
         let fileStem: String
 
         switch scope {
@@ -1897,31 +1899,43 @@ private struct MovesMacBrowser: View {
                 isShowingExportMessage = true
                 return
             }
-            days = [day]
+            dayKeys = [day.dayKey]
             fileStem = "moves-\(day.dayKey)"
         case .allDays:
-            days = recordedTimelines
+            dayKeys = nil
             fileStem = "moves-all-history"
         }
 
-        guard let payload = MacTimelineExporter.makePayload(
-            days: days,
-            format: format,
-            fileStem: fileStem,
-            includesPlaces: exportIncludesPlaces,
-            includesComments: exportIncludesComments
-        ) else {
-            exportMessage = format == .rawFixesCSV
-                ? "No captured OS location fixes are available for this export."
-                : "There is no timeline data available for this export."
-            isShowingExportMessage = true
-            return
-        }
+        isBuildingExport = true
+        // The export reads the store, so it needs edits that are not saved yet.
+        try? modelContext.save()
+        let container = modelContext.container
+        let includesPlaces = exportIncludesPlaces
+        let includesComments = exportIncludesComments
+        Task {
+            defer { isBuildingExport = false }
+            let payload = try? await withBackgroundDays(dayKeys: dayKeys, in: container) { days in
+                MacTimelineExporter.makePayload(
+                    days: days,
+                    format: format,
+                    fileStem: fileStem,
+                    includesPlaces: includesPlaces,
+                    includesComments: includesComments
+                )
+            }
+            guard let payload else {
+                exportMessage = format == .rawFixesCSV
+                    ? "No captured OS location fixes are available for this export."
+                    : "There is no timeline data available for this export."
+                isShowingExportMessage = true
+                return
+            }
 
-        exportDocument = MacTimelineExportDocument(data: payload.data)
-        exportContentType = payload.contentType
-        exportFilename = payload.filename
-        isExporting = true
+            exportDocument = MacTimelineExportDocument(data: payload.data)
+            exportContentType = payload.contentType
+            exportFilename = payload.filename
+            isExporting = true
+        }
     }
 
     private func exportActivity(_ selection: MacSelection, _ format: MacTimelineExportFormat) {
@@ -2997,7 +3011,7 @@ private struct MacTimelineExportDocument: FileDocument {
     }
 }
 
-private struct MacTimelineExportPayload {
+private struct MacTimelineExportPayload: Sendable {
     let data: Data
     let filename: String
     let contentType: UTType

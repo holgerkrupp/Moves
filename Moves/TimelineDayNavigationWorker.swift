@@ -67,6 +67,24 @@ func inBackground<Value: Sendable>(
     }
 }
 
+/// Runs `work` off the main thread with its own copies of the days, for work that reads
+/// whole days such as exports. Pass `nil` for every day.
+func withBackgroundDays<Value: Sendable>(
+    dayKeys: [String]?,
+    in container: ModelContainer,
+    _ work: @escaping @Sendable ([DayTimeline]) -> Value
+) async throws -> Value {
+    try await inBackground {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<DayTimeline>(sortBy: [SortDescriptor(\.dayStart)])
+        if let dayKeys {
+            descriptor.predicate = #Predicate { dayKeys.contains($0.dayKey) }
+        }
+        return work(try context.fetch(descriptor))
+    }
+}
+
 func makeBackgroundWorker<Worker: Sendable>(
     priority: TaskPriority = .userInitiated,
     _ make: @escaping @Sendable () -> Worker

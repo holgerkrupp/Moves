@@ -1997,7 +1997,7 @@ enum TimelineExportFormat: CaseIterable, Hashable {
     }
 }
 
-struct TimelineExportPayload {
+struct TimelineExportPayload: Sendable {
     let data: Data
     let filename: String
     let contentType: UTType

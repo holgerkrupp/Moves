@@ -40,6 +40,7 @@ struct MovesSettingsView: View {
     let importCoordinator: ImportCoordinator
 
     @State private var isExporting = false
+    @State private var isBuildingExport = false
     @State private var exportDocument: TimelineExportDocument?
     @State private var exportContentType: UTType = .xml
     @State private var exportFilename = "moves-export"
@@ -160,6 +161,7 @@ struct MovesSettingsView: View {
                     NavigationLink {
                         SettingsExportDetailView(
                             dayTimelines: availableDayTimelines,
+                            isBuildingExport: isBuildingExport,
                             dailyBackupIsEnabled: $dailyBackupIsEnabled,
                             dailyBackupFormat: $dailyBackupFormat,
                             dailyBackupUsesMonthlyFolders: $dailyBackupUsesMonthlyFolders,
@@ -381,12 +383,18 @@ struct MovesSettingsView: View {
     }
 
     private func export(_ format: TimelineExportFormat, scope: TimelineExportScope) {
-        let days: [DayTimeline]
+        guard !isBuildingExport else { return }
+        let dayKeys: [String]?
         let scopeName: String
 
         switch scope {
         case .allDays:
-            days = availableDayTimelines
+            guard !availableDayTimelines.isEmpty else {
+                exportMessage = "No timeline data available yet."
+                isShowingExportMessage = true
+                return
+            }
+            dayKeys = nil
             scopeName = "all-days"
 
         case .selectedDay:
@@ -395,29 +403,26 @@ struct MovesSettingsView: View {
                 isShowingExportMessage = true
                 return
             }
-            days = [selectedDay]
+            dayKeys = [selectedDay.dayKey]
             scopeName = selectedDay.dayKey
         }
 
-        guard !days.isEmpty else {
-            exportMessage = "No timeline data available yet."
-            isShowingExportMessage = true
-            return
-        }
-
-        guard let payload = TimelineExporter.makePayload(
-            days: days,
-            format: format,
-            fileStem: "moves-\(scopeName)"
-        ) else {
-            exportMessage = format == .rawFixesCSV
-                ? "No captured OS location fixes are available for this export."
-                : "Could not build export file."
-            isShowingExportMessage = true
-            return
-        }
-
+        isBuildingExport = true
+        // The export reads the store, so it needs edits that are not saved yet.
+        try? modelContext.save()
+        let container = modelContext.container
         Task {
+            defer { isBuildingExport = false }
+            let payload = try? await withBackgroundDays(dayKeys: dayKeys, in: container) { days in
+                TimelineExporter.makePayload(days: days, format: format, fileStem: "moves-\(scopeName)")
+            }
+            guard let payload else {
+                exportMessage = format == .rawFixesCSV
+                    ? "No captured OS location fixes are available for this export."
+                    : "Could not build export file."
+                isShowingExportMessage = true
+                return
+            }
             let data = await RawLocationFixExporter.addingMotion(to: payload.data, during: payload.motionInterval,
                                                                   stored: payload.motionEvidence)
             exportDocument = TimelineExportDocument(data: data)
@@ -1052,6 +1057,7 @@ private struct FlightPathSettingsSection: View {
 
 private struct SettingsExportDetailView: View {
     let dayTimelines: [DayTimeline]
+    let isBuildingExport: Bool
     @Binding var dailyBackupIsEnabled: Bool
     @Binding var dailyBackupFormat: String
     @Binding var dailyBackupUsesMonthlyFolders: Bool
@@ -1074,11 +1080,15 @@ private struct SettingsExportDetailView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 14) {
+                if isBuildingExport {
+                    ProgressView("Preparing…")
+                }
+
                 SettingsCard(title: "GPX Export") {
-                    SettingsActionRow(title: "Selected Day (.gpx)", systemImage: "calendar", isDisabled: dayTimelines.isEmpty) {
+                    SettingsActionRow(title: "Selected Day (.gpx)", systemImage: "calendar", isDisabled: dayTimelines.isEmpty || isBuildingExport) {
                         export(.gpx, .selectedDay)
                     }
-                    SettingsActionRow(title: "All Days (.gpx)", systemImage: "calendar.badge.clock", isDisabled: dayTimelines.isEmpty) {
+                    SettingsActionRow(title: "All Days (.gpx)", systemImage: "calendar.badge.clock", isDisabled: dayTimelines.isEmpty || isBuildingExport) {
                         export(.gpx, .allDays)
                     }
                 }
@@ -1087,22 +1097,22 @@ private struct SettingsExportDetailView: View {
                     Text("Export captured OS fixes with their original timestamps and accuracy. No interpolated routes or imported geometry. Negative accuracy or speed values mean unavailable. On iPhone, this device's motion activity from about the last seven days is included.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    SettingsActionRow(title: "Selected Day Raw Fixes (.csv)", systemImage: "calendar", isDisabled: dayTimelines.isEmpty) {
+                    SettingsActionRow(title: "Selected Day Raw Fixes (.csv)", systemImage: "calendar", isDisabled: dayTimelines.isEmpty || isBuildingExport) {
                         export(.rawFixesCSV, .selectedDay)
                     }
-                    SettingsActionRow(title: "All Days Raw Fixes (.csv)", systemImage: "tablecells", isDisabled: dayTimelines.isEmpty) {
+                    SettingsActionRow(title: "All Days Raw Fixes (.csv)", systemImage: "tablecells", isDisabled: dayTimelines.isEmpty || isBuildingExport) {
                         export(.rawFixesCSV, .allDays)
                     }
                 }
 
                 SettingsCard(title: "Other Export Formats") {
-                    SettingsActionRow(title: "Selected Day (.geojson)", systemImage: "map", isDisabled: dayTimelines.isEmpty) {
+                    SettingsActionRow(title: "Selected Day (.geojson)", systemImage: "map", isDisabled: dayTimelines.isEmpty || isBuildingExport) {
                         export(.geoJSON, .selectedDay)
                     }
-                    SettingsActionRow(title: "All Days (.geojson)", systemImage: "map.fill", isDisabled: dayTimelines.isEmpty) {
+                    SettingsActionRow(title: "All Days (.geojson)", systemImage: "map.fill", isDisabled: dayTimelines.isEmpty || isBuildingExport) {
                         export(.geoJSON, .allDays)
                     }
-                    SettingsActionRow(title: "All Days Places+Moves (.csv)", systemImage: "tablecells", isDisabled: dayTimelines.isEmpty) {
+                    SettingsActionRow(title: "All Days Places+Moves (.csv)", systemImage: "tablecells", isDisabled: dayTimelines.isEmpty || isBuildingExport) {
                         export(.csv, .allDays)
                     }
                 }
