@@ -147,6 +147,7 @@
 		E10000013020000100000001 /* MovesStatisticsSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000013020000100000000 /* MovesStatisticsSearchView.swift */; platformFilter = ios; };
 		E20000013020000100000001 /* MovesStatisticsSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000013020000100000000 /* MovesStatisticsSearchTests.swift */; platformFilter = ios; };
 		E21000013020000100000001 /* ImportQueueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E21000013020000100000000 /* ImportQueueTests.swift */; };
+		E23000013020000100000001 /* TimelineDayWindowStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E23000013020000100000000 /* TimelineDayWindowStoreTests.swift */; platformFilter = ios; };
 		E22000013020000100000001 /* ImportStressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E22000013020000100000000 /* ImportStressTests.swift */; platformFilter = ios; };
 		E30000013030000100000001 /* MovesKnownLocationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E30000013030000100000000 /* MovesKnownLocationsView.swift */; platformFilter = ios; };
 		E40000013040000100000001 /* MovesHistoryMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E40000013040000100000000 /* MovesHistoryMapView.swift */; platformFilter = ios; };
@@ -416,6 +417,7 @@
 		E10000013020000100000000 /* MovesStatisticsSearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesStatisticsSearchView.swift; sourceTree = "<group>"; };
 		E20000013020000100000000 /* MovesStatisticsSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesStatisticsSearchTests.swift; sourceTree = "<group>"; };
 		E21000013020000100000000 /* ImportQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportQueueTests.swift; sourceTree = "<group>"; };
+		E23000013020000100000000 /* TimelineDayWindowStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineDayWindowStoreTests.swift; sourceTree = "<group>"; };
 		E22000013020000100000000 /* ImportStressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportStressTests.swift; sourceTree = "<group>"; };
 		E30000013030000100000000 /* MovesKnownLocationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovesKnownLocationsView.swift; sourceTree = "<group>"; };
 		E3D9A02FF44C234613C38175 /* CoreText.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreText.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.0.sdk/System/Library/Frameworks/CoreText.framework; sourceTree = DEVELOPER_DIR; };
@@ -743,6 +745,7 @@
 				E20000013020000100000000 /* MovesStatisticsSearchTests.swift */,
 				E21000013020000100000000 /* ImportQueueTests.swift */,
 				E22000013020000100000000 /* ImportStressTests.swift */,
+				E23000013020000100000000 /* TimelineDayWindowStoreTests.swift */,
 				9A1B00012F00000100000002 /* TimelineAssemblerTests.swift */,
 				9A1B00012F00000100000011 /* PhotosIntegrationDebugTests.swift */,
 				B41000012FC0000100000002 /* ImportedTransportModeInferenceTests.swift */,
@@ -1246,6 +1249,7 @@
 				E20000013020000100000001 /* MovesStatisticsSearchTests.swift in Sources */,
 				E21000013020000100000001 /* ImportQueueTests.swift in Sources */,
 				E22000013020000100000001 /* ImportStressTests.swift in Sources */,
+				E23000013020000100000001 /* TimelineDayWindowStoreTests.swift in Sources */,
 				9A1B00012F00000100000004 /* TimelineAssemblerTests.swift in Sources */,
 				9A1B00012F00000100000010 /* PhotosIntegrationDebugTests.swift in Sources */,
 				B41000012FC0000100000003 /* ImportedTransportModeInferenceTests.swift in Sources */,

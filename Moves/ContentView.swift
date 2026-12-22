@@ -410,11 +410,10 @@ final class TimelineDayWindowStore: ObservableObject {
     private func hydrateToday(using modelContext: ModelContext) {
         let todayStart = Calendar.current.startOfDay(for: .now)
         let todayKey = DayTimeline.makeDayKey(for: todayStart)
-        var descriptor = FetchDescriptor<DayTimeline>(
+        let descriptor = FetchDescriptor<DayTimeline>(
             predicate: #Predicate { $0.dayKey == todayKey }
         )
-        descriptor.fetchLimit = 1
-        todayDay = try? modelContext.fetch(descriptor).first
+        todayDay = (try? modelContext.fetch(descriptor)).flatMap(Self.preferredDay)
         if todayDay != nil {
             MovesStartupInstrumentation.event("todayTimelineHydrated")
         }
@@ -552,8 +551,27 @@ final class TimelineDayWindowStore: ObservableObject {
         guard !keys.isEmpty else { return [] }
         let predicate = #Predicate<DayTimeline> { keys.contains($0.dayKey) }
         let models = try context.fetch(FetchDescriptor<DayTimeline>(predicate: predicate))
-        let byKey = Dictionary(uniqueKeysWithValues: models.map { ($0.dayKey, $0) })
-        return metadata.compactMap { byKey[$0.dayKey] }
+        // Two devices can each create the same day before they sync, so keys may repeat
+        // until `mergeDuplicateDayTimelines` has run.
+        let byKey = Dictionary(grouping: models, by: \.dayKey)
+        var seen = Set<String>()
+        return metadata.compactMap { day in
+            guard seen.insert(day.dayKey).inserted else { return nil }
+            return byKey[day.dayKey].flatMap(Self.preferredDay)
+        }
+    }
+
+    /// Shows the copy that holds data while a day still exists twice.
+    private static func preferredDay(among days: [DayTimeline]) -> DayTimeline? {
+        guard days.count > 1 else { return days.first }
+        return days.first(where: \.hasRecordedActivity) ?? days.first
+    }
+
+    /// Replaces every held day after duplicates were merged, because merged copies are deleted.
+    func reloadAfterMerge(dayKey: String?) async {
+        if let modelContext { hydrateToday(using: modelContext) }
+        if let dayKey, await loadDayKeyInBackground(dayKey) { return }
+        await reloadLatestInBackground()
     }
 
     func reloadLatest() {
@@ -1585,7 +1603,9 @@ struct ContentView: View {
 
         do {
             let repository = SwiftDataTimelineRepository(modelContext: modelContext)
-            _ = try repository.mergeDuplicateDayTimelines()
+            guard try repository.mergeDuplicateDayTimelines() > 0 else { return }
+            TimelinePresentationCacheInvalidator.invalidateAll()
+            await timelineWindow.reloadAfterMerge(dayKey: selectedDayKey)
         } catch {
             print("Failed to merge duplicate day timelines: \(error.localizedDescription)")
         }
