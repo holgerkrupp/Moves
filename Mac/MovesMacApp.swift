@@ -1031,21 +1031,20 @@ private struct MovesMacSettingsView: View {
 
 private struct MovesMacDataSettingsDetailView: View {
     @ObservedObject var importCoordinator: ImportCoordinator
-    @Query private var samples: [LocationSample]
-    @Query private var moves: [MoveSegment]
-    @Query private var timelines: [DayTimeline]
+    @Environment(\.modelContext) private var modelContext
+    @State private var counts: TimelineRecordCounts?
 
     var body: some View {
         Form {
             Section("Timeline") {
-                LabeledContent("Recorded days", value: timelines.filter(\.hasRecordedActivity).count.formatted())
-                LabeledContent("Moves", value: moves.count.formatted())
-                LabeledContent("Location samples", value: samples.count.formatted())
+                LabeledContent("Recorded days", value: text(counts?.recordedDays))
+                LabeledContent("Moves", value: text(counts?.moves))
+                LabeledContent("Location samples", value: text(counts?.samples))
             }
 
             Section("Imports") {
-                LabeledContent("Imported moves", value: moves.filter { $0.samples.contains { $0.source == .fileRouteImport } }.count.formatted())
-                LabeledContent("Imported samples", value: samples.filter { $0.source == .fileRouteImport }.count.formatted())
+                LabeledContent("Imported moves", value: text(counts?.importedMoves))
+                LabeledContent("Imported samples", value: text(counts?.importedSamples))
                 LabeledContent("Active jobs", value: importCoordinator.snapshot.unfinishedJobs.count.formatted())
                 LabeledContent("Needs attention", value: importCoordinator.unresolvedRecoveryCount.formatted())
             }
@@ -1057,6 +1056,23 @@ private struct MovesMacDataSettingsDetailView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(MovesMacSettingsSection.data.title)
+        .task { await loadCounts() }
+        .task {
+            for await _ in NotificationCenter.default.notifications(named: .movesImportedRouteDataDidChange) {
+                await loadCounts()
+            }
+        }
+    }
+
+    private func text(_ count: Int?) -> String {
+        count?.formatted() ?? "…"
+    }
+
+    private func loadCounts() async {
+        let container = modelContext.container
+        if let loaded = try? await inBackground(priority: .utility, { try TimelineRecordCounts(container: container) }) {
+            counts = loaded
+        }
     }
 }
 
@@ -1530,6 +1546,8 @@ private struct MovesMacBrowser: View {
     @AppStorage(MovesMacSettingsKey.exportIncludesPlaces) private var exportIncludesPlaces = true
     @AppStorage(MovesMacSettingsKey.exportIncludesComments) private var exportIncludesComments = true
     @State private var searchText = ""
+    /// Days matching `searchText`, or `nil` until the first results arrive.
+    @State private var matchingDayKeys: Set<String>?
     @State private var isShowingDatePicker = false
     @State private var isShowingOnboarding = false
     @State private var isShowingImportQueue = false
@@ -1594,12 +1612,32 @@ private struct MovesMacBrowser: View {
     }
 
     private var filteredTimelines: [DayTimeline] {
+        guard isSearching, let matchingDayKeys else { return recordedTimelines }
+        return recordedTimelines.filter { matchingDayKeys.contains($0.dayKey) }
+    }
+
+    /// Searches every place and move, so it waits for a pause in typing and runs in the background.
+    private func updateSearchResults() async {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return recordedTimelines }
-        return recordedTimelines.filter { timeline in
-            timeline.displayDate.formatted(date: .long, time: .omitted).localizedCaseInsensitiveContains(query) ||
-            timeline.places.contains { $0.matches(searchQuery: query) } ||
-            timeline.moves.contains { $0.transportMode.title.localizedCaseInsensitiveContains(query) }
+        guard !query.isEmpty else {
+            matchingDayKeys = nil
+            return
+        }
+        do {
+            try await Task.sleep(for: .milliseconds(250))
+            let keys = try await withBackgroundDays(dayKeys: nil, in: modelContext.container) { days in
+                Set(days.lazy.filter { timeline in
+                    !Task.isCancelled && (
+                        timeline.displayDate.formatted(date: .long, time: .omitted).localizedCaseInsensitiveContains(query) ||
+                        timeline.places.contains { $0.matches(searchQuery: query) } ||
+                        timeline.moves.contains { $0.transportMode.title.localizedCaseInsensitiveContains(query) }
+                    )
+                }.map(\.dayKey))
+            }
+            try Task.checkCancellation()
+            matchingDayKeys = keys
+        } catch {
+            // Newer text replaced this search.
         }
     }
 
@@ -1658,6 +1696,7 @@ private struct MovesMacBrowser: View {
             }
         }
         .searchable(text: $searchText, placement: .sidebar, prompt: "Search places, moves, or dates")
+        .task(id: "\(searchText)|\(timelines.count)") { await updateSearchResults() }
         .inspector(isPresented: inspectorPresentation) {
             MacInspector(
                 selection: selection,
@@ -2182,7 +2221,7 @@ private struct MovesMacBrowser: View {
             }
         }
         .overlay {
-            if isSearching && filteredTimelines.isEmpty {
+            if isSearching && matchingDayKeys?.isEmpty == true {
                 ContentUnavailableView.search(text: searchText)
             } else if recordedTimelines.isEmpty && importedDataSummary.sampleCount == 0 {
                 ContentUnavailableView("No History", systemImage: "map", description: Text("Timeline data shared through your private iCloud container will appear here."))

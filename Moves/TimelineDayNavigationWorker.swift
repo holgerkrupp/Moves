@@ -85,6 +85,35 @@ func withBackgroundDays<Value: Sendable>(
     }
 }
 
+/// Counted by the store, because loading a long history just to count it takes seconds.
+struct TimelineRecordCounts: Sendable {
+    let recordedDays: Int
+    let moves: Int
+    let samples: Int
+    let importedMoves: Int
+    let importedSamples: Int
+
+    init(container: ModelContainer) throws {
+        let context = ModelContext(container)
+        let fileImport = LocationSampleSource.fileRouteImport.rawValue
+        // The store cannot test a relationship with `isEmpty`, but it can look for any member.
+        let withPlaces = #Predicate<DayTimeline> { $0.placesStorage?.contains { $0.latitude > -1000 } == true }
+        let withMoves = #Predicate<DayTimeline> { $0.movesStorage?.contains { $0.distanceMeters > -1 } == true }
+        let withSamples = #Predicate<DayTimeline> { $0.samplesStorage?.contains { $0.latitude > -1000 } == true }
+        var days = Set<PersistentIdentifier>()
+        for predicate in [withPlaces, withMoves, withSamples] {
+            days.formUnion(try context.fetchIdentifiers(FetchDescriptor(predicate: predicate)))
+        }
+        recordedDays = days.count
+        moves = try context.fetchCount(FetchDescriptor<MoveSegment>())
+        samples = try context.fetchCount(FetchDescriptor<LocationSample>())
+        importedMoves = try context.fetchCount(FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.importedRouteData != nil }))
+        importedSamples = try context.fetchCount(FetchDescriptor<LocationSample>(predicate: #Predicate {
+            $0.sourceRawValue == fileImport
+        }))
+    }
+}
+
 func makeBackgroundWorker<Worker: Sendable>(
     priority: TaskPriority = .userInitiated,
     _ make: @escaping @Sendable () -> Worker
