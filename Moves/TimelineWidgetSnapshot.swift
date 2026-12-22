@@ -41,6 +41,14 @@ struct TimelineWidgetRoutePoint: Codable, Hashable {
 #endif
 }
 
+/// One move's track for the widget map. Flights known only by their ends hold the
+/// arc in `points` and the straight line under it in `shadow`, as in the app's map.
+struct TimelineWidgetRouteSegment: Codable, Hashable {
+    let points: [TimelineWidgetRoutePoint]
+    let shadow: [TimelineWidgetRoutePoint]
+    let isPlane: Bool
+}
+
 struct TimelineWidgetSnapshot: Codable, Hashable {
     let generatedAt: Date
     let dayKey: String
@@ -49,7 +57,7 @@ struct TimelineWidgetSnapshot: Codable, Hashable {
     let visitedLocationCount: Int
     let moveCount: Int
     let transportMetrics: [TimelineWidgetTransportMetric]
-    let routePoints: [TimelineWidgetRoutePoint]
+    let routeSegments: [TimelineWidgetRouteSegment]
 
     static let placeholder = TimelineWidgetSnapshot(
         generatedAt: .now,
@@ -74,7 +82,7 @@ struct TimelineWidgetSnapshot: Codable, Hashable {
                 distanceMeters: 4_120
             )
         ],
-        routePoints: []
+        routeSegments: []
     )
 
     var primaryTransportMetric: TimelineWidgetTransportMetric? {
@@ -150,7 +158,7 @@ extension TimelineWidgetSnapshot {
             }
 
         let totalDistance = metrics.reduce(0) { $0 + $1.distanceMeters }
-        let routePoints = compressedRoutePoints(for: dayTimeline, limit: 320)
+        let routeSegments = compressedRouteSegments(for: dayTimeline, limit: 320)
 
         return TimelineWidgetSnapshot(
             generatedAt: .now,
@@ -160,7 +168,7 @@ extension TimelineWidgetSnapshot {
             visitedLocationCount: dayTimeline.uniqueLocationCount,
             moveCount: dayTimeline.moves.count,
             transportMetrics: metrics,
-            routePoints: routePoints
+            routeSegments: routeSegments
         )
     }
 
@@ -173,23 +181,50 @@ extension TimelineWidgetSnapshot {
         }
     }
 
-    private static func compressedRoutePoints(
+    private static func compressedRouteSegments(
         for dayTimeline: DayTimeline,
         limit: Int
-    ) -> [TimelineWidgetRoutePoint] {
-        let rawCoordinates: [CLLocationCoordinate2D] = dayTimeline.moves
-            .sorted { $0.startDate < $1.startDate }
-            .flatMap { move in
-                let fallback = MoveRouteGeometry.rawCoordinates(for: move)
-                let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
-                return move.manualRouteCoordinates ?? move.cachedRouteCoordinates(for: signature) ?? fallback
+    ) -> [TimelineWidgetRouteSegment] {
+        let moves = dayTimeline.moves.sorted { $0.startDate < $1.startDate }
+        let tracks: [(mode: TransportMode, coordinates: [CLLocationCoordinate2D])] = moves.map { move in
+            let fallback = MoveRouteGeometry.rawCoordinates(for: move)
+            let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
+            let coordinates = move.manualRouteCoordinates ?? move.cachedRouteCoordinates(for: signature) ?? fallback
+            return (move.transportMode, coordinates)
+        }
+
+        let total = tracks.reduce(0) { $0 + $1.coordinates.count }
+        let stride = max(total / max(limit, 1), 1)
+
+        return tracks.compactMap { mode, coordinates in
+            guard coordinates.count > 1 else { return nil }
+
+            if mode == .plane,
+               PlaneRouteGeometry.lacksRecordedTrack(coordinates),
+               let start = coordinates.first,
+               let end = coordinates.last {
+                let crosses = RouteCoordinateOps.crossesAntimeridian(from: start, to: end)
+                return TimelineWidgetRouteSegment(
+                    points: PlaneRouteGeometry.arcCoordinates(from: coordinates)
+                        .map(TimelineWidgetRoutePoint.init),
+                    shadow: crosses ? [] : [start, end].map(TimelineWidgetRoutePoint.init),
+                    isPlane: true
+                )
             }
 
-        guard !rawCoordinates.isEmpty else { return [] }
-        let stride = max(rawCoordinates.count / max(limit, 1), 1)
-        let sampled = rawCoordinates.enumerated().compactMap { index, coordinate in
-            index.isMultiple(of: stride) ? coordinate : nil
+            var sampled = coordinates.enumerated().compactMap { index, coordinate in
+                index.isMultiple(of: stride) ? coordinate : nil
+            }
+            if let last = coordinates.last,
+               let sampledLast = sampled.last,
+               sampledLast.latitude != last.latitude || sampledLast.longitude != last.longitude {
+                sampled.append(last)
+            }
+            return TimelineWidgetRouteSegment(
+                points: sampled.map(TimelineWidgetRoutePoint.init),
+                shadow: [],
+                isPlane: mode == .plane
+            )
         }
-        return sampled.map(TimelineWidgetRoutePoint.init)
     }
 }

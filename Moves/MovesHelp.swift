@@ -143,6 +143,8 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 .init("Real Route Tracking", bullets: [
                     "Start a route-tracking session from the Tracking controls when you need a detailed path for a trip.",
                     "The session records more frequent GPS locations and uses more battery. It is time-limited; use the status shown in Moves, Live Activity, or Watch when available to check whether it is active.",
+                    "Optionally, \"Start when I start moving\" (Settings → Tracking → Route Tracking, on by default) starts a 30-minute session automatically after about 30 seconds of walking, running or cycling. It is best effort, because iOS only delivers motion updates while Moves is running, and it can be turned off.",
+                    "To inspect what iOS actually delivered, choose Show Raw Location Fixes from the toolbar (More menu on iPhone). Each fix appears as an unconnected dot on the map; it is the same as Settings → Route display → Raw OS Location Fixes.",
                     "Stop tracking when the trip ends. The saved route retains its recorded GPS geometry."
                 ]),
                 .init("Gaps and estimates", paragraphs: [
@@ -273,6 +275,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
             [
                 .init("Widgets and Shortcuts", paragraphs: [
                     "Moves provides supported widgets and App Intents on compatible Apple platforms. Add a widget from the system widget gallery or find Moves actions in Shortcuts; the actions offered depend on the device and installed app version.",
+                    "Edit the Moves Today widget to choose a green, map, or green-tinted map background. The map styles draw today\u{2019}s track on iPhone home screen widgets and fall back to green when no track has been recorded yet.",
                     "Available actions can include tracking controls, status, timeline summaries, and export. Check the Shortcuts action description before running an action that changes tracking or creates a file."
                 ]),
                 .init("Apple Watch", paragraphs: [

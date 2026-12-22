@@ -1,19 +1,50 @@
+import AppIntents
 import SwiftUI
 import WidgetKit
+#if os(iOS)
+import MapKit
+import UIKit
+#endif
+
+enum MovesWidgetBackgroundStyle: String, AppEnum {
+    case green
+    case map
+    case tintedMap
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Background"
+    static let caseDisplayRepresentations: [MovesWidgetBackgroundStyle: DisplayRepresentation] = [
+        .green: "Green",
+        .map: "Map",
+        .tintedMap: "Green-tinted map"
+    ]
+}
+
+/// Background chosen for the current entry. `mapImageData` is a pre-rendered PNG of today's track.
+struct MovesWidgetBackgroundSpec {
+    var style: MovesWidgetBackgroundStyle = .green
+    var mapImageData: Data?
+}
+
+extension EnvironmentValues {
+    @Entry var movesBackground = MovesWidgetBackgroundSpec()
+}
 
 struct MovesWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: TimelineWidgetSnapshot
     let showsTransportBreakdown: Bool
+    let background: MovesWidgetBackgroundSpec
 
     init(
         date: Date,
         snapshot: TimelineWidgetSnapshot,
-        showsTransportBreakdown: Bool = true
+        showsTransportBreakdown: Bool = true,
+        background: MovesWidgetBackgroundSpec = MovesWidgetBackgroundSpec()
     ) {
         self.date = date
         self.snapshot = snapshot
         self.showsTransportBreakdown = showsTransportBreakdown
+        self.background = background
     }
 }
 
@@ -38,6 +69,11 @@ struct MovesWidgetRootView: View {
     let entry: MovesWidgetEntry
 
     var body: some View {
+        content.environment(\.movesBackground, entry.background)
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch family {
         case .systemSmall:
             MovesSmallWidget(
@@ -56,13 +92,17 @@ struct MovesWidgetRootView: View {
             )
         case .accessoryCircular:
             MovesCircularAccessory(snapshot: entry.snapshot)
+                .containerBackground(.fill.tertiary, for: .widget)
         case .accessoryRectangular:
             MovesRectangularAccessory(snapshot: entry.snapshot)
+                .containerBackground(.fill.tertiary, for: .widget)
         case .accessoryInline:
             MovesInlineAccessory(snapshot: entry.snapshot)
+                .containerBackground(.fill.tertiary, for: .widget)
         #if os(watchOS)
         case .accessoryCorner:
             MovesCornerAccessory(snapshot: entry.snapshot)
+                .containerBackground(.fill.tertiary, for: .widget)
         #endif
         @unknown default:
             MovesSmallWidget(snapshot: entry.snapshot)
@@ -75,28 +115,44 @@ struct MovesSmallWidget: View {
     var showsTransportBreakdown = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
                 Image("M")
-                    .foregroundStyle(Color("MovesRouteTracking"))
-                Spacer()
-                Text(verbatim: "\(snapshot.visitedLocationCount)")
-                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 4)
+                Text(snapshot.dayTitle)
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
             }
-
-            Spacer(minLength: 4)
 
             Text(distanceText(snapshot.totalDistanceMeters))
                 .font(.system(size: 28, weight: .bold, design: .rounded))
-                .minimumScaleFactor(0.7)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
 
-            Text(
-                showsTransportBreakdown
-                    ? (snapshot.primaryTransportMetric?.title ?? "Moved")
-                    : "\(snapshot.visitedLocationCount) places visited"
-            )
-                .font(.caption.weight(.semibold))
+            Spacer(minLength: 0)
+
+            if showsTransportBreakdown, !snapshot.transportMetrics.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(snapshot.transportMetrics.prefix(2)) { metric in
+                        HStack(spacing: 6) {
+                            Image(systemName: metric.symbolName)
+                                .frame(width: 16)
+                                .foregroundStyle(Color(metric.colorAssetName))
+                            Text(distanceText(metric.distanceMeters))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+            }
+
+            Label("\(snapshot.visitedLocationCount) places", systemImage: "mappin.and.ellipse")
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -230,7 +286,7 @@ struct MovesMetricBar: View {
 
             GeometryReader { proxy in
                 Capsule()
-                    .fill(.secondary.opacity(0.18))
+                    .fill(.white.opacity(0.25))
                     .overlay(alignment: .leading) {
                         Capsule()
                             .fill(Color(metric.colorAssetName))
@@ -297,19 +353,143 @@ struct MovesCornerAccessory: View {
 
 extension View {
     func movesWidgetBackground() -> some View {
-        padding()
+        modifier(MovesWidgetBackgroundModifier())
+    }
+}
+
+private struct MovesWidgetBackgroundModifier: ViewModifier {
+    @Environment(\.movesBackground) private var background
+
+    func body(content: Content) -> some View {
+        content
+            .padding()
+            .foregroundStyle(.white)
             .containerBackground(for: .widget) {
-                LinearGradient(
-                    colors: [
-                        Color("MovesWidgetBackgroundTop"),
-                        Color("MovesWidgetBackgroundBottom")
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
+                MovesWidgetBackgroundView(spec: background)
             }
     }
 }
+
+private struct MovesWidgetBackgroundView: View {
+    let spec: MovesWidgetBackgroundSpec
+
+    private let green = LinearGradient(
+        colors: [
+            Color(red: 0.16, green: 0.55, blue: 0.30),
+            Color(red: 0.09, green: 0.40, blue: 0.22)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    var body: some View {
+        #if os(iOS)
+        if spec.style != .green,
+           let data = spec.mapImageData,
+           let image = UIImage(data: data) {
+            ZStack {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                if spec.style == .tintedMap {
+                    green.opacity(0.78)
+                } else {
+                    // Keeps the white text readable on top of a light map.
+                    LinearGradient(
+                        colors: [.black.opacity(0.55), .black.opacity(0.15), .black.opacity(0.45)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            }
+        } else {
+            green
+        }
+        #else
+        green
+        #endif
+    }
+}
+
+#if os(iOS)
+/// Renders today's track on a map image for the widget background.
+enum MovesWidgetMapRenderer {
+    static func pngData(
+        segments: [TimelineWidgetRouteSegment],
+        size: CGSize,
+        whiteRoute: Bool
+    ) async -> Data? {
+        guard size.width > 0, size.height > 0 else { return nil }
+
+        func coordinate(_ point: TimelineWidgetRoutePoint) -> CLLocationCoordinate2D {
+            CLLocationCoordinate2D(latitude: point.latitude, longitude: point.longitude)
+        }
+
+        let coordinates = segments.flatMap(\.points).map(coordinate)
+        guard coordinates.count > 1 else { return nil }
+        let latitudes = coordinates.map(\.latitude)
+        let longitudes = coordinates.map(\.longitude)
+        guard let minLat = latitudes.min(), let maxLat = latitudes.max(),
+              let minLon = longitudes.min(), let maxLon = longitudes.max() else { return nil }
+
+        let region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(
+                latitude: (minLat + maxLat) / 2,
+                longitude: (minLon + maxLon) / 2
+            ),
+            span: MKCoordinateSpan(
+                latitudeDelta: min(max((maxLat - minLat) * 1.5, 0.01), 170),
+                longitudeDelta: min(max((maxLon - minLon) * 1.5, 0.01), 350)
+            )
+        )
+
+        let options = MKMapSnapshotter.Options()
+        options.region = region
+        options.size = size
+        options.scale = 2
+        options.traitCollection = UITraitCollection(userInterfaceStyle: whiteRoute ? .dark : .light)
+
+        guard let snapshot = try? await MKMapSnapshotter(options: options).start() else { return nil }
+
+        let routeColor = whiteRoute
+            ? UIColor.white
+            : (UIColor(named: "MovesRouteTracking") ?? .systemBlue)
+
+        let image = UIGraphicsImageRenderer(size: snapshot.image.size).image { _ in
+            snapshot.image.draw(at: .zero)
+
+            func stroke(_ points: [TimelineWidgetRoutePoint], width: CGFloat, color: UIColor) {
+                guard points.count > 1 else { return }
+                let path = UIBezierPath()
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                path.lineWidth = width
+                var previous: CLLocationCoordinate2D?
+                for point in points {
+                    let coordinate = coordinate(point)
+                    let position = snapshot.point(for: coordinate)
+                    if let previous, abs(previous.longitude - coordinate.longitude) < 180 {
+                        path.addLine(to: position)
+                    } else {
+                        path.move(to: position)
+                    }
+                    previous = coordinate
+                }
+                color.setStroke()
+                path.stroke()
+            }
+
+            for segment in segments {
+                // Flights known only by their ends: faint straight line under the arc.
+                stroke(segment.shadow, width: 2.5, color: routeColor.withAlphaComponent(0.32))
+                stroke(segment.points, width: segment.isPlane ? 6.5 : 6, color: UIColor.black.withAlphaComponent(0.35))
+                stroke(segment.points, width: segment.isPlane ? 4.5 : 4, color: routeColor)
+            }
+        }
+        return image.pngData()
+    }
+}
+#endif
 
 func distanceText(_ meters: Double) -> String {
     Measurement(value: max(meters, 0), unit: UnitLength.meters)

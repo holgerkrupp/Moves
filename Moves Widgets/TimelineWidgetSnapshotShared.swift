@@ -17,6 +17,17 @@ struct TimelineWidgetTransportMetric: Codable, Hashable, Identifiable {
     let distanceMeters: Double
 }
 
+struct TimelineWidgetRoutePoint: Codable, Hashable {
+    let latitude: Double
+    let longitude: Double
+}
+
+struct TimelineWidgetRouteSegment: Codable, Hashable {
+    let points: [TimelineWidgetRoutePoint]
+    let shadow: [TimelineWidgetRoutePoint]
+    let isPlane: Bool
+}
+
 struct TimelineWidgetSnapshot: Codable, Hashable {
     let generatedAt: Date
     let dayKey: String
@@ -25,6 +36,8 @@ struct TimelineWidgetSnapshot: Codable, Hashable {
     let visitedLocationCount: Int
     let moveCount: Int
     let transportMetrics: [TimelineWidgetTransportMetric]
+    /// Missing in snapshots saved before the widget drew maps.
+    let routeSegments: [TimelineWidgetRouteSegment]?
 
     static let placeholder = TimelineWidgetSnapshot(
         generatedAt: .now,
@@ -48,7 +61,8 @@ struct TimelineWidgetSnapshot: Codable, Hashable {
                 colorAssetName: "MovesTransportCycling",
                 distanceMeters: 4_120
             )
-        ]
+        ],
+        routeSegments: []
     )
 
     var primaryTransportMetric: TimelineWidgetTransportMetric? {
