@@ -357,6 +357,7 @@ struct MovesApp: App {
               let multiDevicePresenceManager = runtime.multiDevicePresenceManager else { return }
 
         MovesStartupInstrumentation.event("activeServicesStart")
+        runtime.routeFileImporter?.resumeInterruptedImport()
         Task {
             if captureManager.isLocationTrackingAvailable {
                 multiDevicePresenceManager.refreshPresence()
@@ -378,8 +379,12 @@ struct MovesApp: App {
         runtime.startDeferredRuntimeServices()
         cloudDataPresencePublisher.startObserving()
         locationServiceSyncManager.startObserving()
-        runtime.importCoordinator?.restorePersistedStateIfNeeded()
-        runtime.routeFileImporter?.restorePersistedStateIfNeeded()
+        // As a test host, the app would take over the imports its tests are running.
+        if !ProcessInfo.processInfo.isRunningUnitTests {
+            runtime.importCoordinator?.restorePersistedStateIfNeeded()
+            runtime.routeFileImporter?.restorePersistedStateIfNeeded()
+            runtime.routeFileImporter?.resumeInterruptedImport()
+        }
         runtime.importedRouteDataSummary?.startObserving()
         MovesStartupInstrumentation.event("deferredMaintenanceStart")
         DailyTimelineBackup.scheduleNextRun()

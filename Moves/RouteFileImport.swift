@@ -1321,6 +1321,13 @@ final class RouteFileImporter: ObservableObject {
     }
 
     var isImporting: Bool { state == .running }
+
+    /// Finished and known files. The total grows while a folder or archive is still being read.
+    var fileCounts: (completed: Int, total: Int) {
+        let counters = importCoordinator.jobs.first { $0.id == activeJobID }?.counters ?? .init()
+        return (counters.completedItemCount, max(counters.itemCount, counters.completedItemCount + 1))
+    }
+
     var canResume: Bool { state == .paused || state == .failed || (state == .idle && RouteFileImportStore.state != nil) }
 
     @discardableResult
@@ -3411,16 +3418,11 @@ enum RouteFileImportBackgroundTask {
         try? BGTaskScheduler.shared.submit(request)
     }
 
-    /// Submits the iOS 26 continuous task for a long import explicitly started by the user.
-    /// Returns false when the system cannot accept an immediate continuation, allowing the
-    /// caller to keep the foreground execution path.
+    /// Asks the system to keep an import running that the user just started or resumed, even
+    /// after they leave the app. Without it the import still runs while Moves is open.
     #if !targetEnvironment(macCatalyst)
     @available(iOS 26.0, *)
-    @discardableResult
-    static func startUserInitiated() -> Bool {
-        guard let state = RouteFileImportStore.state,
-              state.state == .running,
-              state.nextIndex < state.files.count else { return false }
+    static func startUserInitiated() {
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: continuedTaskIdentifier)
         let request = BGContinuedProcessingTaskRequest(
             identifier: continuedTaskIdentifier,
@@ -3428,12 +3430,20 @@ enum RouteFileImportBackgroundTask {
             subtitle: "Moves is importing your route files"
         )
         request.strategy = .fail
-        do {
-            try BGTaskScheduler.shared.submit(request)
-            return true
-        } catch {
-            return false
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    /// The system ends a continued task that stops reporting progress.
+    @available(iOS 26.0, *)
+    @MainActor
+    private static func reportProgress(of importer: RouteFileImporter, to task: BGContinuedProcessingTask) async {
+        while importer.isImporting, !Task.isCancelled {
+            let counts = importer.fileCounts
+            task.progress.totalUnitCount = Int64(counts.total)
+            task.progress.completedUnitCount = Int64(counts.completed)
+            try? await Task.sleep(for: .seconds(1))
         }
+        task.progress.completedUnitCount = task.progress.totalUnitCount
     }
     #endif
 
@@ -3444,6 +3454,11 @@ enum RouteFileImportBackgroundTask {
                 let importer = try sharedImporter { try MovesApp.makeModelContainer() }
                 importer.restorePersistedStateIfNeeded()
                 importer.resumeInterruptedImport()
+                #if !targetEnvironment(macCatalyst)
+                if #available(iOS 26.0, *), let continued = task as? BGContinuedProcessingTask {
+                    await reportProgress(of: importer, to: continued)
+                }
+                #endif
                 await importer.waitUntilIdle()
                 task.setTaskCompleted(success: importer.state != .failed && importer.state != .paused)
             } catch {

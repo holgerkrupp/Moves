@@ -388,10 +388,22 @@ final class ImportCoordinator: ObservableObject {
                 ?? "The route files could not be added to the import queue."
             return false
         }
+        continueInBackground()
         return true
     }
 
-    func resumeRouteImport() { routeFileImporter?.resume() }
+    func resumeRouteImport() {
+        guard let routeFileImporter, !routeFileImporter.isImporting else { return }
+        routeFileImporter.resume()
+        if routeFileImporter.isImporting { continueInBackground() }
+    }
+
+    private func continueInBackground() {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        RouteFileImportBackgroundTask.startUserInitiated()
+        #endif
+    }
+
     func pauseRouteImport() { routeFileImporter?.pause() }
     func cancelRouteImport() { routeFileImporter?.cancel() }
 

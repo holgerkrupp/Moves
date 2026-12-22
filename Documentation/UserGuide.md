@@ -195,6 +195,15 @@ not contribute rows. Export does not reconstruct discarded observations and is
 independent of Route appearance. Files contain precise location history; choose
 the intended save or share destination.
 
+## Pausing, stopping and interrupted imports
+
+The import queue can pause, resume, restart or stop an import. **Stop Import**
+ends it at once and keeps the routes that were already imported. An import that
+was cut off, for example because iOS closed Moves, continues by itself the next
+time Moves is open or gets background time. An import you paused waits until you
+resume it. On iPhone and iPad, iOS can keep an import you started running after
+you leave Moves and shows its progress; iOS decides whether and for how long.
+
 ## Large imports and Google Location History
 
 Import options include **Largest file to import** (100 MB by default, 500 MB,

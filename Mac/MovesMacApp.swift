@@ -1679,6 +1679,11 @@ private struct MovesMacBrowser: View {
             }
         }
         .task {
+            guard !ProcessInfo.processInfo.isRunningUnitTests else { return }
+            importer.restorePersistedStateIfNeeded()
+            importer.resumeInterruptedImport()
+        }
+        .task {
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             importedRouteDataSummary.refresh()

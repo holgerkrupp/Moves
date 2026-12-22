@@ -211,7 +211,8 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 .init("Choose import options", bullets: [
                     "Automatic mapping infers a mode from route metadata and geometry; a dedicated mode applies your selection; Raw keeps the original points without route matching.",
                     "When times overlap existing data, choose whether to keep existing data, skip dates that already have data, expand around existing ranges, or overwrite overlapping ranges.",
-                    "Review the import queue to monitor progress and pause, resume, retry, or inspect failed work where available. Already committed files remain when a later file fails."
+                    "Review the import queue to monitor progress and pause, resume, retry, or inspect failed work where available. Already committed files remain when a later file fails.",
+                    "Stop Import ends an import and keeps the routes that were already imported. An import that was cut off continues by itself when Moves runs again; one you paused waits until you resume it. On iPhone and iPad, iOS can keep an import running after you leave Moves."
                 ]),
                 .init("Large files and Google Location History", bullets: [
                     "Use “Largest file to import” in the import options to allow files larger than 100 MB. Very large GeoJSON files can run out of memory.",

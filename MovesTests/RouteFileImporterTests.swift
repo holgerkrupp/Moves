@@ -73,15 +73,17 @@ final class RouteFileImporterTests: XCTestCase {
         importer.pause()
         try await wait { importer.state == .paused }
 
-        let moved = directory.appendingPathExtension("moved")
-        try FileManager.default.moveItem(at: directory, to: moved)
+        // Deleted rather than moved: a bookmark would still find a moved folder.
+        let backup = directory.appendingPathExtension("backup")
+        try FileManager.default.copyItem(at: directory, to: backup)
+        try FileManager.default.removeItem(at: directory)
         importer.resume()
         try await wait(seconds: 10) { !importer.isImporting }
         XCTAssertEqual(importer.state, .failed)
         XCTAssertNotNil(importer.lastErrorMessage)
         XCTAssertEqual(importer.importCoordinator.jobs.first?.state, .failed)
 
-        try FileManager.default.moveItem(at: moved, to: directory)
+        try FileManager.default.moveItem(at: backup, to: directory)
         await importer.resumeAndWait()
         XCTAssertEqual(importer.state, .completed)
         XCTAssertEqual(try moveCount(container), files.count)
