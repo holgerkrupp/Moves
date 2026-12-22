@@ -262,7 +262,7 @@ private struct ImportQueueJobRow: View {
             }
             if let progress = job.counters.progress {
                 ProgressView(value: progress)
-                    .accessibilityLabel("Progress for (job.displayName)")
+                    .accessibilityLabel("Progress for \(job.displayName)")
             }
             if hasCounters {
                 Text(counterText)
@@ -272,7 +272,7 @@ private struct ImportQueueJobRow: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Import (job.displayName)")
+        .accessibilityLabel("Import \(job.displayName)")
         .accessibilityValue(statusText + (hasCounters ? ", " + counterText : ""))
     }
 
@@ -296,7 +296,7 @@ private struct ImportQueueJobRow: View {
                 .font(.title3)
         }
         .menuOrder(.fixed)
-        .accessibilityLabel("Actions for (job.displayName)")
+        .accessibilityLabel("Actions for \(job.displayName)")
     }
 
     private var statusText: String {

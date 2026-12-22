@@ -1008,12 +1008,12 @@
         }
       }
     },
-    "Actions for (job.displayName)" : {
+    "Actions for %@" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "machine_translated",
-            "value" : "Aktionen für (job.displayName)"
+            "value" : "Aktionen für %@"
           }
         }
       }
@@ -3993,12 +3993,12 @@
         }
       }
     },
-    "Import (job.displayName)" : {
+    "Import %@" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "machine_translated",
-            "value" : "Importieren (job.displayName)"
+            "value" : "Importieren %@"
           }
         }
       }
@@ -6681,12 +6681,12 @@
         }
       }
     },
-    "Progress for (job.displayName)" : {
+    "Progress for %@" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "machine_translated",
-            "value" : "Fortschritt für (job.displayName)"
+            "value" : "Fortschritt für %@"
           }
         }
       }
