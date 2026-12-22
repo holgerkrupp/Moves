@@ -1,6 +1,226 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Arrival airport" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zielflughafen"
+          }
+        }
+      }
+    },
+    "Check and Save Key" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel prüfen und sichern"
+          }
+        }
+      }
+    },
+    "Departed %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abflug %@"
+          }
+        }
+      }
+    },
+    "Departure airport" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abflughafen"
+          }
+        }
+      }
+    },
+    "Find Flights" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flüge suchen"
+          }
+        }
+      }
+    },
+    "Flight data by FlightAware" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugdaten von FlightAware"
+          }
+        }
+      }
+    },
+    "Flight Path (FlightAware)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugweg (FlightAware)"
+          }
+        }
+      }
+    },
+    "Flight path from FlightAware" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugweg von FlightAware"
+          }
+        }
+      }
+    },
+    "FlightAware could not answer (%lld)." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware konnte nicht antworten (%lld)."
+          }
+        }
+      }
+    },
+    "FlightAware did not accept your key. Check it in Settings → Integrations." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware hat deinen Schlüssel nicht akzeptiert. Prüfe ihn unter Einstellungen → Integrationen."
+          }
+        }
+      }
+    },
+    "FlightAware did not return this older flight. Flights more than 10 days old need a FlightAware Standard plan." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware hat diesen älteren Flug nicht geliefert. Für Flüge, die mehr als 10 Tage zurückliegen, ist ein FlightAware-Standard-Tarif nötig."
+          }
+        }
+      }
+    },
+    "FlightAware has no recorded path for this flight." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware hat für diesen Flug keinen aufgezeichneten Flugweg."
+          }
+        }
+      }
+    },
+    "FlightAware’s request limit is reached. Wait a minute and try again, or check your account’s usage." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Anfragelimit von FlightAware ist erreicht. Warte eine Minute und versuche es erneut, oder prüfe den Verbrauch in deinem Konto."
+          }
+        }
+      }
+    },
+    "Flights" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flüge"
+          }
+        }
+      }
+    },
+    "Load Real Flight Path…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Echten Flugweg laden …"
+          }
+        }
+      }
+    },
+    "Load the path a plane really flew with your own FlightAware AeroAPI key, from a flight’s actions menu. A search sends the two airport codes and a time window to FlightAware. A Personal key reaches back 10 days and is for personal use; older flights need a Standard plan. FlightAware’s prices and terms apply." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lade mit deinem eigenen FlightAware-AeroAPI-Schlüssel im Aktionsmenü eines Flugs den tatsächlich geflogenen Weg. Eine Suche sendet die beiden Flughafencodes und ein Zeitfenster an FlightAware. Ein Personal-Schlüssel reicht 10 Tage zurück und ist für den privaten Gebrauch; ältere Flüge erfordern einen Standard-Tarif. Es gelten die Preise und Bedingungen von FlightAware."
+          }
+        }
+      }
+    },
+    "No airport nearby" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Flughafen in der Nähe"
+          }
+        }
+      }
+    },
+    "No flight between these airports around this time." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Flug zwischen diesen Flughäfen um diese Zeit."
+          }
+        }
+      }
+    },
+    "On iPhone and iPad, a flight’s details can look up its flight number with your own AeroDataBox key, entered in Settings → Integrations. A search sends the approximate start and end of the flight and its departure time to AeroDataBox. Nothing is saved until you confirm a flight." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf iPhone und iPad lässt sich in den Details eines Flugs die Flugnummer mit deinem eigenen AeroDataBox-Schlüssel suchen, den du unter Einstellungen → Integrationen einträgst. Eine Suche sendet den ungefähren Start- und Zielort des Flugs und die Abflugzeit an AeroDataBox. Nichts wird gesichert, bis du einen Flug bestätigst."
+          }
+        }
+      }
+    },
+    "On iPhone and iPad, Load Real Flight Path… in a flight’s actions menu replaces the drawn arc with the path the plane flew. It appears once you add your own FlightAware AeroAPI key in Settings → Integrations. A search sends the two airport codes and a time window to FlightAware. A Personal key reaches back 10 days; older flights need a FlightAware Standard plan. Revert removes the path again." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf iPhone und iPad ersetzt „Echten Flugweg laden …“ im Aktionsmenü eines Flugs den gezeichneten Bogen durch den tatsächlich geflogenen Weg. Die Aktion erscheint, sobald du unter Einstellungen → Integrationen deinen eigenen FlightAware-AeroAPI-Schlüssel einträgst. Eine Suche sendet die beiden Flughafencodes und ein Zeitfenster an FlightAware. Ein Personal-Schlüssel reicht 10 Tage zurück; ältere Flüge erfordern einen FlightAware-Standard-Tarif. „Zurücksetzen“ entfernt den Weg wieder."
+          }
+        }
+      }
+    },
+    "Real Flight Path" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Echter Flugweg"
+          }
+        }
+      }
+    },
+    "Sends the two airport codes and a time window to FlightAware, using your key. Each search and each path counts against your FlightAware usage." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sendet mit deinem Schlüssel die beiden Flughafencodes und ein Zeitfenster an FlightAware. Jede Suche und jeder Flugweg zählt zu deinem FlightAware-Verbrauch."
+          }
+        }
+      }
+    },
     "Time Zone" : {
       "localizations" : {
         "de" : {
@@ -5984,16 +6204,6 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Älteste zuerst"
-          }
-        }
-      }
-    },
-    "On iPhone and iPad, a flight’s details can look up its flight number with your own AeroDataBox key, entered in Settings → Integrations. A search sends the approximate start and end of the flight and its departure time to AeroDataBox. Nothing is saved until you confirm a flight. Actual flight paths are not downloaded." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Auf iPhone und iPad kann in den Details eines Fluges die Flugnummer mit deinem eigenen AeroDataBox-Schlüssel nachgeschlagen werden, den du unter Einstellungen → Integrationen einträgst. Eine Suche sendet ungefähren Start und Ziel des Fluges sowie die Abflugzeit an AeroDataBox. Gespeichert wird erst, wenn du einen Flug bestätigst. Tatsächliche Flugrouten werden nicht geladen."
           }
         }
       }

@@ -928,6 +928,7 @@ private struct SettingsIntegrationDetailView: View {
 
             if FlightLookupAccess.isAllowed {
                 FlightLookupSettingsSection()
+                FlightPathSettingsSection()
             }
         }
         .listStyle(.insetGrouped)
@@ -984,6 +985,63 @@ private struct FlightLookupSettingsSection: View {
             guard let saved = AeroDataBoxCredentials.load() else { return }
             gateway = saved.gateway
             isSaved = true
+        }
+    }
+}
+
+private struct FlightPathSettingsSection: View {
+    @State private var key = ""
+    @State private var isSaved = false
+    @State private var isChecking = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Section {
+            if isSaved {
+                Label("Key saved on this device", systemImage: "checkmark.circle.fill")
+                Button("Remove Key", role: .destructive) {
+                    FlightAwareKey.remove()
+                    isSaved = false
+                }
+            } else {
+                SecureField("API key", text: $key)
+                    .textContentType(.password)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Check and Save Key") {
+                    Task { await checkAndSave() }
+                }
+                .disabled(isChecking || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Link("Get a key", destination: FlightAwareProvider.signupURL)
+            }
+            if let errorMessage {
+                Text(errorMessage).foregroundStyle(.red)
+            }
+        } header: {
+            Text("Flight Path (FlightAware)")
+        } footer: {
+            Text("Load the path a plane really flew with your own FlightAware AeroAPI key, from a flight’s actions menu. A search sends the two airport codes and a time window to FlightAware. A Personal key reaches back 10 days and is for personal use; older flights need a Standard plan. FlightAware’s prices and terms apply.")
+        }
+        .task {
+            isSaved = FlightAwareKey.load() != nil
+        }
+    }
+
+    private func checkAndSave() async {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        isChecking = true
+        defer { isChecking = false }
+        errorMessage = nil
+        do {
+            try await FlightAwareProvider(key: trimmed).verifyKey()
+            isSaved = FlightAwareKey.save(trimmed)
+            if isSaved {
+                key = ""
+            } else {
+                errorMessage = String(localized: "The key could not be saved.")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

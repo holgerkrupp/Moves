@@ -135,7 +135,22 @@ and its departure time to AeroDataBox through the service that issued the key.
 It uses two airport searches and one departure list, and looks for departures
 from three hours before the recorded start to nine hours after it. Nothing is
 saved until you confirm a flight. Plans limit how far back you can search, free
-plans are for non-commercial use, and actual flight paths are not downloaded.
+plans are for non-commercial use, and this lookup does not download flight paths.
+
+## Real flight path
+
+On iPhone and iPad, **Load Real Flight Path…** in a flight's actions menu
+replaces the drawn arc with the path the plane flew. The action appears once you
+add your own FlightAware AeroAPI key in **Settings → Integrations**; the key is
+checked when you save it and stays in this device's Keychain. Choose the two
+airports, tap **Find Flights**, then tap your flight. A search sends the two
+airport codes and a time window to FlightAware. Each search and each path counts
+against your FlightAware usage.
+
+A Personal key reaches back 10 days and is for personal use. Older flights need
+a FlightAware Standard plan. The path is saved as the flight's route and syncs
+and exports like a route you redraw; it is not recorded GPS. **Revert** removes
+it. Your recorded points and times do not change.
 
 If you have set the same motorized mode (car, motorcycle, train or boat) by hand
 on at least two earlier trips between two places, and chose it more often than

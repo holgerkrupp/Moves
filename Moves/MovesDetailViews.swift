@@ -486,6 +486,8 @@ struct MoveMapDetailView: View {
     @State private var isShowingSplitError = false
     @State private var isShowingFlightMatching = false
     @State private var isShowingFlightMerge = false
+    @State private var isShowingFlightPath = false
+    @State private var hasFlightPathKey = false
 
     private var activeRenderedRoute: RenderedRoute {
         RenderedRoute(
@@ -672,6 +674,17 @@ struct MoveMapDetailView: View {
         .sheet(isPresented: $isShowingFlightMerge) {
             FlightMergeView(anchor: segment)
         }
+        .sheet(isPresented: $isShowingFlightPath) {
+            FlightPathView(segment: segment, routeCoordinates: routeCoordinates) { coordinates in
+                setManualRouteEditing(false)
+                routeCoordinates = coordinates
+                camera = .region(MapRegionFactory.region(for: coordinates))
+                refreshMoveGPXShareFile()
+            }
+        }
+        .onAppear {
+            hasFlightPathKey = FlightLookupAccess.isAllowed && FlightAwareKey.load() != nil
+        }
         .task(id: "\(routeRefreshKey)|\(routeDisplayMode.rawValue)") {
             guard RawLocationFixPresentation.schedulesRouteMatching(in: routeDisplayMode) else { return }
             await refreshRouteCoordinates()
@@ -802,6 +815,9 @@ struct MoveMapDetailView: View {
                         if metadata.providerSourceIdentifier == AeroDataBoxProvider.sourceIdentifier {
                             Link("Flight data by AeroDataBox", destination: AeroDataBoxProvider.attributionURL)
                                 .font(.caption2)
+                        } else if metadata.providerSourceIdentifier == FlightAwareProvider.sourceIdentifier {
+                            Link("Flight data by FlightAware", destination: FlightAwareProvider.attributionURL)
+                                .font(.caption2)
                         }
                     } else if FlightLookupAccess.isAllowed {
                         Button {
@@ -816,7 +832,10 @@ struct MoveMapDetailView: View {
                 }
                 if segment.hasManualRouteCoordinates {
                     HStack(spacing: 10) {
-                        Label("Manual route", systemImage: "hand.draw.fill")
+                        Label(
+                            segment.hasDownloadedFlightPath ? "Flight path from FlightAware" : "Manual route",
+                            systemImage: segment.hasDownloadedFlightPath ? "airplane" : "hand.draw.fill"
+                        )
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .foregroundStyle(activeRenderedRoute.tint)
 
@@ -945,6 +964,15 @@ struct MoveMapDetailView: View {
                 isShowingFlightMerge = true
             } label: {
                 Label("Merge into Flight…", systemImage: "arrow.triangle.merge")
+            }
+
+            if hasFlightPathKey, segment.transportMode == .plane {
+                Button {
+                    isShowingFlightPath = true
+                } label: {
+                    Label("Load Real Flight Path…", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                }
+                .disabled(isSavingManualRoute)
             }
 
             Button {
@@ -1292,6 +1320,7 @@ struct MoveMapDetailView: View {
 
         let previousMode = segment.transportMode
         let previousManualRouteCoordinatesData = segment.manualRouteCoordinatesData
+        let previousFlightMetadataData = segment.flightMetadataData
         segment.setTransportMode(newMode, provenance: .manual)
         segment.clearCachedRouteCoordinates()
         segment.clearManualRouteCoordinates()
@@ -1315,6 +1344,7 @@ struct MoveMapDetailView: View {
         } catch {
             segment.setTransportMode(previousMode, provenance: .manual)
             segment.manualRouteCoordinatesData = previousManualRouteCoordinatesData
+            segment.flightMetadataData = previousFlightMetadataData
             routeCoordinates = segment.manualRouteCoordinates ?? MoveRouteGeometry.rawCoordinates(for: segment)
             refreshMoveGPXShareFile()
             print("Failed to save move transport mode: \(error.localizedDescription)")
@@ -1510,7 +1540,12 @@ struct MoveMapDetailView: View {
     private func revertManualRoute() {
         guard segment.hasManualRouteCoordinates else { return }
         isSavingManualRoute = true
+        let wasFlightPath = segment.hasDownloadedFlightPath
         segment.clearManualRouteCoordinates()
+        if wasFlightPath {
+            routeCoordinates = MoveRouteGeometry.rawCoordinates(for: segment)
+            segment.distanceMeters = routeDistance(for: routeCoordinates)
+        }
 
         do {
             try modelContext.save()
@@ -1858,6 +1893,161 @@ private struct FlightMatchingView: View {
         } catch {
             modelContext.rollback()
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Picks the flight on FlightAware and shows its recorded path as the move's
+/// route. Nothing is sent before the user taps Find Flights.
+private struct FlightPathView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+
+    let segment: MoveSegment
+    let routeCoordinates: [CLLocationCoordinate2D]
+    let onLoad: ([CLLocationCoordinate2D]) -> Void
+
+    @State private var airports = FlightAirportResolution(originCandidates: [], destinationCandidates: [])
+    @State private var originCode = ""
+    @State private var destinationCode = ""
+    @State private var flights: [FlightAwareProvider.Flight]?
+    @State private var errorMessage: String?
+    @State private var work: Task<Void, Never>?
+
+    private var origin: AirportCandidate? { airports.originCandidates.first { $0.id == originCode } }
+    private var destination: AirportCandidate? { airports.destinationCandidates.first { $0.id == destinationCode } }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    airportPicker("Departure airport", candidates: airports.originCandidates, selection: $originCode)
+                    airportPicker("Arrival airport", candidates: airports.destinationCandidates, selection: $destinationCode)
+                    Button("Find Flights") { findFlights() }
+                        .disabled(origin == nil || destination == nil || work != nil)
+                } footer: {
+                    Text("Sends the two airport codes and a time window to FlightAware, using your key. Each search and each path counts against your FlightAware usage.")
+                }
+
+                if work != nil {
+                    ProgressView()
+                }
+                if let errorMessage {
+                    Text(errorMessage).foregroundStyle(.red)
+                }
+                if let flights {
+                    Section("Flights") {
+                        if flights.isEmpty {
+                            Text("No flight between these airports around this time.")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(flights) { flight in
+                            Button {
+                                load(flight)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: flight.candidate.displayFlightNumber)
+                                        .font(.headline)
+                                    if let departure = flight.candidate.departure {
+                                        Text("Departed \(PlaceClock.text(departure, at: segment.startPlace, date: .abbreviated, time: .shortened))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .disabled(work != nil)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Real Flight Path")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(role: .cancel) { dismiss() }
+                }
+            }
+        }
+        .onAppear(perform: resolveAirports)
+        .onDisappear { work?.cancel() }
+    }
+
+    private func airportPicker(
+        _ title: LocalizedStringKey,
+        candidates: [AirportCandidate],
+        selection: Binding<String>
+    ) -> some View {
+        Picker(title, selection: selection) {
+            if candidates.isEmpty {
+                Text("No airport nearby").tag("")
+            }
+            ForEach(candidates) { candidate in
+                Text(verbatim: "\(candidate.iataCode ?? candidate.icaoCode) · \(candidate.name)").tag(candidate.id)
+            }
+        }
+        .onChange(of: selection.wrappedValue) { flights = nil }
+    }
+
+    private func resolveAirports() {
+        guard airports.originCandidates.isEmpty, airports.destinationCandidates.isEmpty else { return }
+        airports = FlightAirportResolver.resolve(
+            fingerprint: FlightFingerprint(move: segment, route: routeCoordinates),
+            database: BundledAirportDatabase.make()
+        )
+        let metadata = segment.flightMetadata
+        func preferred(_ code: String?, in candidates: [AirportCandidate]) -> String {
+            (candidates.first { $0.id == code } ?? candidates.first)?.id ?? ""
+        }
+        originCode = preferred(metadata?.originICAO, in: airports.originCandidates)
+        destinationCode = preferred(metadata?.destinationICAO, in: airports.destinationCandidates)
+    }
+
+    private func findFlights() {
+        guard let origin, let destination, let key = FlightAwareKey.load() else { return }
+        errorMessage = nil
+        flights = nil
+        work = Task {
+            defer { work = nil }
+            do {
+                var found = try await FlightAwareProvider(key: key).flights(
+                    origin: origin, destination: destination, departure: segment.timelineStartDate
+                )
+                // A flight number confirmed earlier goes first.
+                if let number = segment.flightMetadata?.marketedFlightNumber,
+                   let index = found.firstIndex(where: { $0.candidate.marketedFlightNumber == number }) {
+                    found.insert(found.remove(at: index), at: 0)
+                }
+                flights = found
+            } catch is CancellationError {
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func load(_ flight: FlightAwareProvider.Flight) {
+        guard let key = FlightAwareKey.load() else { return }
+        errorMessage = nil
+        work = Task {
+            defer { work = nil }
+            do {
+                let path = try await FlightAwareProvider(key: key).path(of: flight)
+                try Task.checkCancellation()
+                guard segment.storeFlightPath(path, of: flight.candidate) else { return }
+                try modelContext.save()
+                TimelineMutationNotifier.didChange(dayKey: segment.dayTimeline?.dayKey, objectID: segment.id)
+                #if os(iOS)
+                ShareMapAggregateDirtyPeriods.mark(
+                    ShareMapAggregateStore.periodKeys(for: [segment.startDate, segment.endDate])
+                )
+                #endif
+                onLoad(path.map(\.clCoordinate))
+                dismiss()
+            } catch is CancellationError {
+            } catch {
+                modelContext.rollback()
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

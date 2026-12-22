@@ -554,6 +554,9 @@ struct FlightMetadata: Codable, Equatable, Sendable {
     let provenance: FlightMetadataProvenance
     let recordedAt: Date
     var isStale: Bool
+    /// Set while the move's edited route is a flight path downloaded from this
+    /// provider rather than a route the user drew.
+    var trackSourceIdentifier: String? = nil
 
     init(
         airlineName: String?,
@@ -949,5 +952,250 @@ actor AeroDataBoxProvider: HistoricalFlightProvider {
         case 429: throw AeroDataBoxError.limitReached
         case let status: throw AeroDataBoxError.rejected(status)
         }
+    }
+}
+
+// MARK: - FlightAware flight path
+
+/// The user's own AeroAPI key, kept in this device's Keychain only.
+enum FlightAwareKey {
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "de.holgerkrupp.Moves.flightaware",
+        kSecAttrAccount as String: "api-key",
+    ]
+
+    static func load() -> String? {
+        var request = query
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ key: String) -> Bool {
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = Data(key.utf8)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func remove() {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+enum FlightAwareError: LocalizedError, Equatable {
+    case invalidKey
+    case limitReached
+    case olderFlightUnavailable
+    case noTrack
+    case rejected(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidKey: String(localized: "FlightAware did not accept your key. Check it in Settings → Integrations.")
+        case .limitReached: String(localized: "FlightAware’s request limit is reached. Wait a minute and try again, or check your account’s usage.")
+        case .olderFlightUnavailable: String(localized: "FlightAware did not return this older flight. Flights more than 10 days old need a FlightAware Standard plan.")
+        case .noTrack: String(localized: "FlightAware has no recorded path for this flight.")
+        case .rejected(let status): String(localized: "FlightAware could not answer (\(status)).")
+        }
+    }
+}
+
+/// Finds past flights between two airports and downloads one flight's recorded
+/// positions. Only airport codes and a time window are sent.
+struct FlightAwareProvider: Sendable {
+    typealias Load = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    static let sourceIdentifier = "flightaware"
+    static let attributionURL = URL(string: "https://www.flightaware.com/")!
+    static let signupURL = URL(string: "https://www.flightaware.com/commercial/aeroapi/")!
+    /// How far back the endpoints of every plan reach. Older flights are only in
+    /// the history endpoints.
+    static let recentInterval: TimeInterval = 10 * 24 * 3_600
+
+    let key: String
+    var load: Load = { try await URLSession(configuration: .ephemeral).data(for: $0) }
+
+    struct Flight: Sendable, Identifiable {
+        let candidate: HistoricalFlightCandidate
+        let isHistorical: Bool
+        var id: String { candidate.id }
+    }
+
+    private struct Response: Decodable {
+        struct Segment: Decodable {
+            let fa_flight_id: String?
+            let ident: String?
+            let ident_icao: String?
+            let ident_iata: String?
+            let atc_ident: String?
+            let operator_iata: String?
+            let operator_icao: String?
+            let registration: String?
+            let aircraft_type: String?
+            let cancelled: Bool?
+            let scheduled_off: String?
+            let actual_off: String?
+            let scheduled_on: String?
+            let actual_on: String?
+        }
+        /// Recent results nest each flight in `segments`; history results do not.
+        struct Item: Decodable {
+            let flights: [Segment]
+
+            private enum CodingKeys: CodingKey { case segments }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                flights = try container.decodeIfPresent([Segment].self, forKey: .segments) ?? [Segment(from: decoder)]
+            }
+        }
+        let flights: [Item]
+    }
+
+    private struct Track: Decodable {
+        struct Position: Decodable {
+            let latitude: Double
+            let longitude: Double
+            let timestamp: String
+        }
+        let positions: [Position]
+    }
+
+    /// Flights from `origin` to `destination` around a recorded departure,
+    /// nearest departure first.
+    func flights(
+        origin: AirportCandidate,
+        destination: AirportCandidate,
+        departure: Date,
+        now: Date = .now
+    ) async throws -> [Flight] {
+        // Delayed flights are searched by their planned time, so look well back.
+        var start = departure.addingTimeInterval(-6 * 3_600)
+        var end = departure.addingTimeInterval(9 * 3_600)
+        let oldest = now.addingTimeInterval(-Self.recentInterval + 300)
+        let isHistorical = departure < oldest
+        if isHistorical {
+            end = min(end, now)
+        } else {
+            start = max(start, oldest)
+            end = min(end, now.addingTimeInterval(2 * 24 * 3_600 - 300))
+        }
+        var query = [
+            "start": start.ISO8601Format(), "end": end.ISO8601Format(), "max_pages": "2",
+        ]
+        if !isHistorical { query["connection"] = "nonstop" }
+        let path = (isHistorical ? "/history" : "")
+            + "/airports/\(origin.icaoCode)/flights/to/\(destination.icaoCode)"
+        let response: Response? = try await get(path, query: query, isHistorical: isHistorical)
+        return (response?.flights ?? []).flatMap(\.flights).compactMap { flight -> Flight? in
+            guard let id = flight.fa_flight_id, flight.cancelled != true else { return nil }
+            return Flight(
+                candidate: HistoricalFlightCandidate(
+                    id: id,
+                    airlineName: nil,
+                    airlineIATA: flight.operator_iata,
+                    airlineICAO: flight.operator_icao,
+                    marketedFlightNumber: flight.ident_iata ?? flight.ident,
+                    callsign: flight.atc_ident ?? flight.ident_icao,
+                    origin: origin,
+                    destination: destination,
+                    scheduledDeparture: Self.date(flight.scheduled_off),
+                    actualDeparture: Self.date(flight.actual_off),
+                    scheduledArrival: Self.date(flight.scheduled_on),
+                    actualArrival: Self.date(flight.actual_on),
+                    aircraftRegistration: flight.registration,
+                    aircraftType: flight.aircraft_type,
+                    historicalTrack: [],
+                    routeDistanceMeters: nil,
+                    sourceIdentifier: Self.sourceIdentifier
+                ),
+                isHistorical: isHistorical
+            )
+        }
+        .sorted {
+            abs($0.candidate.departure?.timeIntervalSince(departure) ?? .infinity)
+                < abs($1.candidate.departure?.timeIntervalSince(departure) ?? .infinity)
+        }
+    }
+
+    /// The recorded positions of one flight in the order they were flown.
+    func path(of flight: Flight) async throws -> [FlightCoordinate] {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_.")
+        guard let id = flight.id.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw HistoricalFlightProviderError.invalidRequest
+        }
+        let track: Track? = try await get(
+            (flight.isHistorical ? "/history" : "") + "/flights/\(id)/track",
+            query: [:], isHistorical: flight.isHistorical
+        )
+        let coordinates = (track?.positions ?? [])
+            .sorted { $0.timestamp < $1.timestamp }
+            .map { FlightCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
+            .filter { CLLocationCoordinate2DIsValid($0.clCoordinate) }
+        guard coordinates.count > 1 else { throw FlightAwareError.noTrack }
+        return coordinates
+    }
+
+    /// A request FlightAware does not charge for, to check a key before saving it.
+    func verifyKey() async throws {
+        struct Usage: Decodable {}
+        let usage: Usage? = try await get("/account/usage", query: [:], isHistorical: false)
+        guard usage != nil else { throw FlightAwareError.rejected(404) }
+    }
+
+    private static func date(_ text: String?) -> Date? {
+        text.flatMap { try? Date($0, strategy: .iso8601) }
+    }
+
+    /// `nil` when FlightAware has nothing for the request.
+    private func get<Value: Decodable>(_ path: String, query: [String: String], isHistorical: Bool) async throws -> Value? {
+        guard var components = URLComponents(string: "https://aeroapi.flightaware.com/aeroapi") else {
+            throw HistoricalFlightProviderError.invalidRequest
+        }
+        components.percentEncodedPath += path
+        if !query.isEmpty {
+            components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        guard let url = components.url else { throw HistoricalFlightProviderError.invalidRequest }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue(key, forHTTPHeaderField: "x-apikey")
+        let (data, response) = try await load(request)
+        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+        case 200: return try JSONDecoder().decode(Value.self, from: data)
+        case 204, 404: return nil
+        case 429: throw FlightAwareError.limitReached
+        case 400...403 where isHistorical: throw FlightAwareError.olderFlightUnavailable
+        case 401, 403: throw FlightAwareError.invalidKey
+        case let status: throw FlightAwareError.rejected(status)
+        }
+    }
+}
+
+extension MoveSegment {
+    var hasDownloadedFlightPath: Bool {
+        hasManualRouteCoordinates && flightMetadata?.trackSourceIdentifier != nil
+    }
+
+    /// Shows a downloaded flight path as the move's route. Recorded samples and
+    /// timings stay as they are, and reverting the route restores them.
+    @discardableResult
+    func storeFlightPath(_ path: [FlightCoordinate], of flight: HistoricalFlightCandidate) -> Bool {
+        guard transportMode == .plane, path.count > 1 else { return false }
+        let coordinates = path.map(\.clCoordinate)
+        storeManualRouteCoordinates(coordinates)
+        distanceMeters = routeDistance(for: coordinates)
+        // Details the user typed or imported are kept.
+        confirmFlightMatch(FlightMatch(candidate: flight, score: 1, confidence: 1, evidence: []))
+        var metadata = flightMetadata
+        metadata?.trackSourceIdentifier = flight.sourceIdentifier
+        flightMetadata = metadata
+        return true
     }
 }

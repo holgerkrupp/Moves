@@ -1137,10 +1137,18 @@ extension MoveSegment {
 
     func storeManualRouteCoordinates(_ coordinates: [CLLocationCoordinate2D]) {
         manualRouteCoordinatesData = RouteCoordinateStorage.encode(coordinates)
+        forgetFlightPathSource()
     }
 
     func clearManualRouteCoordinates() {
         manualRouteCoordinatesData = nil
+        forgetFlightPathSource()
+    }
+
+    private func forgetFlightPathSource() {
+        guard var metadata = flightMetadata, metadata.trackSourceIdentifier != nil else { return }
+        metadata.trackSourceIdentifier = nil
+        flightMetadata = metadata
     }
 
     var routeDisplayTint: Color {

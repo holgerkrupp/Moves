@@ -615,3 +615,91 @@ final class AeroDataBoxProviderTests: XCTestCase {
         XCTAssertEqual(requests.all.count, 1)
     }
 }
+
+final class FlightAwareProviderTests: XCTestCase {
+    private let departure = Date(timeIntervalSince1970: 1_797_670_800) // 2026-12-19 09:00 UTC
+
+    private func airport(_ icao: String) -> AirportCandidate {
+        AirportCandidate(
+            airport: AirportRecord(
+                icaoCode: icao, iataCode: nil, name: icao, coordinate: .init(latitude: 0, longitude: 0),
+                municipality: nil, countryCode: nil, airportType: .largeAirport
+            ),
+            distanceMeters: 0
+        )
+    }
+
+    private func provider(status: Int = 200) -> FlightAwareProvider {
+        FlightAwareProvider(key: "test-key") { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-apikey"), "test-key")
+            let url = request.url!.absoluteString
+            let segment = """
+            {"fa_flight_id":"DLH2059-1-airline-0001","ident":"DLH2059","ident_iata":"LH2059",
+             "actual_off":"2026-12-19T09:12:00Z"}
+            """
+            let body: String
+            if url.hasSuffix("/track") {
+                body = """
+                {"positions":[
+                 {"latitude":48.35,"longitude":11.79,"timestamp":"2026-12-19T10:05:00Z"},
+                 {"latitude":53.63,"longitude":10.0,"timestamp":"2026-12-19T09:12:00Z"}
+                ]}
+                """
+            } else if url.contains("/history/") {
+                body = "{\"flights\":[\(segment)]}"
+            } else {
+                body = "{\"flights\":[{\"segments\":[\(segment)]}]}"
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (Data(body.utf8), response)
+        }
+    }
+
+    func testRecentAndOlderFlightsAreReadAndThePathIsChronological() async throws {
+        for (daysLater, isHistorical) in [(1.0, false), (30.0, true)] {
+            let flights = try await provider().flights(
+                origin: airport("EDDH"), destination: airport("EDDM"),
+                departure: departure, now: departure.addingTimeInterval(daysLater * 86_400)
+            )
+            XCTAssertEqual(flights.map(\.candidate.marketedFlightNumber), ["LH2059"])
+            XCTAssertEqual(flights.first?.isHistorical, isHistorical)
+            let path = try await provider().path(of: XCTUnwrap(flights.first))
+            XCTAssertEqual(path.map(\.latitude), [53.63, 48.35])
+        }
+    }
+
+    func testRefusedOlderFlightIsNotReportedAsABadKey() async {
+        do {
+            _ = try await provider(status: 401).flights(
+                origin: airport("EDDH"), destination: airport("EDDM"),
+                departure: departure, now: departure.addingTimeInterval(30 * 86_400)
+            )
+            XCTFail("Expected an error")
+        } catch {
+            XCTAssertEqual(error as? FlightAwareError, .olderFlightUnavailable)
+        }
+    }
+
+    @MainActor
+    func testRevertingADownloadedPathForgetsItsSource() async throws {
+        let move = MoveSegment(
+            dedupeKey: "flight", startDate: departure, endDate: departure.addingTimeInterval(3_600),
+            transportMode: .plane, distanceMeters: 0, stepCount: nil
+        )
+        let flights = try await provider().flights(
+            origin: airport("EDDH"), destination: airport("EDDM"),
+            departure: departure, now: departure.addingTimeInterval(86_400)
+        )
+        let flight = try XCTUnwrap(flights.first)
+
+        XCTAssertTrue(move.storeFlightPath(
+            [.init(latitude: 53.63, longitude: 10), .init(latitude: 48.35, longitude: 11.79)], of: flight.candidate
+        ))
+        XCTAssertTrue(move.hasDownloadedFlightPath)
+        XCTAssertEqual(move.flightMetadata?.marketedFlightNumber, "LH2059")
+
+        move.clearManualRouteCoordinates()
+        XCTAssertFalse(move.hasDownloadedFlightPath)
+        XCTAssertNil(move.flightMetadata?.trackSourceIdentifier)
+    }
+}
