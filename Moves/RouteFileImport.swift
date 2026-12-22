@@ -1382,8 +1382,9 @@ final class RouteFileImporter: ObservableObject {
             } catch _ where Task.isCancelled {
                 // Stopping removes the staged files, so later file errors are expected.
             } catch {
-                self.state = .failed
-                self.lastErrorMessage = error.localizedDescription
+                self.failImport(
+                    error, jobState: error is RouteImportAcquisitionError ? .needsInformation : .failed
+                )
                 let recovery = ImportRecoveryItem(
                     displayName: urls.first?.lastPathComponent ?? "Route file import",
                     originalFileName: urls.first?.lastPathComponent ?? "Route file import",
@@ -1404,16 +1405,29 @@ final class RouteFileImporter: ObservableObject {
                     ))
                     RouteFileImportStore.failedImports = self.failedImports
                 }
-                if let activeJobID, var job = self.importCoordinator.jobs.first(where: { $0.id == activeJobID }) {
-                    job.state = error is RouteImportAcquisitionError ? .needsInformation : .failed
-                    job.phase = nil
-                    job.lastError = ImportJobError(message: error.localizedDescription, isRecoverable: true, occurredAt: .now)
-                    job.updatedAt = .now
-                    try? self.importCoordinator.update(job)
-                }
             }
         }
         return true
+    }
+
+    /// Records why the source could not be read. The checkpoint stays, so the import can be
+    /// resumed once the source is available again.
+    private func failImport(_ error: Error, jobState: ImportJobState) {
+        state = .failed
+        lastErrorMessage = error.localizedDescription
+        importPhase = "Import failed"
+        importProgressText = error.localizedDescription
+        if var persisted = RouteFileImportStore.state {
+            persisted.state = .failed
+            persisted.updatedAt = .now
+            RouteFileImportStore.state = persisted
+        }
+        updateActiveJob { job in
+            job.state = jobState
+            job.phase = nil
+            job.lastError = ImportJobError(message: error.localizedDescription, isRecoverable: true, occurredAt: .now)
+            job.updatedAt = .now
+        }
     }
 
     @discardableResult
@@ -1433,11 +1447,17 @@ final class RouteFileImporter: ObservableObject {
         state = .running
         if persisted.discoveryComplete == false, let roots = persisted.sourceRoots, !roots.isEmpty {
             replaceImportTask { [weak self] in
-                try? await self?.streamSources(
-                    urls: roots.map { Self.resumableSource(path: $0, accessRoots: persisted.accessRoots ?? []) },
-                    stageFiles: persisted.filesAreStaged ?? true,
-                    resetStaging: false
-                )
+                do {
+                    try await self?.streamSources(
+                        urls: roots.map { Self.resumableSource(path: $0, accessRoots: persisted.accessRoots ?? []) },
+                        stageFiles: persisted.filesAreStaged ?? true,
+                        resetStaging: false
+                    )
+                } catch is CancellationError {
+                } catch _ where Task.isCancelled {
+                } catch {
+                    self?.failImport(error, jobState: .failed)
+                }
             }
         } else {
             guard persisted.nextIndex < persisted.files.count else {
@@ -1659,6 +1679,7 @@ final class RouteFileImporter: ObservableObject {
         updateActiveJob { job in
             job.state = .importing
             job.phase = .importing
+            job.lastError = nil
             job.updatedAt = .now
         }
         let worker = await makeRouteFileImportWorker(modelContainer: modelContainer)

@@ -64,6 +64,44 @@ final class RouteFileImporterTests: XCTestCase {
         XCTAssertEqual(try moveCount(container), 4)
     }
 
+    func testResumeReportsAMissingSourceAndCanBeRetried() async throws {
+        let container = try makeContainer()
+        let importer = makeImporter(container)
+        let files = try makeFiles(12)
+        importer.start(urls: [directory], configuration: .init())
+        try await wait { try self.moveCount(container) >= 2 }
+        importer.pause()
+        try await wait { importer.state == .paused }
+
+        let moved = directory.appendingPathExtension("moved")
+        try FileManager.default.moveItem(at: directory, to: moved)
+        importer.resume()
+        try await wait(seconds: 10) { !importer.isImporting }
+        XCTAssertEqual(importer.state, .failed)
+        XCTAssertNotNil(importer.lastErrorMessage)
+        XCTAssertEqual(importer.importCoordinator.jobs.first?.state, .failed)
+
+        try FileManager.default.moveItem(at: moved, to: directory)
+        await importer.resumeAndWait()
+        XCTAssertEqual(importer.state, .completed)
+        XCTAssertEqual(try moveCount(container), files.count)
+    }
+
+    func testPausedImportWithStagedCopiesResumes() async throws {
+        let container = try makeContainer()
+        let importer = makeImporter(container)
+        let files = try makeFiles(12)
+        importer.start(urls: files, configuration: .init(fileHandlingMode: .stageAll))
+        try await wait { try self.moveCount(container) >= 2 }
+        importer.pause()
+        try await wait { importer.state == .paused }
+
+        await importer.resumeAndWait()
+        XCTAssertEqual(importer.state, .completed)
+        XCTAssertEqual(try moveCount(container), files.count)
+        XCTAssertTrue(importer.importCoordinator.recoveryItems.isEmpty)
+    }
+
     // MARK: - Helpers
 
     private var hasStoredState: Bool { UserDefaults.standard.data(forKey: stateKey) != nil }

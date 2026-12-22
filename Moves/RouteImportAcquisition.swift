@@ -370,6 +370,8 @@ struct RouteImportAcquirer {
                     if let archiveData {
                         try archiveData.write(to: fileURL, options: .atomic)
                     } else {
+                        // A paused import still holds its staged copy, possibly half written.
+                        try? fileManager.removeItem(at: fileURL)
                         do { try fileManager.copyItem(at: candidate, to: fileURL) }
                         catch { throw RouteImportAcquisitionError.sourceUnavailable(candidate.path) }
                     }
