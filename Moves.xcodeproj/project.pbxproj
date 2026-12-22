@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		E25000013020000100000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E25000013020000100000000 /* PrivacyInfo.xcprivacy */; };
+		E25000013020000100000011 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E25000013020000100000010 /* PrivacyInfo.xcprivacy */; };
+		E25000013020000100000012 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E25000013020000100000010 /* PrivacyInfo.xcprivacy */; };
+		E25000013020000100000013 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E25000013020000100000010 /* PrivacyInfo.xcprivacy */; };
 		05CFC7D08DF8B4883E27CC68 /* TimelineDayPresentationWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 897102BA1F9377F5CC46A40E /* TimelineDayPresentationWorker.swift */; };
 		06CFC7D08DF8B4883E27CC68 /* MovesStartupInstrumentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 067102BA1F9377F5CC46A40E /* MovesStartupInstrumentation.swift */; };
 		13F2901544F7737794EA0147 /* RouteFileKit in Frameworks */ = {isa = PBXBuildFile; productRef = 5F8808470F5A4588C0C4BF95 /* RouteFileKit */; };
@@ -290,6 +294,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		E25000013020000100000000 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		E25000013020000100000010 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		067102BA1F9377F5CC46A40E /* MovesStartupInstrumentation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MovesStartupInstrumentation.swift; sourceTree = "<group>"; };
 		11F1C2226A3138B0E8A6CDA0 /* ThumbnailProvider.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ThumbnailProvider.swift; sourceTree = "<group>"; };
 		12385AFA0A4838B03CF27C15 /* OtherVisitsAtPlaceView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = OtherVisitsAtPlaceView.swift; sourceTree = "<group>"; };
@@ -569,6 +575,7 @@
 		489A76332C4FC6F300F43B69 /* Moves */ = {
 			isa = PBXGroup;
 			children = (
+				E25000013020000100000000 /* PrivacyInfo.xcprivacy */,
 				E60000014000000100000000 /* CrossDeviceWorkCoordinator.swift */,
 				48F91DF0305A5FD70011EEA3 /* Icons */,
 				D10000013010000100000000 /* DawarichSync.swift */,
@@ -785,6 +792,7 @@
 		A30000012FB000010000002D /* Moves Widgets */ = {
 			isa = PBXGroup;
 			children = (
+				E25000013020000100000010 /* PrivacyInfo.xcprivacy */,
 				A30000012FB000010000001A /* MovesWidgets-Info.plist */,
 				A30000012FB000010000001B /* MovesWidgets.entitlements */,
 				A30000012FB0000100000010 /* MovesWidgets.swift */,
@@ -1055,6 +1063,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E25000013020000100000001 /* PrivacyInfo.xcprivacy in Resources */,
 				48F92490305AB31F0011EEA3 /* berg.icon in Resources */,
 				48F91E06305A743F0011EEA3 /* IBM.icon in Resources */,
 				48F9248C305AAF070011EEA3 /* montblanc.icon in Resources */,
@@ -1124,6 +1133,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E25000013020000100000012 /* PrivacyInfo.xcprivacy in Resources */,
 				48F58C362FBB0F200027EE58 /* Assets.xcassets in Resources */,
 				48F58A842FBAF2BA0027EE58 /* AppIcon.icon in Resources */,
 			);
@@ -1133,6 +1143,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E25000013020000100000011 /* PrivacyInfo.xcprivacy in Resources */,
 				48F58C372FBB0F200027EE58 /* Assets.xcassets in Resources */,
 				48F58A852FBAF2BA0027EE58 /* AppIcon.icon in Resources */,
 			);
@@ -1142,6 +1153,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E25000013020000100000013 /* PrivacyInfo.xcprivacy in Resources */,
 				48F58C382FBB0F200027EE58 /* Assets.xcassets in Resources */,
 				48F58A862FBAF2BA0027EE58 /* AppIcon.icon in Resources */,
 			);
