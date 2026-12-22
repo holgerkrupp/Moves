@@ -1840,13 +1840,7 @@ final class VisitPlace {
         if let regularPlaceName, !regularPlaceName.isEmpty {
             return regularPlaceName
         }
-        if let autoLabel, !autoLabel.isEmpty {
-            return autoLabel
-        }
-
-        let lat = String(format: "%.5f", latitude)
-        let lon = String(format: "%.5f", longitude)
-        return "\(lat), \(lon)"
+        return UnnamedStayTitle.text(autoLabel: autoLabel, latitude: latitude, longitude: longitude)
     }
 
     /// Matches every name associated with a visit, including the automatic
@@ -1855,7 +1849,7 @@ final class VisitPlace {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return true }
 
-        return [userLabel, regularPlaceName, autoLabel, comment]
+        return [userLabel, regularPlaceName, autoLabel, comment, displayTitle]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .contains { $0.localizedCaseInsensitiveContains(query) }
     }
@@ -2624,6 +2618,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     private static let placeDedupeArrivalWindow: TimeInterval = 3 * 60
     private static let placeDedupeDepartureWindow: TimeInterval = 3 * 60
     private static let placeDedupeDistanceThreshold: CLLocationDistance = 90
+    private static let coveredStopDistanceThreshold: CLLocationDistance = 200
     private static let moveDedupeTimeWindow: TimeInterval = 3 * 60
     private static let moveDedupeDurationWindow: TimeInterval = 4 * 60
     private static let moveDedupeDistanceAbsoluteThreshold: CLLocationDistance = 220
@@ -3003,6 +2998,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                                                             accuracy: visit.horizontalAccuracy, definitions: definitions)
             existing.dayTimeline = try timeline(for: arrival)
             let canonical = try collapseDuplicatePlaces(around: existing, definitions: definitions)
+            try absorbEstimatedStays(into: canonical, definitions: definitions)
             try saveIfNeeded()
             postVisitChange(canonical)
             return canonical
@@ -3026,6 +3022,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         place.dayTimeline = try timeline(for: arrival)
         modelContext.insert(place)
         let canonical = try collapseDuplicatePlaces(around: place, definitions: definitions)
+        try absorbEstimatedStays(into: canonical, definitions: definitions)
         try saveIfNeeded()
         postVisitChange(canonical)
         return canonical
@@ -3043,6 +3040,64 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 && ($0.departureDate ?? $0.arrivalDate) >= arrival
                 && Self.distanceMeters(from: $0.coordinate, to: coordinate) <= max(100, $0.horizontalAccuracy)
         }
+    }
+
+    /// A device is only ever in one place, so an estimate made while a stay was
+    /// observed is that stay. Indoors, in a terminal for example, the two can
+    /// lie further apart than the usual duplicate reach.
+    private static func observedStay(_ place: VisitPlace, covers start: Date, to end: Date,
+                                     at coordinate: CLLocationCoordinate2D) -> Bool {
+        guard place.provenance != .inferredLocationSamples, place.departureIsInferred != true,
+              let departure = place.departureDate, departure != .distantFuture else { return false }
+        return place.arrivalDate <= start.addingTimeInterval(placeDedupeArrivalWindow)
+            && departure >= end.addingTimeInterval(-placeDedupeArrivalWindow)
+            && distanceMeters(from: place.coordinate, to: coordinate) <= coveredStopDistanceThreshold
+    }
+
+    /// Nothing the user added or protected depends on this stay.
+    private func isRebuildableStop(_ place: VisitPlace) -> Bool {
+        !place.hasAuthoritativeRegularPlaceAssignment
+            && place.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+            && place.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+            && (place.incomingMoves + place.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction)
+    }
+
+    /// Folds inferred stops, visits closed by estimate and arrival-only reports
+    /// of the same visit into an observed stay.
+    @discardableResult
+    private func absorbEstimatedStays(into visit: VisitPlace,
+                                      definitions: [RegularPlaceDefinitionDTO]) throws -> Bool {
+        guard visit.provenance != .inferredLocationSamples, visit.departureIsInferred != true,
+              let departure = visit.departureDate, departure != .distantFuture else { return false }
+        let earliest = visit.arrivalDate.addingTimeInterval(-Self.placeDedupeArrivalWindow)
+        var query = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.arrivalDate >= earliest && $0.arrivalDate <= departure }
+        )
+        query.fetchLimit = 24
+        var absorbed = false
+        for stop in try modelContext.fetch(query) {
+            guard stop.id != visit.id, !stop.isDeleted,
+                  stop.deviceIdentifier == visit.deviceIdentifier,
+                  stop.photoAssetIDsRawValue == nil else { continue }
+            let isEstimate = stop.provenance == .inferredLocationSamples || stop.departureIsInferred == true
+            let sameArrival = abs(stop.arrivalDate.timeIntervalSince(visit.arrivalDate))
+                <= Self.placeDedupeArrivalWindow
+            // With the same arrival an estimated end says nothing; a later stop
+            // must lie within the observed stay as a whole.
+            let end = sameArrival ? stop.arrivalDate : stop.departureDate ?? stop.arrivalDate
+            guard isEstimate || (stop.departureDate == nil && sameArrival),
+                  Self.observedStay(visit, covers: stop.arrivalDate, to: end, at: stop.coordinate),
+                  isRebuildableStop(stop) else { continue }
+            if visit.autoLabel?.isEmpty ?? true, stop.autoLabel != "Inferred stop",
+               stop.autoLabel != "Possible stay" {
+                visit.autoLabel = stop.autoLabel
+            }
+            RegularPlaceMatcher.mergeAssociation(from: stop, into: visit, definitions: definitions)
+            detachInferredJourneyVisit(stop, replacingWith: visit)
+            modelContext.delete(stop)
+            absorbed = true
+        }
+        return absorbed
     }
 
     func appendSamples(from locations: [CLLocation], source: LocationSampleSource) throws -> [LocationSample] {
@@ -3512,8 +3567,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     place.deviceIdentifier == anchor.deviceIdentifier
                         && place.arrivalDate <= window.endDate
                         && (place.departureDate ?? window.endDate) >= window.startDate
-                        && Self.distanceMeters(from: place.coordinate, to: coordinate)
+                        && (Self.distanceMeters(from: place.coordinate, to: coordinate)
                             <= max(100, place.horizontalAccuracy + inferredAccuracy)
+                            || Self.observedStay(place, covers: window.startDate, to: window.endDate, at: coordinate))
                 }
                 // Actual CLVisit metadata and user labels are authoritative.
                 if let authoritative = near.first(where: { $0.provenance != .inferredLocationSamples }) {
@@ -3521,10 +3577,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                         hasChanges = true
                     }
                     for inferred in near where inferred.provenance == .inferredLocationSamples {
-                        guard !inferred.hasAuthoritativeRegularPlaceAssignment,
-                              inferred.userLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-                              inferred.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-                              (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
+                        guard isRebuildableStop(inferred) else { continue }
                         let inferredID = inferred.id
                         if RegularPlaceMatcher.mergeAssociation(from: inferred, into: authoritative, definitions: definitions) {
                             hasChanges = true
@@ -3736,6 +3789,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     hasChanges = true
                 }
             }
+            // Also repairs duplicates stored before they were recognised.
+            for visit in places where !visit.isDeleted {
+                if try absorbEstimatedStays(into: visit, definitions: definitions) { hasChanges = true }
+            }
             if hasChanges {
                 try modelContext.save()
                 let affectedDays = closedOriginDays.union(
@@ -3846,7 +3903,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         places.filter { place in
             guard place.deviceIdentifier == sample.deviceIdentifier,
                   Self.distanceMeters(from: place.coordinate, to: sample.coordinate)
-                    <= max(100, place.horizontalAccuracy + sample.horizontalAccuracy) else { return false }
+                    <= max(100, place.horizontalAccuracy + sample.horizontalAccuracy)
+                    || Self.observedStay(place, covers: timestamp, to: timestamp, at: sample.coordinate)
+            else { return false }
             let boundary = isDeparture ? (place.departureDate ?? place.arrivalDate) : place.arrivalDate
             return abs(boundary.timeIntervalSince(timestamp)) <= 3 * 60
         }.min { lhs, rhs in

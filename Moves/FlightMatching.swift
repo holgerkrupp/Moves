@@ -185,6 +185,71 @@ enum BundledAirportDatabase {
     }()
 }
 
+extension StaticAirportDatabase {
+    /// The airport named by confirmed flight metadata, otherwise the one next
+    /// to the recorded endpoint.
+    func flightEndpoint(
+        icaoCode: String? = nil,
+        iataCode: String? = nil,
+        near coordinate: CLLocationCoordinate2D?
+    ) -> AirportRecord? {
+        if let icaoCode, let match = records.first(where: { $0.icaoCode == icaoCode }) { return match }
+        if let iataCode, !iataCode.isEmpty,
+           let match = records.first(where: { $0.iataCode == iataCode }) { return match }
+        guard let coordinate else { return nil }
+        // Positions recorded around a flight are often a little outside the
+        // airport, so this reaches further than the lookup for a stay.
+        return candidates(near: FlightCoordinate(coordinate), within: 5_000).first?.airport
+    }
+}
+
+/// The title of a stay that neither the user nor a saved place has named: an
+/// automatic name, else the airport it is on, else the coordinates.
+enum UnnamedStayTitle {
+    static func text(
+        autoLabel: String?,
+        latitude: Double,
+        longitude: Double,
+        database: @autoclosure () -> StaticAirportDatabase = BundledAirportDatabase.make()
+    ) -> String {
+        let label = autoLabel.flatMap { $0.isEmpty ? nil : $0 }
+        // The reconstruction's placeholders are not names.
+        if let label, label != "Inferred stop", label != "Possible stay" { return label }
+        let here = FlightCoordinate(latitude: latitude, longitude: longitude)
+        // The latitude check keeps this cheap enough for every row and export line.
+        let airport = database().records.lazy
+            .filter { abs($0.coordinate.latitude - latitude) < 0.02 }
+            .map { (name: $0.name, distance: $0.coordinate.distance(to: here)) }
+            .filter { $0.distance <= StayPointOfInterestQuery.airportRadius }
+            .min { $0.distance < $1.distance }
+        return airport?.name ?? label ?? String(format: "%.5f, %.5f", latitude, longitude)
+    }
+}
+
+extension MoveSegment {
+    /// Where a flight started and ended, for the timeline and the flight ticket
+    /// alike. A linked stay locates an end, otherwise the outermost sample.
+    /// Callers pass both because the timeline reads them separately.
+    func flightAirports(
+        startPlace: CLLocationCoordinate2D?,
+        endPlace: CLLocationCoordinate2D?,
+        samples: [LocationSample],
+        database: StaticAirportDatabase = BundledAirportDatabase.make()
+    ) -> (origin: AirportRecord?, destination: AirportRecord?) {
+        let metadata = hasAuthoritativeFlightMetadata ? flightMetadata : nil
+        return (
+            database.flightEndpoint(
+                icaoCode: metadata?.originICAO, iataCode: metadata?.originIATA,
+                near: startPlace ?? samples.min { $0.timestamp < $1.timestamp }?.coordinate
+            ),
+            database.flightEndpoint(
+                icaoCode: metadata?.destinationICAO, iataCode: metadata?.destinationIATA,
+                near: endPlace ?? samples.max { $0.timestamp < $1.timestamp }?.coordinate
+            )
+        )
+    }
+}
+
 struct FlightAirportResolution: Codable, Equatable, Sendable {
     let originCandidates: [AirportCandidate]
     let destinationCandidates: [AirportCandidate]

@@ -92,7 +92,8 @@ Two recorded fixes at least 150 km apart that imply more than 360 km/h mark the
 trip as a flight, even when the exact departure time is unknown. When motion
 history only shows the takeoff, the flight lasts until the first fix at the
 destination. A stay close to a major airport from Moves' built-in list suggests
-the airport name.
+the airport name. A stay there that has no name is titled with the airport
+instead of its coordinates.
 
 ## Time zones, guesses and detection
 

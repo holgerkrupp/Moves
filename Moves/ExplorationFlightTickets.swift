@@ -3,9 +3,30 @@ import Foundation
 import SwiftUI
 
 struct ExplorationFlightEndpoint: Codable, Equatable, Sendable {
-    let placeName: String?
+    /// A name the user gave the place; it wins over airport and city.
+    var placeName: String? = nil
+    var airportName: String? = nil
+    var airportCode: String? = nil
+    var cityName: String? = nil
     let countryID: String?
     let countryName: String?
+
+    var title: String {
+        placeName ?? cityName ?? airportName ?? countryName ?? "Unknown"
+    }
+
+    /// The airport behind the title, unless the title already is its name.
+    var airportLine: String? {
+        let name = airportName == title ? nil : airportName
+        let line = [name, airportCode].compactMap(\.self).joined(separator: " · ")
+        return line.isEmpty ? nil : line
+    }
+
+    /// Drops the district some airports carry, as in "Paris (Roissy-en-France)".
+    static func cityName(from municipality: String?) -> String? {
+        let city = municipality?.prefix { $0 != "(" }.trimmingCharacters(in: .whitespaces)
+        return city?.isEmpty == false ? city : nil
+    }
 }
 
 struct ExplorationFlightFacts: Codable, Equatable, Sendable {
@@ -117,31 +138,58 @@ struct ExplorationFlightTicketDebugView: View {
 
     private func buildTicket() async {
         guard segment.transportMode == .plane else { return }
-        let first = routeCoordinates.first
-        let last = routeCoordinates.last
+        let first = segment.startPlace?.coordinate ?? routeCoordinates.first
+        let last = segment.endPlace?.coordinate ?? routeCoordinates.last
+        let airports = segment.flightAirports(
+            startPlace: segment.startPlace?.coordinate,
+            endPlace: segment.endPlace?.coordinate,
+            samples: segment.samples
+        )
         let resolver = try? await Task.detached(priority: .utility) {
             try ExplorationCountryResolver.bundled()
         }.value
-        let startCountry = first.flatMap { resolver?.country(at: $0) }
-        let endCountry = last.flatMap { resolver?.country(at: $0) }
+        let origin = await endpoint(
+            place: segment.startPlace, coordinate: first, airport: airports.origin, resolver: resolver
+        )
+        let destination = await endpoint(
+            place: segment.endPlace, coordinate: last, airport: airports.destination, resolver: resolver
+        )
         let facts = ExplorationFlightFacts(
             moveID: segment.id,
             departureDate: segment.timelineStartDate,
             arrivalDate: segment.endDate,
-            origin: ExplorationFlightEndpoint(
-                placeName: segment.startPlace?.displayTitle,
-                countryID: startCountry?.id,
-                countryName: startCountry?.name
-            ),
-            destination: ExplorationFlightEndpoint(
-                placeName: segment.endPlace?.displayTitle,
-                countryID: endCountry?.id,
-                countryName: endCountry?.name
-            ),
+            origin: origin,
+            destination: destination,
             distanceMeters: segment.distanceMeters.isFinite ? segment.distanceMeters : nil,
             flightMetadata: segment.hasAuthoritativeFlightMetadata ? segment.flightMetadata : nil
         )
         ticket = ExplorationFlightTicketGenerator.make(from: facts)
+    }
+
+    private func endpoint(
+        place: VisitPlace?,
+        coordinate: CLLocationCoordinate2D?,
+        airport: AirportRecord?,
+        resolver: ExplorationCountryResolver?
+    ) async -> ExplorationFlightEndpoint {
+        let placeName = [place?.userLabel, place?.regularPlaceName]
+            .compactMap(\.self).first { !$0.isEmpty }
+        let autoLabel = place?.autoLabel
+        let country = coordinate.flatMap { resolver?.country(at: $0) }
+        var cityName = ExplorationFlightEndpoint.cityName(from: airport?.municipality)
+        if placeName == nil, airport == nil, let coordinate {
+            cityName = await PlaceTimeZoneLookup.shared.info(for: coordinate)?.locality ?? autoLabel
+        }
+        return ExplorationFlightEndpoint(
+            placeName: placeName,
+            airportName: airport?.name,
+            airportCode: airport?.iataCode.flatMap { $0.isEmpty ? nil : $0 },
+            cityName: cityName,
+            countryID: country?.id,
+            // Coastal airports can fall outside the simplified country outlines.
+            countryName: country?.name
+                ?? airport?.countryCode.flatMap { Locale.current.localizedString(forRegionCode: $0) }
+        )
     }
 }
 
@@ -159,7 +207,7 @@ private struct ExplorationFlightTicketCard: View {
                 Text(recipe.decorativeSerial)
                     .font(.caption2.monospaced())
             }
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 endpoint(ticket.facts.origin)
                 Image(systemName: "arrow.right")
                     .foregroundStyle(ink)
@@ -169,7 +217,7 @@ private struct ExplorationFlightTicketCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(metadata.displayName.isEmpty ? "Identified flight" : metadata.displayName)
                         .font(.headline)
-                    Text(verbatim: "Confirmed flight metadata · (metadata.provenance.rawValue)")
+                    Text(verbatim: "Confirmed flight metadata · \(metadata.provenance.rawValue)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -183,7 +231,7 @@ private struct ExplorationFlightTicketCard: View {
             if let distance = ticket.facts.distanceMeters {
                 detail("Recorded distance", Measurement(value: max(distance, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))
             }
-            Text(verbatim: "Decorative keepsake — not a boarding pass. No airline, airport, booking, gate, seat, barcode, or passenger data was invented.")
+            Text(verbatim: "Decorative keepsake — not a boarding pass. Airport and city names are matched to the recorded endpoints. No booking, gate, seat, barcode, or passenger data was invented.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -204,15 +252,21 @@ private struct ExplorationFlightTicketCard: View {
 
     private func endpoint(_ value: ExplorationFlightEndpoint) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(value.placeName ?? value.countryName ?? "Unknown")
+            Text(value.title)
                 .font(.title3.weight(.bold))
                 .lineLimit(2)
-            if let countryName = value.countryName {
+                .minimumScaleFactor(0.7)
+            if let airportLine = value.airportLine {
+                Text(airportLine)
+                    .font(.caption)
+            }
+            if let countryName = value.countryName, countryName != value.title {
                 Text(countryName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func detail(_ title: String, _ value: String) -> some View {
@@ -226,9 +280,14 @@ private struct ExplorationFlightTicketCard: View {
     }
 
     private var accessibilityText: String {
-        let origin = ticket.facts.origin.placeName ?? ticket.facts.origin.countryName ?? "unknown origin"
-        let destination = ticket.facts.destination.placeName ?? ticket.facts.destination.countryName ?? "unknown destination"
+        let origin = accessibilityName(ticket.facts.origin)
+        let destination = accessibilityName(ticket.facts.destination)
         return "Flight keepsake from \(origin) to \(destination), \(ticket.facts.departureDate.formatted(date: .long, time: .shortened))"
+    }
+
+    private func accessibilityName(_ value: ExplorationFlightEndpoint) -> String {
+        [value.title, value.airportName == value.title ? nil : value.airportName]
+            .compactMap(\.self).joined(separator: ", ")
     }
 }
 #endif

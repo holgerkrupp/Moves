@@ -3958,6 +3958,91 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(fixture.samples.map(TimelineSampleSnapshot.init), snapshots)
     }
 
+    /// A terminal layover: the observed visit and the recorded fixes lie 115 m apart.
+    func testStopInsideAnObservedStayIsNotListedTwice() throws {
+        for order in ["visit first", "visit last", "already stored twice"] {
+            let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 5], duration: 51 * 60, existingNoise: false)
+            let window = ReconstructedJourneyWindow(kind: .stationary, samples: fixture.window.samples,
+                startDate: fixture.window.startDate, endDate: fixture.window.endDate,
+                transportMode: .stationary, confidence: .supported)
+            let coordinate = CLLocationCoordinate2D(latitude: 52 + 115 / 111_320, longitude: 13)
+            let visit = MockVisit(coordinate: coordinate, horizontalAccuracy: 20,
+                                  arrivalDate: window.startDate.addingTimeInterval(-30),
+                                  departureDate: window.endDate.addingTimeInterval(29 * 60))
+            func reconcile() throws {
+                _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey,
+                                                            replacingExisting: true)
+            }
+            switch order {
+            case "visit first":
+                _ = try fixture.repository.addOrUpdateVisit(from: visit)
+                try reconcile()
+            case "visit last":
+                try reconcile()
+                _ = try fixture.repository.addOrUpdateVisit(from: visit)
+            default:
+                try reconcile()
+                let observed = VisitPlace(arrivalDate: visit.arrivalDate, departureDate: visit.departureDate,
+                                          latitude: coordinate.latitude, longitude: coordinate.longitude,
+                                          horizontalAccuracy: 20)
+                observed.deviceIdentifier = "fixture-phone"
+                observed.dayTimeline = fixture.day
+                fixture.context.insert(observed)
+                try fixture.context.save()
+                try reconcile()
+            }
+            let places = try fixture.context.fetch(FetchDescriptor<VisitPlace>())
+            XCTAssertEqual(places.count, 1, order)
+            XCTAssertEqual(places.first?.departureDate, visit.departureDate, order)
+        }
+    }
+
+    /// An arrival reported twice 115 m apart: one visit was later closed by
+    /// estimate, the other completed by the system.
+    func testEstimatedVisitInsideAnObservedStayIsMergedAndKeepsItsMove() throws {
+        for order in ["system visit last", "already stored twice"] {
+            let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 5], duration: 51 * 60, existingNoise: false)
+            let arrival = fixture.window.startDate
+            let estimated = VisitPlace(arrivalDate: arrival, departureDate: fixture.window.endDate,
+                                       latitude: 52, longitude: 13, horizontalAccuracy: 20)
+            estimated.departureIsInferred = true
+            estimated.deviceIdentifier = "fixture-phone"
+            estimated.dayTimeline = fixture.day
+            fixture.context.insert(estimated)
+            let flight = MoveSegment(dedupeKey: "flight", startDate: arrival.addingTimeInterval(-90 * 60),
+                                     endDate: arrival, transportMode: .plane, distanceMeters: 600_000, stepCount: nil)
+            flight.deviceIdentifier = "fixture-phone"
+            flight.dayTimeline = fixture.day
+            flight.endPlace = estimated
+            fixture.context.insert(flight)
+            try fixture.context.save()
+
+            let departure = fixture.window.endDate.addingTimeInterval(29 * 60)
+            let coordinate = CLLocationCoordinate2D(latitude: 52 + 115 / 111_320, longitude: 13)
+            if order == "system visit last" {
+                _ = try fixture.repository.addOrUpdateVisit(from: MockVisit(
+                    coordinate: coordinate, horizontalAccuracy: 20, arrivalDate: arrival, departureDate: departure))
+            } else {
+                let observed = VisitPlace(arrivalDate: arrival, departureDate: departure,
+                                          latitude: coordinate.latitude, longitude: coordinate.longitude,
+                                          horizontalAccuracy: 20)
+                observed.deviceIdentifier = "fixture-phone"
+                observed.dayTimeline = fixture.day
+                fixture.context.insert(observed)
+                try fixture.context.save()
+                let window = ReconstructedJourneyWindow(kind: .stationary, samples: fixture.window.samples,
+                    startDate: arrival, endDate: fixture.window.endDate,
+                    transportMode: .stationary, confidence: .supported)
+                _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey,
+                                                            replacingExisting: true)
+            }
+            let places = try fixture.context.fetch(FetchDescriptor<VisitPlace>())
+            XCTAssertEqual(places.count, 1, order)
+            XCTAssertEqual(places.first?.departureDate, departure, order)
+            XCTAssertEqual(flight.endPlace?.id, places.first?.id, order)
+        }
+    }
+
     func testWeakStayDoesNotNameBroadAreaFromOnePreciseAnchor() throws {
         let fixture = try makeLocalJourneyPersistenceFixture(offsetsMeters: [0, 500], duration: 600, existingNoise: false)
         let first = fixture.samples[0]

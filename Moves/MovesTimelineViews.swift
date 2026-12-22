@@ -4604,7 +4604,8 @@ struct StorylineRow: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if let pointOfInterest, pointOfInterestQuery != nil {
+                if let pointOfInterest, pointOfInterestQuery != nil,
+                   pointOfInterest.pointOfInterest.name != presentation.titleText {
                     StayPointOfInterestLine(suggestion: pointOfInterest)
                 }
             }

@@ -214,6 +214,35 @@ final class ExplorationTests: XCTestCase {
         XCTAssertEqual(ExplorationGeopoliticalPolicy.continent(for: "ZZ"), .other)
     }
 
+    func testFlightTicketEndpointPrefersCityAndAirportOverCoordinates() {
+        let database = StaticAirportDatabase(records: [
+            AirportRecord(
+                icaoCode: "EDDM", iataCode: "MUC", name: "Munich Airport",
+                coordinate: FlightCoordinate(latitude: 48.3538, longitude: 11.7861),
+                municipality: "Munich", countryCode: "DE", airportType: .largeAirport
+            )
+        ])
+        let airport = database.flightEndpoint(
+            near: CLLocationCoordinate2D(latitude: 48.35311, longitude: 11.79899)
+        )
+        XCTAssertEqual(database.flightEndpoint(iataCode: "MUC", near: nil), airport)
+        let endpoint = ExplorationFlightEndpoint(
+            airportName: airport?.name, airportCode: airport?.iataCode,
+            cityName: ExplorationFlightEndpoint.cityName(from: airport?.municipality),
+            countryID: nil, countryName: "Germany"
+        )
+
+        XCTAssertEqual(endpoint.title, "Munich")
+        XCTAssertEqual(endpoint.airportLine, "Munich Airport · MUC")
+        XCTAssertEqual(UnnamedStayTitle.text(autoLabel: "Possible stay", latitude: 48.35408,
+                                             longitude: 11.79845, database: database), "Munich Airport")
+        XCTAssertEqual(UnnamedStayTitle.text(autoLabel: "Terminal 2 Cafe", latitude: 48.35408,
+                                             longitude: 11.79845, database: database), "Terminal 2 Cafe")
+        XCTAssertEqual(UnnamedStayTitle.text(autoLabel: nil, latitude: 48.4,
+                                             longitude: 11.8, database: database), "48.40000, 11.80000")
+        XCTAssertEqual(ExplorationFlightEndpoint.cityName(from: "Paris (Roissy-en-France)"), "Paris")
+    }
+
     func testFlightTicketRecipesAreDeterministicAndDoNotInventMetadata() {
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let facts = ExplorationFlightFacts(

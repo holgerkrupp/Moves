@@ -40,8 +40,7 @@ struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
     var displayTitle: String {
         if let userLabel, !userLabel.isEmpty { return userLabel }
         if let regularPlaceName, !regularPlaceName.isEmpty { return regularPlaceName }
-        if let autoLabel, !autoLabel.isEmpty { return autoLabel }
-        return String(format: "%.5f, %.5f", latitude, longitude)
+        return UnnamedStayTitle.text(autoLabel: autoLabel, latitude: latitude, longitude: longitude)
     }
 
     init(_ place: VisitPlace) { self.init(place, definitions: nil) }
@@ -189,16 +188,6 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         return regularPlace ?? airport ?? place?.displayTitle
     }
 
-    /// Positions recorded around a flight are often a little outside the
-    /// airport, so this reaches further than the lookup for a stay.
-    private static func airportName(near coordinate: CLLocationCoordinate2D?) -> String? {
-        guard let coordinate else { return nil }
-        return BundledAirportDatabase.make().candidates(
-            near: FlightCoordinate(latitude: coordinate.latitude, longitude: coordinate.longitude),
-            within: 5_000
-        ).first?.name
-    }
-
     var timelineDuration: TimeInterval {
         max(endDate.timeIntervalSince(timelineStartDate), 0)
     }
@@ -289,9 +278,11 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
             rawRouteCoordinates = []
         }
         if move.transportMode == .plane {
-            let ordered = samples.sorted { $0.timestamp < $1.timestamp }
-            startAirportName = Self.airportName(near: startPlace?.coordinate ?? ordered.first?.coordinate)
-            endAirportName = Self.airportName(near: endPlace?.coordinate ?? ordered.last?.coordinate)
+            let airports = move.flightAirports(
+                startPlace: startPlace?.coordinate, endPlace: endPlace?.coordinate, samples: samples
+            )
+            startAirportName = airports.origin?.name
+            endAirportName = airports.destination?.name
         }
         dayKey = move.dayTimeline?.dayKey
         isTransportModeGuess = move.isTransportModeGuess && !self.usesImportedRoute && !usesHealthWorkoutRoute
