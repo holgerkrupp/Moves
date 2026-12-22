@@ -1738,7 +1738,6 @@ final class RouteFileImporter: ObservableObject {
         }
         let worker = await makeRouteFileImportWorker(modelContainer: modelContainer)
         defer { if state != .running || Task.isCancelled { publishImportedRoutes(force: true) } }
-        var dirtyAggregatePeriodKeys = Set<String>()
         do {
             while persisted.nextIndex < persisted.files.count {
                 try Task.checkCancellation()
@@ -1864,7 +1863,9 @@ final class RouteFileImporter: ObservableObject {
                     try Task.checkCancellation()
                     persisted.routeCount += result.routeCount
                     persisted.sampleCount += result.sampleCount
-                    dirtyAggregatePeriodKeys.formUnion(result.dirtyAggregatePeriodKeys)
+                    #if os(iOS)
+                    ShareMapAggregateDirtyPeriods.mark(result.dirtyAggregatePeriodKeys)
+                    #endif
                     if configuration.existingDataPolicy == .skipDate {
                         persisted.importedDayKeys = importedDayKeys.union(result.importedDayKeys).sorted()
                     }
@@ -1919,7 +1920,6 @@ final class RouteFileImporter: ObservableObject {
             NotificationCenter.default.post(name: .movesImportedRouteDataDidChange, object: nil)
             if persisted.routeCount > 0 {
                 #if os(iOS)
-                ShareMapAggregateDirtyPeriods.mark(dirtyAggregatePeriodKeys)
                 await ShareMapAggregateBuilder.refreshDirty(in: modelContainer)
                 #endif
             }

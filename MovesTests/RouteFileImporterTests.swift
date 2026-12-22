@@ -132,6 +132,7 @@ final class RouteFileImporterTests: XCTestCase {
         try await wait { try self.moveCount(container) >= 2 }
         first.suspend()
         try await wait { first.state == .paused }
+        XCTAssertTrue(ShareMapAggregateDirtyPeriods.contains("year:2015"))
         XCTAssertLessThan(try moveCount(container), files.count)
 
         // A later background launch has only the stored state.
