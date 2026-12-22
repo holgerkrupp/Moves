@@ -122,6 +122,41 @@ final class RouteFileImporterTests: XCTestCase {
         }
     }
 
+    func testInterruptedImportContinuesWithFilesThatWereNotDiscoveredYet() async throws {
+        let container = try makeContainer()
+        let files = try makeFiles(8)
+        let first = makeImporter(container)
+        first.start(urls: files, configuration: .init())
+        try await wait { try self.moveCount(container) >= 2 }
+        first.suspend()
+        try await wait { first.state == .paused }
+        XCTAssertLessThan(try moveCount(container), files.count)
+
+        // A later background launch has only the stored state.
+        let second = makeImporter(container)
+        second.restorePersistedStateIfNeeded()
+        second.resumeInterruptedImport()
+        await second.waitUntilIdle()
+        XCTAssertEqual(second.state, .completed)
+        XCTAssertEqual(try moveCount(container), files.count)
+        XCTAssertFalse(hasStoredState)
+    }
+
+    func testImportPausedByTheUserStaysPaused() async throws {
+        let container = try makeContainer()
+        let first = makeImporter(container)
+        first.start(urls: try makeFiles(8), configuration: .init())
+        try await wait { try self.moveCount(container) >= 2 }
+        first.pause()
+        try await wait { first.state == .paused }
+
+        let second = makeImporter(container)
+        second.restorePersistedStateIfNeeded()
+        second.resumeInterruptedImport()
+        XCTAssertEqual(second.state, .paused)
+        XCTAssertTrue(second.canResume)
+    }
+
     // MARK: - Helpers
 
     private var hasStoredState: Bool { UserDefaults.standard.data(forKey: stateKey) != nil }

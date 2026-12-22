@@ -747,16 +747,10 @@ final class MovesAppRuntime: ObservableObject {
                     let multiDevicePresenceManager = MovesStartupInstrumentation.measureConstruction("devicePresenceConstruction") {
                         MultiDevicePresenceManager(modelContainer: container)
                     }
-                    let importCoordinator = MovesStartupInstrumentation.measureConstruction("importCoordinatorConstruction") {
-                        ImportCoordinator()
-                    }
                     let routeFileImporter = MovesStartupInstrumentation.measureConstruction("routeImporterConstruction") {
-                        RouteFileImporter(
-                            modelContext: ModelContext(container),
-                            importCoordinator: importCoordinator
-                        )
+                        RouteFileImportBackgroundTask.sharedImporter { container }
                     }
-                    importCoordinator.attach(routeFileImporter: routeFileImporter)
+                    let importCoordinator = routeFileImporter.importCoordinator
 
                     self.captureManager = captureManager
                     self.watchRouteInbox = watchRouteInbox

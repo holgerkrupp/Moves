@@ -1099,6 +1099,8 @@ private struct PersistedRouteFileImport: Codable {
     var discoveryComplete: Bool? = true
     /// Days this import created, which "skip existing dates" must not mistake for older data.
     var importedDayKeys: [String]? = nil
+    /// False when the system interrupted the import, which may then continue by itself.
+    var pausedByUser: Bool? = nil
     var state: RouteFileImportState
     var updatedAt: Date
 
@@ -1229,6 +1231,7 @@ final class RouteFileImporter: ObservableObject {
     private var activeJobID: UUID?
     private var importTask: Task<Void, Never>?
     private var shouldPause = false
+    private var pausedByUser = false
     private var didRestoreLegacyState = false
 
     /// Presentation compatibility for the existing Settings screen. The coordinator's
@@ -1282,6 +1285,7 @@ final class RouteFileImporter: ObservableObject {
         state = persistedState == .running ? .paused : persistedState
         if persistedState == .running, var persisted = RouteFileImportStore.state {
             persisted.state = .paused
+            persisted.pausedByUser = false
             RouteFileImportStore.state = persisted
         }
         migrateLegacyQueueStateIfNeeded()
@@ -1335,6 +1339,7 @@ final class RouteFileImporter: ObservableObject {
         importProgress = 0
         importPhase = "Preparing files"
         shouldPause = false
+        pausedByUser = false
         let initialJob = ImportJobRecord(
             displayName: urls.count == 1 ? urls[0].lastPathComponent : "Route file import",
             source: ImportJobSourceMetadata(
@@ -1444,6 +1449,7 @@ final class RouteFileImporter: ObservableObject {
         guard !isImporting, let persisted = RouteFileImportStore.state else { return }
         activeJobID = persisted.jobID
         shouldPause = false
+        pausedByUser = false
         state = .running
         if persisted.discoveryComplete == false, let roots = persisted.sourceRoots, !roots.isEmpty {
             replaceImportTask { [weak self] in
@@ -1481,6 +1487,12 @@ final class RouteFileImporter: ObservableObject {
         }
     }
 
+    /// Continues an import that was cut off by the system. One the user paused stays paused.
+    func resumeInterruptedImport() {
+        guard state == .paused, RouteFileImportStore.state?.pausedByUser == false else { return }
+        resume()
+    }
+
     /// A picked file is only readable after a relaunch through its bookmark.
     private static func resumableSource(path: String, accessRoots: [RouteImportAccessRoot]) -> URL {
         #if os(macOS)
@@ -1499,36 +1511,11 @@ final class RouteFileImporter: ObservableObject {
 
     func resumeAndWait() async {
         if !isImporting { resume() }
-        await importTask?.value
+        await waitUntilIdle()
     }
 
-    private func waitForSystemImport() async {
-        while let persisted = RouteFileImportStore.state {
-            importProgress = Double(persisted.nextIndex) / Double(max(persisted.files.count, 1))
-            if persisted.state == .completed {
-                state = .completed
-                importPhase = "Complete"
-                importProgressText = "Import complete"
-                return
-            }
-            if persisted.state == .failed {
-                state = .failed
-                importPhase = "Import failed"
-                return
-            }
-            if persisted.state == .paused {
-                state = .paused
-                importPhase = "Paused — progress saved"
-                return
-            }
-            do {
-                try await Task.sleep(for: .milliseconds(250))
-            } catch {
-                return
-            }
-        }
-        state = .completed
-        importPhase = "Complete"
+    func waitUntilIdle() async {
+        await importTask?.value
     }
 
     private func streamSources(
@@ -1583,6 +1570,7 @@ final class RouteFileImporter: ObservableObject {
         // Stop discovering as soon as the user pauses, so a large source waits too.
         if shouldPause {
             persisted.state = .paused
+            persisted.pausedByUser = pausedByUser
             RouteFileImportStore.state = persisted
             state = .paused
             importPhase = "Paused — progress saved"
@@ -1633,8 +1621,15 @@ final class RouteFileImporter: ObservableObject {
     func pause() {
         guard isImporting else { return }
         shouldPause = true
+        pausedByUser = true
         if let activeJobID { try? importCoordinator.pause(id: activeJobID) }
         importProgressText = "Pausing…"
+    }
+
+    /// Stops at the next checkpoint because background time ran out.
+    func suspend() {
+        guard isImporting else { return }
+        shouldPause = true
     }
 
     func restart() {
@@ -1657,6 +1652,7 @@ final class RouteFileImporter: ObservableObject {
         restarted.sampleCount = 0
         restarted.failedFileCount = 0
         restarted.failureEntries = []
+        restarted.pausedByUser = true
         restarted.state = .paused
         RouteFileImportStore.state = restarted
         activeJobID = persisted.jobID
@@ -1692,7 +1688,6 @@ final class RouteFileImporter: ObservableObject {
 
     private func runPersistedImport() async {
         guard var persisted = RouteFileImportStore.state else { return }
-        shouldPause = false
         state = .running
         importPhase = "Importing route data"
         persisted.state = .running
@@ -1893,6 +1888,7 @@ final class RouteFileImporter: ObservableObject {
         } catch let error where error is RouteFileImportWorker.WorkerError
             || (error as? RouteFileImportError) == .paused {
             persisted.state = .paused
+            persisted.pausedByUser = pausedByUser
             persisted.updatedAt = .now
             RouteFileImportStore.state = persisted
             RouteFileImportBackgroundTask.schedule()
@@ -1902,6 +1898,7 @@ final class RouteFileImporter: ObservableObject {
             importPhase = "Paused — progress saved"
         } catch is CancellationError {
             persisted.state = .paused
+            persisted.pausedByUser = pausedByUser
             RouteFileImportStore.state = persisted
             RouteFileImportBackgroundTask.schedule()
             state = .paused
@@ -3373,6 +3370,23 @@ enum RouteFileImportBackgroundTask {
     static let continuedTaskIdentifier = "\(RouteFileImportStore.taskIdentifier).continued"
 
     #if os(iOS)
+    @MainActor private static weak var currentImporter: RouteFileImporter?
+
+    /// The app and its background tasks share one importer per process. Two would work on
+    /// the same checkpoint at once.
+    @MainActor
+    static func sharedImporter(makeContainer: () throws -> ModelContainer) rethrows -> RouteFileImporter {
+        if let currentImporter { return currentImporter }
+        let coordinator = ImportCoordinator()
+        let importer = RouteFileImporter(
+            modelContext: ModelContext(try makeContainer()),
+            importCoordinator: coordinator
+        )
+        coordinator.attach(routeFileImporter: importer)
+        currentImporter = importer
+        return importer
+    }
+
     static func register() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: RouteFileImportStore.taskIdentifier, using: nil) { task in
             handle(task)
@@ -3424,20 +3438,18 @@ enum RouteFileImportBackgroundTask {
     #endif
 
     private static func handle(_ task: BGTask) {
-        let work = Task.detached(priority: .utility) {
+        task.expirationHandler = { Task { @MainActor in currentImporter?.suspend() } }
+        Task { @MainActor in
             do {
-                let container = try await MainActor.run {
-                    try MovesApp.makeModelContainer()
-                }
-                let execution = RouteFileImportExecution(modelContainer: container)
-                task.expirationHandler = { Task { await execution.requestStop() } }
-                let completed = await execution.run()
-                task.setTaskCompleted(success: completed)
+                let importer = try sharedImporter { try MovesApp.makeModelContainer() }
+                importer.restorePersistedStateIfNeeded()
+                importer.resumeInterruptedImport()
+                await importer.waitUntilIdle()
+                task.setTaskCompleted(success: importer.state != .failed && importer.state != .paused)
             } catch {
                 task.setTaskCompleted(success: false)
             }
         }
-        task.expirationHandler = { work.cancel() }
     }
     #else
     static func register() {}
@@ -3471,13 +3483,9 @@ enum RouteWatchFolderBackgroundTask {
     private static func handle(_ task: BGTask) {
         let work = Task { @MainActor in
             do {
-                let container = try MovesApp.makeModelContainer()
-                let coordinator = ImportCoordinator()
-                let importer = RouteFileImporter(
-                    modelContext: ModelContext(container),
-                    importCoordinator: coordinator
-                )
-                coordinator.attach(routeFileImporter: importer)
+                let importer = try RouteFileImportBackgroundTask.sharedImporter {
+                    try MovesApp.makeModelContainer()
+                }
                 let watcher = RouteWatchFolderManager(importer: importer)
                 await watcher.scan()
                 task.setTaskCompleted(success: !Task.isCancelled)
@@ -3492,135 +3500,6 @@ enum RouteWatchFolderBackgroundTask {
     static func schedule() {}
     static func cancel() {}
     #endif
-}
-
-/// Non-UI execution path used by BGProcessingTask and BGContinuedProcessingTask. The actor
-/// boundary keeps parsing and SwiftData work off MainActor, while each completed file is saved
-/// before the next one starts so termination is always resumable.
-private actor RouteFileImportExecution {
-    private let modelContainer: ModelContainer
-    private var stopRequested = false
-
-    init(modelContainer: ModelContainer) {
-        self.modelContainer = modelContainer
-    }
-
-    func requestStop() {
-        stopRequested = true
-    }
-
-    func run() async -> Bool {
-        guard var persisted = RouteFileImportStore.state,
-              persisted.nextIndex < persisted.files.count else { return true }
-        let worker = await makeRouteFileImportWorker(modelContainer: modelContainer)
-        var dirtyAggregatePeriodKeys = Set<String>()
-        do {
-            persisted.state = .running
-            RouteFileImportStore.state = persisted
-            updateQueue(jobID: persisted.jobID) { job in
-                job.state = .importing
-                job.phase = .importing
-                job.updatedAt = .now
-            }
-            while persisted.nextIndex < persisted.files.count {
-                try Task.checkCancellation()
-                guard !stopRequested else { throw ExecutionError.paused }
-                let url = URL(fileURLWithPath: persisted.files[persisted.nextIndex])
-                let parsedDTOs = try await Task.detached(priority: .utility) {
-                    try Task.checkCancellation()
-                    return try RouteTrackParserWorker.parse(url: url)
-                }.value
-                try Task.checkCancellation()
-                guard !stopRequested else { throw ExecutionError.paused }
-                if parsedDTOs.contains(where: { !$0.hasOriginalTimestamps }) {
-                    persisted.failedFileCount = (persisted.failedFileCount ?? 0) + 1
-                } else {
-                    let result = try await worker.importTracks(
-                        parsedDTOs,
-                        configuration: persisted.configuration,
-                        shouldPause: { [weak self] in
-                            guard let self else { return true }
-                            return await self.stopRequested
-                        }
-                    )
-                    persisted.routeCount += result.routeCount
-                    persisted.sampleCount += result.sampleCount
-                    dirtyAggregatePeriodKeys.formUnion(result.dirtyAggregatePeriodKeys)
-                }
-                persisted.nextIndex += 1
-                persisted.importedFileCount = persisted.nextIndex
-                persisted.updatedAt = .now
-                RouteFileImportStore.state = persisted
-                updateQueue(jobID: persisted.jobID) { job in
-                    job.state = .importing
-                    job.phase = .importing
-                    job.counters.completedItemCount = persisted.importedFileCount
-                    job.counters.routeCount = persisted.routeCount
-                    job.counters.sampleCount = persisted.sampleCount
-                    job.counters.failedItemCount = persisted.failedFileCount ?? 0
-                    job.updatedAt = .now
-                }
-            }
-            persisted.state = .completed
-            updateQueue(jobID: persisted.jobID) { job in
-                job.state = .completed
-                job.phase = nil
-                job.counters.completedItemCount = job.counters.itemCount
-                job.counters.routeCount = persisted.routeCount
-                job.counters.sampleCount = persisted.sampleCount
-                job.counters.failedItemCount = persisted.failedFileCount ?? 0
-                job.updatedAt = .now
-            }
-            RouteFileImportStore.state = nil
-            try? FileManager.default.removeItem(at: RouteFileImportStore.stagingDirectory)
-            NotificationCenter.default.post(name: .movesLocationSamplesDidChange, object: nil)
-            NotificationCenter.default.post(name: .movesImportedRouteDataDidChange, object: nil)
-            if persisted.routeCount > 0 {
-                #if os(iOS)
-                ShareMapAggregateDirtyPeriods.mark(dirtyAggregatePeriodKeys)
-                await ShareMapAggregateBuilder.refreshDirty(in: modelContainer)
-                #endif
-            }
-            return true
-        } catch ExecutionError.paused {
-            persisted.state = .paused
-            persisted.updatedAt = .now
-            RouteFileImportStore.state = persisted
-            updateQueue(jobID: persisted.jobID) { job in
-                job.state = .paused
-                job.updatedAt = .now
-            }
-            return false
-        } catch is CancellationError {
-            persisted.state = .paused
-            persisted.updatedAt = .now
-            RouteFileImportStore.state = persisted
-            updateQueue(jobID: persisted.jobID) { job in
-                job.state = .paused
-                job.updatedAt = .now
-            }
-            return false
-        } catch {
-            persisted.state = .failed
-            persisted.updatedAt = .now
-            RouteFileImportStore.state = persisted
-            updateQueue(jobID: persisted.jobID) { job in
-                job.state = .failed
-                job.lastError = ImportJobError(message: error.localizedDescription, isRecoverable: true, occurredAt: .now)
-                job.updatedAt = .now
-            }
-            return false
-        }
-    }
-
-    private func updateQueue(jobID: UUID?, _ update: (inout ImportJobRecord) -> Void) {
-        guard let jobID else { return }
-        try? ImportQueueStore().update(id: jobID, update)
-    }
-
-    private enum ExecutionError: Error {
-        case paused
-    }
 }
 
 struct RouteFileImportSettingsView: View {
