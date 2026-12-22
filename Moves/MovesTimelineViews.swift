@@ -550,6 +550,14 @@ struct DayTimelinePageContent: View {
             }
         }
         .task {
+            // Changes from another device do not say which days they touched.
+            for await _ in TimelineNotificationCoalescer.events(named: .movesCloudKitImportObserved) {
+                guard !Task.isCancelled else { return }
+                TimelinePresentationCacheInvalidator.invalidateAll()
+                presentationGeneration &+= 1
+            }
+        }
+        .task {
             for await notification in TimelineNotificationCoalescer.events(named: .movesVisitedPlaceDidChange) {
                 guard !Task.isCancelled else { return }
                 if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
@@ -3687,6 +3695,14 @@ struct DayMapStrip: View {
                 for await _ in TimelineNotificationCoalescer.events(named: .movesImportedRouteDataDidChange) {
                     guard !Task.isCancelled else { return }
                     DayPresentationValueSourceCache.remove(dayKey: dayTimeline.dayKey)
+                    presentationGeneration &+= 1
+                }
+            }
+            .task {
+                // Changes from another device do not say which days they touched.
+                for await _ in TimelineNotificationCoalescer.events(named: .movesCloudKitImportObserved) {
+                    guard !Task.isCancelled else { return }
+                    TimelinePresentationCacheInvalidator.invalidateAll()
                     presentationGeneration &+= 1
                 }
             }
