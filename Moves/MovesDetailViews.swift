@@ -726,19 +726,19 @@ struct MoveMapDetailView: View {
                         } else {
                         if activeRenderedRoute.shadowCoordinates.count > 1 {
                             MapPolyline(coordinates: activeRenderedRoute.shadowCoordinates)
-                                .stroke(activeRenderedRoute.shadowTint, lineWidth: activeRenderedRoute.shadowLineWidth)
+                                .stroke(activeRenderedRoute.shadowTint, style: .mapRoute(activeRenderedRoute.shadowLineWidth))
                         }
 
                         ForEach(Array(activeRenderedRoute.coordinateSegments.enumerated()), id: \.offset) { _, coordinates in
                             MapPolyline(coordinates: coordinates)
-                                .stroke(activeRenderedRoute.tint, lineWidth: activeRenderedRoute.lineWidth)
+                                .stroke(activeRenderedRoute.tint, style: .mapRoute(activeRenderedRoute.lineWidth))
                         }
 
                         ForEach(Array(activeRenderedRoute.inferredCoordinateSegments.enumerated()), id: \.offset) { _, coordinates in
                             MapPolyline(coordinates: coordinates)
                                 .stroke(
                                     activeRenderedRoute.shadowTint,
-                                    style: StrokeStyle(lineWidth: activeRenderedRoute.shadowLineWidth, dash: [8, 6])
+                                    style: .mapRoute(activeRenderedRoute.shadowLineWidth, dash: [8, 6])
                                 )
                         }
 

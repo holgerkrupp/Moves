@@ -4291,6 +4291,37 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(updated.id, journey.intermediate.id)
         XCTAssertEqual(journey.intermediate.departureDate, authoritative)
         XCTAssertEqual(try journey.context.fetchCount(FetchDescriptor<VisitPlace>()), placeCount)
+    func testRailRouteFollowsCurvedTrackAcrossConnectedWays() throws {
+        func point(_ latitude: Double, _ longitude: Double) -> CLLocationCoordinate2D {
+            .init(latitude: latitude, longitude: longitude)
+        }
+        // A bend to the north, split into two ways that share a node, and an
+        // unconnected parallel track beside the start.
+        let network = RailwayTrackEvidence.Network(railway: [
+            [point(52.000, 10.000), point(52.010, 10.020), point(52.015, 10.050)],
+            [point(52.015, 10.050), point(52.010, 10.080), point(52.000, 10.100)],
+            [point(51.999, 10.000), point(51.999, 10.010)]
+        ])
+        let route = try XCTUnwrap(RailRouteGeometry.coordinates(
+            following: [point(52.0001, 10.000), point(52.0001, 10.100)], network: network))
+
+        XCTAssertEqual(route.map(\.latitude).max() ?? 0, 52.015, accuracy: 0.000_001)
+        XCTAssertEqual(route.last?.longitude ?? 0, 10.100, accuracy: 0.000_001)
+        XCTAssertNil(RailRouteGeometry.coordinates(
+            following: [point(53.0, 10.0), point(53.0, 10.1)], network: network), "No track nearby")
+    }
+
+    func testRailRoutingAreasCoverTheTripAndRefuseContinentSizedOnes() throws {
+        let trip = (0...20).map { CLLocationCoordinate2D(latitude: 52.0, longitude: 10.0 + Double($0) * 0.05) }
+        let areas = try XCTUnwrap(RailwayTrackEvidence.routingAreas(for: trip))
+        XCTAssertTrue(trip.allSatisfy { coordinate in
+            areas.contains { $0.contains([CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)]) }
+        })
+        XCTAssertNil(RailwayTrackEvidence.routingAreas(for: [
+            .init(latitude: 48.1, longitude: 11.6), .init(latitude: 53.5, longitude: 10.0)
+        ]))
+    }
+
         XCTAssertEqual(try journey.moves().count, 2)
         XCTAssertEqual(try journey.moves().last?.startPlace?.id, journey.intermediate.id)
     }

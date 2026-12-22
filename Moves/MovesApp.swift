@@ -273,6 +273,7 @@ struct MovesApp: App {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
+                ExplorationPreparationBackgroundTask.cancelAfterBackgroundingRun()
                 startActiveServices()
                 if MovesStartupMilestone.firstTimelineInteractive,
                    !MovesStartupMilestone.deferredMaintenanceComplete {
@@ -282,6 +283,9 @@ struct MovesApp: App {
                 runtime.captureManager?.prepareForBackgroundPersistence()
                 runtime.didStartActiveServices = false
                 runtime.cancelDeferredMaintenance()
+                if newPhase == .background, let container = runtime.container {
+                    ExplorationPreparationBackgroundTask.runAfterBackgrounding(in: container)
+                }
             }
         }
     }

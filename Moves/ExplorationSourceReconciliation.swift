@@ -12,8 +12,10 @@ enum ExplorationSourceReconciliation {
         maximumDays: Int = 1,
         deadline: ContinuousClock.Instant? = nil
     ) async throws -> Bool {
+        // Immediate hooks cover ordinary changes; this walks every day, so a
+        // completed safety-net sweep is not repeated more than daily.
         if let completedAt = checkpoint.sourceReconciliationCompletedAt,
-           Date.now.timeIntervalSince(completedAt) < 60 * 60 {
+           Date.now.timeIntervalSince(completedAt) < 24 * 60 * 60 {
             return false
         }
         let workQueue = await ExplorationWorkQueue.forRoot(rootURL)

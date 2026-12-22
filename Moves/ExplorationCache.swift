@@ -32,6 +32,10 @@ enum ExplorationCacheError: Error, Equatable {
 /// evidence; this actor only materializes their current union for cheap reads.
 actor ExplorationMergedCache {
     private static let magic = Data("MVECACHE1".utf8)
+    /// Blocks committed per durable cursor step. Rendering a batch writes the
+    /// ancestors its blocks share once instead of once per block.
+    private static let mergeBatchSize = 32
+    private static let renderBatchSize = 64
     private let rootURL: URL
     private let shardStore: ExplorationShardFileStore
     private let fileManager: FileManager
@@ -47,6 +51,9 @@ actor ExplorationMergedCache {
         let sourceID: String
         let revision: UInt64
         let blockIDs: [PendingBlockID]
+        /// Blocks that lose cells and must be rebuilt from every source. The
+        /// others only gain cells. Nil on older journals: rebuild everything.
+        var rebuildBlockIDs: [PendingBlockID]?
         var mergeCursor = 0
         var renderCursor = 0
         var countryIndexComplete = false
@@ -123,28 +130,40 @@ actor ExplorationMergedCache {
             // absent from the already-published source revision.
             let interrupted = try loadPending(sourceID: shard.sourceID)?.blockIDs.map(\.value) ?? []
             let blockIDs = Set((old?.blocks ?? []).map(\.id) + shard.blocks.map(\.id) + interrupted).sorted().map(PendingBlockID.init)
+            var losingCells = Set(interrupted)
+            for block in old?.blocks ?? [] where shard.block(withID: block.id)?.covers(block) != true {
+                losingCells.insert(block.id)
+            }
             try ExplorationShardCodec.write(shard, to: pendingShardURL(for: shard.sourceID))
             pending = PendingPreparationMerge(
                 sourceID: shard.sourceID,
                 revision: shard.revision,
-                blockIDs: blockIDs
+                blockIDs: blockIDs,
+                rebuildBlockIDs: losingCells.sorted().map(PendingBlockID.init)
             )
             try savePending(pending, to: pendingURL)
         }
 
         try await ExplorationRenderHierarchy(rootURL: rootURL).markDirty(pending.blockIDs.map(\.value))
         _ = try await shardStore.writeIfPreferred(shard, deadline: deadline)
+        // A rejected (older or tie-losing) contribution must never be OR-ed in.
+        let isPublished = try await shardStore.read(sourceID: shard.sourceID) == shard
+        let rebuilding = isPublished ? pending.rebuildBlockIDs.map { Set($0.map(\.value)) } : nil
         while pending.mergeCursor < pending.blockIDs.count {
             try check(deadline)
-            try await rebuildBlocks([pending.blockIDs[pending.mergeCursor].value], deadline: deadline)
-            pending.mergeCursor += 1
+            let end = min(pending.mergeCursor + Self.mergeBatchSize, pending.blockIDs.count)
+            try await mergeBlocks(pending.blockIDs[pending.mergeCursor..<end].map(\.value), from: shard,
+                                  rebuilding: rebuilding, deadline: deadline)
+            pending.mergeCursor = end
             try savePending(pending, to: pendingURL)
         }
         let hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
         while pending.renderCursor < pending.blockIDs.count {
             try check(deadline)
-            try await hierarchy.rebuild(affectedBlocks: [pending.blockIDs[pending.renderCursor].value], cache: self, deadline: deadline)
-            pending.renderCursor += 1
+            let end = min(pending.renderCursor + Self.renderBatchSize, pending.blockIDs.count)
+            try await hierarchy.rebuild(affectedBlocks: pending.blockIDs[pending.renderCursor..<end].map(\.value),
+                                        cache: self, deadline: deadline)
+            pending.renderCursor = end
             try savePending(pending, to: pendingURL)
         }
         if updateCountryPresence, !pending.countryIndexComplete {
@@ -159,6 +178,29 @@ actor ExplorationMergedCache {
             let shardURL = pendingShardURL(for: shard.sourceID)
             if fileManager.fileExists(atPath: shardURL.path) { try fileManager.removeItem(at: shardURL) }
         }
+    }
+
+    /// Adding cells to an existing union needs no other source. Removed cells,
+    /// a missing cache block, or an unknown history rebuild from all sources, so
+    /// the cost of a normal day no longer grows with the length of the history.
+    private func mergeBlocks(_ ids: [FogBlockID], from shard: ExplorationShard, rebuilding: Set<FogBlockID>?,
+                             deadline: ContinuousClock.Instant?) async throws {
+        var needsRebuild = [FogBlockID]()
+        for id in ids {
+            try check(deadline)
+            guard let rebuilding, !rebuilding.contains(id), let addition = shard.block(withID: id),
+                  let cached = try? readBlock(id) else {
+                needsRebuild.append(id)
+                continue
+            }
+            var layers = Dictionary(uniqueKeysWithValues: cached.layers.map { ($0.layer, $0.bitmap) })
+            for layer in addition.layers {
+                layers[layer.layer] = layers[layer.layer]?.union(layer.bitmap) ?? layer.bitmap
+            }
+            let merged = ExplorationMergedBlock(id: id, layers: layers.map { ExplorationLayerBitmap(layer: $0.key, bitmap: $0.value) })
+            if merged != cached { try writeBlock(merged) }
+        }
+        try await rebuildBlocks(needsRebuild, deadline: deadline)
     }
 
     private func loadPending(sourceID: String) throws -> PendingPreparationMerge? {
@@ -411,15 +453,9 @@ private struct CacheReader {
 }
 
 private func crc32(_ data: Data) -> UInt32 {
-    var crc: UInt32 = 0xffffffff
-    for byte in data {
-        crc ^= UInt32(byte)
-        for _ in 0..<8 {
-            let mask: UInt32 = (crc & 1) == 0 ? 0 : 0xedb88320
-            crc = (crc >> 1) ^ mask
-        }
-    }
-    return ~crc
+    var checksum = ExplorationShardChecksum()
+    checksum.update(data)
+    return checksum.value
 }
 
 private func readUInt32(_ data: Data, at offset: Int) -> UInt32 {

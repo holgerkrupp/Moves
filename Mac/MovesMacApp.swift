@@ -92,6 +92,7 @@ struct MovesMacApp: App {
             coordinator.attach(routeFileImporter: importer)
 
             modelContainer = container
+            ExplorationPreparationBackgroundTask.startMacActivity(in: container)
 #if DEBUG
             let demoContainer = try DemoDataSeeder.makeDemoModelContainer()
             DemoDataSeeder.seedIfNeeded(in: demoContainer)

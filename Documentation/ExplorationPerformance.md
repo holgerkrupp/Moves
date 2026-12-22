@@ -23,10 +23,12 @@ Current bounds:
   changes per call, with durable transaction/change positions; unrelated
   recording does not restart the source;
 - 16 Fog tile shards per cache merge batch;
+- day publication merges 32 blocks and renders 64 blocks per durable cursor
+  step, so shared ancestor tiles are written once per batch;
 - dated country-presence entries are generated as derived data and updated or
   removed per source day;
-- block rebuilds use a versioned block-to-source manifest; append-only updates
-  union into the existing canonical block, while replacements read only source
+- block rebuilds use a versioned block-to-source manifest; updates that only add
+  cells union into the existing canonical block, while removals read only source
   shards that contribute to affected blocks;
 - render updates consume affected canonical blocks, and country presence is
   stored as per-day files so normal day processing does not rewrite all history;
@@ -76,7 +78,14 @@ default-disabled. Automatic enablement is not evidence that the device-history
 or pre-UI performance gate has passed. The DEBUG build contains `OSSignposter`
 instrumentation and the file-backed stages are separable in Instruments.
 
-Verification executed on 3 December 2026 with Xcode 27.2 (27B52):
+Verification executed on 21 December 2026 with Xcode 27.3, iPhone 18 Pro /
+iOS 27.2 Simulator, Debug build: a temporary synthetic backfill of 120 days
+with three routes each around one shared home area (377 blocks) took 294 s
+before these changes and 42-49 s after; re-preparing one edited day went from
+1.6 s to about 0.3 s. This is a relative simulator measurement, not a device,
+battery or multi-year result.
+
+Earlier verification executed on 3 December 2026 with Xcode 27.2 (27B52):
 
 - iPhone 18 Pro / iOS 27.2 Simulator, serial testing: the final integrated set
   passed 126 tests; nine endpoint/presentation-cache tests then passed through
@@ -103,6 +112,10 @@ Verification executed on 3 December 2026 with Xcode 27.2 (27B52):
   assertions in one test); bounded multi-transaction catch-up fixed it. The
   passing follow-up also includes the publication revision-race regression;
 - no signed-device tracking/background or rollout gate is claimed passed.
+
+The map presentation treats any coverage in a mask pixel as explored, so a
+single route stays visible at every zoom level. Canonical cells and counts are
+unaffected.
 
 The MapKit tile rendering change still needs device measurements for frame
 time, cold time-to-first-fog-frame, CPU, peak memory, and cache hit rate. The

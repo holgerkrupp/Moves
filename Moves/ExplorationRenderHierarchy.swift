@@ -183,7 +183,8 @@ actor ExplorationRenderHierarchy {
     }
 
     private func clearDirty(_ ids: [FogBlockID]) throws {
-        let remaining = Set(try loadDirty().filter { !Set(ids).contains($0) }.map { "\($0.x)-\($0.y)" })
+        let cleared = Set(ids)
+        let remaining = Set(try loadDirty().filter { !cleared.contains($0) }.map { "\($0.x)-\($0.y)" })
         if remaining.isEmpty {
             if FileManager.default.fileExists(atPath: dirtyURL.path) { try FileManager.default.removeItem(at: dirtyURL) }
         } else {

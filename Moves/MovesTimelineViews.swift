@@ -3938,7 +3938,7 @@ struct DayMapStrip: View {
                 MapPolyline(coordinates: route.shadowCoordinates)
                     .stroke(
                         route.shadowTint.opacity(dimsForOtherSelection ? 0.2 : 1),
-                        lineWidth: isSelected ? route.shadowLineWidth + 4 : route.shadowLineWidth
+                        style: .mapRoute(isSelected ? route.shadowLineWidth + 4 : route.shadowLineWidth)
                     )
             }
 
@@ -3946,7 +3946,7 @@ struct DayMapStrip: View {
                 MapPolyline(coordinates: coordinates)
                     .stroke(
                         route.tint.opacity(dimsForOtherSelection ? 0.28 : 0.95),
-                        lineWidth: isSelected ? route.lineWidth + 4 : route.lineWidth
+                        style: .mapRoute(isSelected ? route.lineWidth + 4 : route.lineWidth)
                     )
             }
 
@@ -3954,7 +3954,7 @@ struct DayMapStrip: View {
                 MapPolyline(coordinates: coordinates)
                     .stroke(
                         route.shadowTint.opacity(dimsForOtherSelection ? 0.18 : 0.7),
-                        style: StrokeStyle(lineWidth: route.shadowLineWidth, dash: [8, 6])
+                        style: .mapRoute(route.shadowLineWidth, dash: [8, 6])
                     )
             }
         }
@@ -3964,7 +3964,7 @@ struct DayMapStrip: View {
             MapPolyline(coordinates: liveRouteSnapshot.coordinates)
                 .stroke(
                     MovesPalette.routeTracking.opacity(selection != nil && !isLiveRouteSelected ? 0.28 : 0.95),
-                    lineWidth: isLiveRouteSelected ? 9 : 5
+                    style: .mapRoute(isLiveRouteSelected ? 9 : 5)
             )
         }
 

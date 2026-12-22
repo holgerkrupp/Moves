@@ -110,6 +110,14 @@ enum MovesPalette {
     }
 }
 
+extension StrokeStyle {
+    /// Map lines need round joins. The default mitred ones grow long spikes where
+    /// a route turns back within a few points of screen space.
+    static func mapRoute(_ width: CGFloat, dash: [CGFloat] = []) -> StrokeStyle {
+        StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round, dash: dash)
+    }
+}
+
 enum DurationFormatter {
     private static let unitsStyle = Duration.UnitsFormatStyle(
         allowedUnits: [.hours, .minutes],
@@ -794,6 +802,11 @@ enum MoveRouteGeometry {
             String(fallback.count)
         ]
 
+        // Train routes can follow tracks now; earlier train entries hold straight lines.
+        if move.transportMode == .train {
+            components.append("rail-v1")
+        }
+
         components.reserveCapacity(components.count + fallback.count)
         components.append(contentsOf: fallback.map { coordinate in
             let latitude = Int((coordinate.latitude * 10_000).rounded())
@@ -924,13 +937,15 @@ actor InferredMoveRouteMatchingWorker {
         return requests
     }
 
-    func match(_ request: InferredMoveRouteMatchRequest) async {
+    /// Returns whether a route was stored for the move.
+    @discardableResult
+    func match(_ request: InferredMoveRouteMatchRequest) async -> Bool {
         let result = await RoadRouteMatcher.matchingResult(
             fallback: request.coordinates,
             transportMode: request.transportMode
         )
 
-        guard !Task.isCancelled, result.cacheable else { return }
+        guard !Task.isCancelled, result.cacheable else { return false }
 
         let moveID = request.moveID
         let descriptor = FetchDescriptor<MoveSegment>(
@@ -947,7 +962,7 @@ actor InferredMoveRouteMatchingWorker {
               let currentFallback = Self.rawCoordinates(for: move),
               MoveRouteGeometry.cacheSignature(for: move, fallback: currentFallback) == request.cacheSignature
         else {
-            return
+            return false
         }
 
         // A successful result is stored against the signature, while a transient
@@ -964,9 +979,69 @@ actor InferredMoveRouteMatchingWorker {
             NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil, userInfo: [
                 "dayKeys": [DayTimeline.makeDayKey(for: move.startDate), DayTimeline.makeDayKey(for: move.endDate)]
             ])
+            if let dayKey = move.dayTimeline?.dayKey {
+                ExplorationIncrementalHooks.enqueueImportedDays([dayKey])
+            }
+            return true
         } catch {
             // The raw samples remain authoritative. A later lifecycle pass can
             // safely retry the cache write and matching work.
+            return false
+        }
+    }
+
+    /// Matches older trips, newest first, so that a map of the whole history gets
+    /// real routes too. Each call does a little and remembers where it stopped.
+    func matchOlderTrips(limit: Int, until deadline: ContinuousClock.Instant) async {
+        let defaults = UserDefaults.standard
+        let cursorKey = "Moves.routeMatching.olderTripsBefore"
+        let completedKey = "Moves.routeMatching.olderTripsCompletedAt"
+        if let completedAt = defaults.object(forKey: completedKey) as? Date,
+           Date.now.timeIntervalSince(completedAt) < 7 * 24 * 60 * 60 {
+            return
+        }
+
+        var attempts = 0
+        var scanned = 0
+        var consecutiveFailures = 0
+        while true {
+            let before = defaults.object(forKey: cursorKey) as? Date ?? .distantFuture
+            var descriptor = FetchDescriptor<MoveSegment>(
+                predicate: #Predicate { $0.endDate < before },
+                sortBy: [SortDescriptor(\MoveSegment.endDate, order: .reverse)]
+            )
+            descriptor.fetchLimit = 32
+            guard let moves = try? modelContext.fetch(descriptor) else { return }
+            guard !moves.isEmpty else {
+                defaults.removeObject(forKey: cursorKey)
+                defaults.set(Date.now, forKey: completedKey)
+                return
+            }
+            for move in moves {
+                guard attempts < limit, scanned < 200, consecutiveFailures < 3,
+                      !Task.isCancelled, ContinuousClock.now < deadline else { return }
+                scanned += 1
+                let isTrain = move.transportMode == .train
+                if !isTrain || RailwayTrackSettings.drawsRoutes(),
+                   let request = Self.makeRequest(for: move) {
+                    // Leave room for the trips the user is looking at.
+                    if isTrain {
+                        guard await RailwayTrackEvidenceStore.shared.canLoadTracks() else { return }
+                    } else {
+                        guard await DirectionsRequestLimiter.shared.hasHeadroom() else { return }
+                    }
+                    attempts += 1
+                    if await match(request) {
+                        consecutiveFailures = 0
+                    } else if await DirectionsRequestLimiter.shared.isCoolingDown() {
+                        return
+                    } else {
+                        // Skipped trips are tried again on the next pass.
+                        consecutiveFailures += 1
+                    }
+                }
+                defaults.set(move.endDate, forKey: cursorKey)
+            }
         }
     }
 
@@ -2036,6 +2111,10 @@ enum RoadRouteMatcher {
             return (PlaneRouteGeometry.arcCoordinates(from: fallback), true)
         }
 
+        if transportMode == .train {
+            return await RailwayTrackEvidenceStore.shared.routeAlongTracks(fallback)
+        }
+
         let transportTypes = mapTransportTypes(for: transportMode)
         guard !transportTypes.isEmpty else {
             return (fallback, true)
@@ -2210,9 +2289,8 @@ enum RoadRouteMatcher {
             // Cycling is not available in every region; walking still gives path snapping.
             return [.cycling, .walking]
         case .train:
-            // This SDK exposes transit ETAs, not rail route geometry. Keep the
-            // observed anchors; never request unsupported transit geometry or
-            // substitute an automobile route for a train.
+            // This SDK exposes transit ETAs, not rail route geometry. Trains are
+            // routed along mapped tracks instead, never along a driving route.
             return []
         case .plane:
             return []
@@ -2348,6 +2426,17 @@ actor DirectionsRequestLimiter {
 
         requestDates.append(now)
         return true
+    }
+
+    /// Whether background matching may send more requests right now.
+    func hasHeadroom(now: Date = .now) -> Bool {
+        prune(now)
+        return cooldownUntil == nil && requestDates.count < maxRequestsPerWindow / 2
+    }
+
+    func isCoolingDown(now: Date = .now) -> Bool {
+        prune(now)
+        return cooldownUntil != nil
     }
 
     func registerFailure(_ error: Error, now: Date = .now) -> Bool {
@@ -2495,12 +2584,54 @@ enum RailwayTrackEvidence {
         }
     }
 
-    static func query(for areas: [Bounds]) -> String {
+    /// Boxes along the whole course of a train trip, for drawing it along its
+    /// tracks. `nil` when that would be too much to load.
+    static func routingAreas(for coordinates: [CLLocationCoordinate2D]) -> [Bounds]? {
+        guard let first = coordinates.first, coordinates.count > 1 else { return nil }
+        func box(_ points: [CLLocationCoordinate2D]) -> Bounds {
+            let latitudes = points.map(\.latitude), longitudes = points.map(\.longitude)
+            let south = latitudes.min() ?? 0, north = latitudes.max() ?? 0
+            let west = longitudes.min() ?? 0, east = longitudes.max() ?? 0
+            // Tracks bend away from the straight line between sparse fixes.
+            let padding = max(0.03, max(north - south, east - west) * 0.15)
+            return Bounds(
+                south: max(-85, floor((south - padding) * 100) / 100),
+                west: max(-180, floor((west - padding) * 100) / 100),
+                north: min(85, ceil((north + padding) * 100) / 100),
+                east: min(180, ceil((east + padding) * 100) / 100)
+            )
+        }
+        func squareKilometers(_ area: Bounds) -> Double {
+            (area.north - area.south) * 111.32
+                * (area.east - area.west) * 111.32 * cos((area.north + area.south) * .pi / 360)
+        }
+
+        var areas: [Bounds] = []
+        var group = [first]
+        for next in coordinates.dropFirst() {
+            if group.count > 1, let start = group.first, let last = group.last,
+               RouteCoordinateOps.distanceMeters(from: start, to: next) > 20_000 {
+                areas.append(box(group))
+                group = [last]
+            }
+            group.append(next)
+        }
+        areas.append(box(group))
+        guard areas.count <= 40, areas.reduce(0, { $0 + squareKilometers($1) }) <= 15_000 else { return nil }
+        return areas
+    }
+
+    /// Service tracks are left out on the server: detection ignores them all,
+    /// and no route runs through a yard or spur. Around a city, 16 MB of server
+    /// memory is not enough for the rest.
+    static func query(for areas: [Bounds], forRouting: Bool = false) -> String {
+        let service = forRouting ? "yard|spur" : "yard|siding|spur|crossover"
         let ways = areas.map {
-            "way[\"railway\"~\"^(rail|light_rail|subway|narrow_gauge)$\"](\($0.queryValue));"
+            "way[\"railway\"~\"^(rail|light_rail|subway|narrow_gauge)$\"][\"service\"!~\"^(\(service))$\"](\($0.queryValue));"
         }.joined(separator: "\n  ")
+        let limits = forRouting ? "[timeout:25][maxsize:134217728]" : "[timeout:10][maxsize:67108864]"
         return """
-        [out:json][timeout:10][maxsize:16777216];
+        [out:json]\(limits);
         (
           \(ways)
         );
@@ -2510,7 +2641,7 @@ enum RailwayTrackEvidence {
 
     /// Cropped Overpass ways can contain holes. Split at every missing point;
     /// compactMap would invent a connector across omitted geometry.
-    static func decode(_ data: Data) throws -> Network {
+    static func decode(_ data: Data, includingServiceTracks: Bool = false) throws -> Network {
         guard data.count <= 8 * 1_024 * 1_024 else { throw DecodeError.oversizedResponse }
         let response = try JSONDecoder().decode(Response.self, from: data)
         guard response.remark?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
@@ -2521,7 +2652,7 @@ enum RailwayTrackEvidence {
             guard let tags = element.tags, let geometry = element.geometry else { continue }
             let railwayType = tags["railway"] ?? ""
             let isRail = activeRail.contains(railwayType)
-                && !excludedRailService.contains(tags["service"] ?? "")
+                && (includingServiceTracks || !excludedRailService.contains(tags["service"] ?? ""))
                 && !["abandoned", "disused", "construction"].contains(where: { lifecycle in
                     (tags[lifecycle] != nil && tags[lifecycle] != "no") || tags["\(lifecycle):railway"] != nil
                         || (tags["railway:\(lifecycle)"] != nil && tags["railway:\(lifecycle)"] != "no")
@@ -2575,12 +2706,178 @@ enum RailwayTrackEvidence {
     }
 }
 
-/// Opt-in for loading railway tracks while trips are recorded.
+/// The shortest way along mapped tracks between the recorded fixes of a train trip.
+enum RailRouteGeometry {
+    /// Fixes farther from any track are treated as inaccurate.
+    private static let snapDistance: CLLocationDistance = 400
+
+    static func coordinates(
+        following fixes: [CLLocationCoordinate2D],
+        network: RailwayTrackEvidence.Network
+    ) -> [CLLocationCoordinate2D]? {
+        guard fixes.count > 1, !network.railway.isEmpty else { return nil }
+        let graph = Graph(lines: network.railway)
+        let anchors = RouteCoordinateOps.sampleAnchorIndices(from: fixes, maximumCount: 48).map { fixes[$0] }
+        var result = [anchors[0]]
+        var previous = anchors[0]
+        var starts = graph.entries(near: anchors[0], within: snapDistance)
+        var followedTracks = false
+
+        for (index, fix) in anchors.enumerated().dropFirst() {
+            let targets = graph.entries(near: fix, within: snapDistance)
+            let isLast = index == anchors.count - 1
+            if targets.isEmpty, !isLast { continue }
+            let straight = RouteCoordinateOps.distanceMeters(from: previous, to: fix)
+            if let path = graph.shortestPath(from: starts, to: targets, limit: straight * 1.8 + 3_000) {
+                RouteCoordinateOps.append(path, to: &result)
+                followedTracks = true
+                if isLast { RouteCoordinateOps.append([fix], to: &result) }
+            } else {
+                // No connected track: keep the recorded straight line.
+                RouteCoordinateOps.append([fix], to: &result)
+            }
+            previous = fix
+            starts = targets
+        }
+        guard followedTracks else { return nil }
+        return RouteCoordinateOps.dedupeSequentialCoordinates(result, minimumDistanceMeters: 6)
+    }
+
+    private struct Graph {
+        private var coordinates: [CLLocationCoordinate2D] = []
+        private var points: [MKMapPoint] = []
+        private var edges: [[(node: Int, length: Double)]] = []
+        private var segments: [(Int, Int)] = []
+
+        init(lines: [[CLLocationCoordinate2D]]) {
+            // Connected ways share a node with identical coordinates.
+            var nodes: [SIMD2<Double>: Int] = [:]
+            for line in lines {
+                var previous: Int?
+                for coordinate in line {
+                    let key = SIMD2(coordinate.latitude, coordinate.longitude)
+                    let node: Int
+                    if let existing = nodes[key] {
+                        node = existing
+                    } else {
+                        node = coordinates.count
+                        nodes[key] = node
+                        coordinates.append(coordinate)
+                        points.append(MKMapPoint(coordinate))
+                        edges.append([])
+                    }
+                    if let previous, previous != node {
+                        let length = points[previous].distance(to: points[node])
+                        edges[previous].append((node, length))
+                        edges[node].append((previous, length))
+                        segments.append((previous, node))
+                    }
+                    previous = node
+                }
+            }
+        }
+
+        /// The nodes from which the tracks near a fix can be entered, with the
+        /// cost of getting there.
+        func entries(near coordinate: CLLocationCoordinate2D, within radius: CLLocationDistance) -> [Int: Double] {
+            let point = MKMapPoint(coordinate)
+            var result: [Int: Double] = [:]
+            for (start, end) in segments {
+                let a = points[start], b = points[end]
+                let dx = b.x - a.x, dy = b.y - a.y
+                let squared = dx * dx + dy * dy
+                let fraction = squared > 0
+                    ? min(max(((point.x - a.x) * dx + (point.y - a.y) * dy) / squared, 0), 1) : 0
+                let projection = MKMapPoint(x: a.x + dx * fraction, y: a.y + dy * fraction)
+                let offset = point.distance(to: projection)
+                guard offset <= radius else { continue }
+                for node in [start, end] {
+                    let cost = offset * 2 + projection.distance(to: points[node])
+                    result[node] = min(cost, result[node] ?? .greatestFiniteMagnitude)
+                }
+            }
+            return result
+        }
+
+        func shortestPath(from starts: [Int: Double], to targets: [Int: Double], limit: Double) -> [CLLocationCoordinate2D]? {
+            guard !starts.isEmpty, !targets.isEmpty else { return nil }
+            var best = starts
+            var parents: [Int: Int] = [:]
+            var queue = Queue()
+            for (node, cost) in starts { queue.push(cost, node) }
+            var end: (node: Int, cost: Double)?
+
+            while let (cost, node) = queue.pop() {
+                if cost > limit || end.map({ cost >= $0.cost }) == true { break }
+                guard cost <= best[node, default: .greatestFiniteMagnitude] else { continue }
+                if let exit = targets[node], cost + exit < end?.cost ?? .greatestFiniteMagnitude {
+                    end = (node, cost + exit)
+                }
+                for edge in edges[node] {
+                    let next = cost + edge.length
+                    guard next < best[edge.node, default: .greatestFiniteMagnitude] else { continue }
+                    best[edge.node] = next
+                    parents[edge.node] = node
+                    queue.push(next, edge.node)
+                }
+            }
+
+            guard var node = end?.node else { return nil }
+            var path = [coordinates[node]]
+            while let parent = parents[node] {
+                path.append(coordinates[parent])
+                node = parent
+            }
+            return path.reversed()
+        }
+    }
+
+    /// A binary min-heap; the standard library has none.
+    private struct Queue {
+        private var items: [(Double, Int)] = []
+
+        mutating func push(_ cost: Double, _ node: Int) {
+            items.append((cost, node))
+            var child = items.count - 1
+            while child > 0 {
+                let parent = (child - 1) / 2
+                guard items[child].0 < items[parent].0 else { return }
+                items.swapAt(child, parent)
+                child = parent
+            }
+        }
+
+        mutating func pop() -> (Double, Int)? {
+            guard !items.isEmpty else { return nil }
+            items.swapAt(0, items.count - 1)
+            let result = items.removeLast()
+            var parent = 0
+            while true {
+                var child = parent * 2 + 1
+                guard child < items.count else { return result }
+                if child + 1 < items.count, items[child + 1].0 < items[child].0 { child += 1 }
+                guard items[child].0 < items[parent].0 else { return result }
+                items.swapAt(child, parent)
+                parent = child
+            }
+        }
+    }
+}
+
+/// Opt-ins for loading railway tracks.
 enum RailwayTrackSettings {
     static let isEnabledKey = "Moves.railway.checksTracksAutomatically"
 
     static func isEnabled(userDefaults: UserDefaults = .standard) -> Bool {
         userDefaults.bool(forKey: isEnabledKey)
+    }
+
+    /// Draw train trips along the tracks. Separate from detection because it
+    /// sends areas along older trips too.
+    static let drawsRoutesKey = "Moves.railway.drawsRoutesAlongTracks"
+
+    static func drawsRoutes(userDefaults: UserDefaults = .standard) -> Bool {
+        userDefaults.bool(forKey: drawsRoutesKey)
     }
 }
 
@@ -2602,6 +2899,17 @@ actor RailwayTrackEvidenceStore {
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 20
+        return URLSession(configuration: configuration, delegate: RailwayEvidenceRequestDelegate(), delegateQueue: nil)
+    }()
+    /// Loading the tracks of a whole trip can take most of a minute.
+    private let routingSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 90
         return URLSession(configuration: configuration, delegate: RailwayEvidenceRequestDelegate(), delegateQueue: nil)
     }()
     private var entries: [Entry] = []
@@ -2631,7 +2939,7 @@ actor RailwayTrackEvidenceStore {
         requestDates.append(now)
         defer { fetching.remove(areas) }
         do {
-            let data = try await fetch(query: RailwayTrackEvidence.query(for: areas))
+            let data = try await fetch(query: RailwayTrackEvidence.query(for: areas), session: session)
             try Task.checkCancellation()
             let network = try RailwayTrackEvidence.decode(data)
             entries.append(Entry(areas: areas, network: network, createdAt: now))
@@ -2644,10 +2952,44 @@ actor RailwayTrackEvidenceStore {
         }
     }
 
-    private func fetch(query: String) async throws -> Data {
+    /// Whether the request limits allow loading tracks right now.
+    func canLoadTracks() -> Bool {
+        requestDates.removeAll { Date.now.timeIntervalSince($0) >= 60 * 60 }
+        return requestDates.count < 12 && failureUntil.map { Date.now >= $0 } ?? true
+    }
+
+    /// A train trip drawn along the tracks. `cacheable` is false while the tracks
+    /// could not be loaded, so that the trip is tried again.
+    func routeAlongTracks(
+        _ fallback: [CLLocationCoordinate2D]
+    ) async -> (coordinates: [CLLocationCoordinate2D], cacheable: Bool) {
+        guard RailwayTrackSettings.drawsRoutes() else { return (fallback, false) }
+        guard let areas = RailwayTrackEvidence.routingAreas(for: fallback) else { return (fallback, true) }
+        guard !Task.isCancelled, canLoadTracks(), !fetching.contains(areas) else { return (fallback, false) }
+        fetching.insert(areas)
+        requestDates.append(.now)
+        defer { fetching.remove(areas) }
+        do {
+            let data = try await fetch(
+                query: RailwayTrackEvidence.query(for: areas, forRouting: true), session: routingSession)
+            try Task.checkCancellation()
+            let network = try RailwayTrackEvidence.decode(data, includingServiceTracks: true)
+            guard let route = RailRouteGeometry.coordinates(following: fallback, network: network),
+                  RouteMatchPlausibility.isAcceptable(route, comparedTo: fallback, transportMode: .train)
+            else { return (fallback, true) }
+            return (route, true)
+        } catch RailwayTrackEvidence.DecodeError.oversizedResponse {
+            return (fallback, true)
+        } catch {
+            if !Task.isCancelled { failureUntil = Date.now.addingTimeInterval(5 * 60) }
+            return (fallback, false)
+        }
+    }
+
+    private func fetch(query: String, session: URLSession) async throws -> Data {
         var request = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
         request.httpMethod = "POST"
-        request.timeoutInterval = 15
+        request.timeoutInterval = session.configuration.timeoutIntervalForRequest
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Moves/2026.1 (https://github.com/holgerkrupp/Moves)", forHTTPHeaderField: "User-Agent")

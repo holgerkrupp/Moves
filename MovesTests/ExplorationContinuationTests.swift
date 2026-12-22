@@ -351,6 +351,108 @@ final class ExplorationContinuationTests: XCTestCase {
         XCTAssertFalse(cells(in: shard, layer: .flight).isEmpty)
     }
 
+    @MainActor
+    func testBrokenHistoricalDayDoesNotBlockLaterDays() async throws {
+        let fixture = try makeFixture(routeCount: 1)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try XCTUnwrap(fixture.day.moves.first).importedRouteData = Data("broken".utf8)
+        let later = DayTimeline(dayStart: fixture.day.dayStart.addingTimeInterval(86_400))
+        fixture.container.mainContext.insert(later)
+        let move = MoveSegment(dedupeKey: "later", startDate: later.dayStart, endDate: later.dayStart.addingTimeInterval(60),
+                               transportMode: .walking, distanceMeters: 100, stepCount: nil)
+        move.importedRouteData = ImportedRoutePayloadCodec.encode([
+            CLLocation(latitude: 48.2, longitude: 11.6), CLLocation(latitude: 48.201, longitude: 11.601)
+        ])
+        fixture.container.mainContext.insert(move); move.dayTimeline = later
+        try fixture.container.mainContext.save()
+
+        _ = try await ExplorationPreparation.runBackgroundWindow(in: fixture.container, rootURL: fixture.root)
+
+        let shard = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: "day:\(later.dayKey)")
+        XCTAssertFalse(try XCTUnwrap(shard).blocks.isEmpty)
+    }
+
+    @MainActor
+    func testPreparedMapFollowsMatchedThenEditedRoute() async throws {
+        let fixture = try makeFixture(routeCount: 1)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let move = try XCTUnwrap(fixture.day.moves.first)
+        move.importedRouteData = nil
+        for (index, longitude) in [11.57, 11.59].enumerated() {
+            let location = CLLocation(coordinate: .init(latitude: 48.1374, longitude: longitude), altitude: 0,
+                horizontalAccuracy: 20, verticalAccuracy: -1,
+                timestamp: fixture.day.dayStart.addingTimeInterval(Double(index) * 60))
+            let sample = LocationSample(location: location, source: .significantChange, dedupeKey: "sparse-\(index)")
+            fixture.container.mainContext.insert(sample); sample.moveSegment = move; sample.dayTimeline = fixture.day
+        }
+        try fixture.container.mainContext.save()
+        let straight = CLLocationCoordinate2D(latitude: 48.1374, longitude: 11.58)
+        let street = CLLocationCoordinate2D(latitude: 48.1404, longitude: 11.58)
+        let edited = CLLocationCoordinate2D(latitude: 48.1344, longitude: 11.58)
+
+        func explored() async throws -> (straight: Bool, street: Bool, edited: Bool) {
+            _ = try await ExplorationPreparation.runBackgroundWindow(in: fixture.container, rootURL: fixture.root)
+            let shard = try await ExplorationShardFileStore(rootURL: fixture.root)
+                .read(sourceID: "day:\(fixture.day.dayKey)")
+            let ground = cells(in: try XCTUnwrap(shard), layer: .ground)
+            func contains(_ coordinate: CLLocationCoordinate2D) throws -> Bool {
+                ground.contains(try FogRasterV1.address(for: coordinate).cell)
+            }
+            return (try contains(straight), try contains(street), try contains(edited))
+        }
+
+        let raw = MoveRouteGeometry.rawCoordinates(for: move)
+        move.storeSyncedRouteCoordinates(
+            [raw[0], .init(latitude: 48.1404, longitude: 11.57), .init(latitude: 48.1404, longitude: 11.59), raw[raw.count - 1]],
+            signature: MoveRouteGeometry.cacheSignature(for: move, fallback: raw))
+        try fixture.container.mainContext.save()
+        var result = try await explored()
+        XCTAssertTrue(result.street)
+        XCTAssertFalse(result.straight, "A matched route replaces the straight line")
+
+        move.storeManualRouteCoordinates(
+            [raw[0], .init(latitude: 48.1344, longitude: 11.57), .init(latitude: 48.1344, longitude: 11.59), raw[raw.count - 1]])
+        try fixture.container.mainContext.save()
+        try await ExplorationWorkQueue.forRoot(fixture.root)
+            .enqueue(dayKeys: [fixture.day.dayKey], lane: .live)
+        result = try await explored()
+        XCTAssertTrue(result.edited, "A hand-edited route wins over the match")
+        XCTAssertFalse(result.street)
+    }
+
+    func testDayRevisionsKeepOtherSourcesWhenAddingAndRemovingCells() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ExplorationShardFileStore(rootURL: root)
+        let cache = ExplorationMergedCache(rootURL: root, shardStore: store)
+        let blockID = FogBlockID(x: 100, y: 200)
+        func publish(_ day: String, _ revision: UInt64, cells: [Int]) async throws {
+            var bitmap = try Moves.FogBitmapBlock()
+            for x in cells { bitmap.set(x: x, y: 0) }
+            try await cache.replaceShard(ExplorationShard(sourceID: "day:\(day)", revision: revision, blocks: [
+                .init(id: blockID, layers: [.init(layer: .ground, bitmap: bitmap)])
+            ]), updateCountryPresence: false)
+        }
+        func explored() async throws -> [Int] {
+            let block = try await cache.readBlock(blockID)
+            return (0..<64).filter { block?.bitmap(for: .ground)?.isSet(x: $0, y: 0) == true }
+        }
+
+        try await publish("a", 1, cells: [1])
+        try await publish("b", 1, cells: [2])
+        var cells = try await explored()
+        XCTAssertEqual(cells, [1, 2])
+        try await publish("b", 2, cells: [2, 3])
+        cells = try await explored()
+        XCTAssertEqual(cells, [1, 2, 3], "A growing day is added to the other days' coverage")
+        try await publish("b", 3, cells: [3])
+        cells = try await explored()
+        XCTAssertEqual(cells, [1, 3], "Removed cells disappear and other days survive")
+        try await publish("b", 2, cells: [2, 9])
+        cells = try await explored()
+        XCTAssertEqual(cells, [1, 3], "A stale revision must not be merged")
+    }
+
     private func stateInteger(_ name: String, root: URL, dayKey: String) throws -> Int {
         let data = try Data(contentsOf: root.appending(path: "v1/preparation-days/\(dayKey)/state.json"))
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])

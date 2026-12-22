@@ -355,16 +355,16 @@ struct MovesHistoryMapView: View {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     if display == .fog {
                         MapPolyline(coordinates: segment)
-                            .stroke(.white.opacity(0.62), lineWidth: 5)
+                            .stroke(.white.opacity(0.62), style: .mapRoute(5))
                         MapPolyline(coordinates: segment)
-                            .stroke(routeTint(for: track.transportMode), lineWidth: 2.5)
+                            .stroke(routeTint(for: track.transportMode), style: .mapRoute(2.5))
                     } else {
                         MapPolyline(coordinates: segment)
                             .stroke(
                                 display == .heatMap
                                     ? Color.orange.opacity(0.22)
                                     : routeTint(for: track.transportMode).opacity(0.86),
-                                lineWidth: display == .heatMap ? 2 : 4
+                                style: .mapRoute(display == .heatMap ? 2 : 4)
                             )
                     }
                 }

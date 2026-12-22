@@ -854,6 +854,32 @@ final class ExplorationTests: XCTestCase {
         XCTAssertEqual(tile.standardCellCount, 1)
 
         let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
+    func testFogMapKeepsSingleRouteVisibleWhenZoomedOut() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blockID = FogBlockID(x: 1_024, y: 2_048)
+        var bitmap = try FogBitmapBlock()
+        for x in 0..<64 { bitmap.set(x: x, y: 20) }
+        try await ExplorationShardFileStore(rootURL: root).write(ExplorationShard(sourceID: "route", revision: 1, blocks: [
+            ExplorationShardBlock(id: blockID, layers: [ExplorationLayerBitmap(layer: .ground, bitmap: bitmap)])
+        ]))
+        try await ExplorationRenderHierarchy(rootURL: root).rebuildAll()
+        let provider = ExplorationFogTileProvider(rootURL: root)
+        let generation = await provider.currentRequestGeneration()
+
+        for zoom in [14, 10, 6] {
+            let shift = 16 - zoom
+            let png = try await provider.tileData(x: Int(blockID.x) >> shift, y: Int(blockID.y) >> shift,
+                                                  z: zoom, generation: generation)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            let pixels = try XCTUnwrap(image.dataProvider?.data as Data?)
+            let revealed = stride(from: 3, to: pixels.count, by: 4).filter { pixels[$0] < 8 }.count
+            XCTAssertGreaterThan(revealed, 0, "route disappeared at zoom \(zoom)")
+            XCTAssertLessThan(revealed, 1_200, "route revealed far more than a line at zoom \(zoom)")
+        }
+    }
+
         let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         let pixels = try XCTUnwrap(image.dataProvider?.data as Data?)
         func alpha(_ x: Int, _ y: Int) -> UInt8 { pixels[y * image.bytesPerRow + x * 4 + 3] }

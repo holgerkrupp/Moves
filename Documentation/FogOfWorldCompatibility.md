@@ -155,7 +155,8 @@ The device-local, versioned render hierarchy may resample these canonical
 bitmaps into grayscale coverage masks for map presentation. Those masks are
 disposable and are never imported, exported, synced, or used to assign Fog
 cell identities. Sparse routes may receive a minimum-visibility cue in parent
-masks at world scale; canonical counts are unchanged. Standard coverage remains
+masks at world scale; the renderer draws any non-zero mask pixel as explored so
+those paths stay visible. Canonical counts are unchanged. Standard coverage remains
 the per-cell union of non-flight layers; flight pixels are held in a separate
 presentation channel.
 

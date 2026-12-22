@@ -37,6 +37,15 @@ a newer source revision invalidates the checkpoint before publication, so a
 partial source cannot be reported as complete. Antimeridian segments are
 wrapped through the short path and split at the ±180° edge for rendering.
 
+Release builds get execution time from three places, all bounded by the same
+single-flight worker and resource gates (Low Power Mode, thermal pressure,
+active import): the iOS `BGProcessingTask`, one short window of at most 20
+seconds after Moves leaves the screen (at most every ten minutes, cancelled on
+return), and on macOS an `NSBackgroundActivityScheduler` window every quarter
+hour or so. A window runs slices until its deadline or until the backlog is
+empty. A day that fails is handed to the queue with exponential backoff and the
+historical cursor moves past it.
+
 Production preparation persists each day's source revision, route and coordinate
 offset, unfinished line, visit-disk position, and compact country facts alongside
 private staged blocks in `v1/preparation-days`. A slice retains only bounded
@@ -75,9 +84,25 @@ transaction's change array and one accessed encoded route payload; application
 processing, decoded coordinates, bitmaps, and persisted continuation are bounded.
 Physical-device peak-memory and background-grant validation remain required.
 
+## Route geometry
+
+Preparation draws what the timeline shows: an edited route, otherwise imported or
+tracked GPS, otherwise the stored street or rail match for the move, otherwise the
+recorded fixes. Preparation itself never uses the network. Storing a match queues
+its day again. Flights keep their recorded points in the optional flight layer.
+
+Recent trips are matched by the timeline's own scheduler. In debug builds with
+preparation switched on, each background window also matches a few older trips,
+newest first, and pauses before the shared Apple Maps and Overpass limits. Release
+builds do not match history on their own.
+
 ## Derived data
 
-The merged block cache is disposable and rebuilt from source shards. It also
+The merged block cache is disposable and rebuilt from source shards. A new
+day revision that only adds cells is OR-ed into the existing blocks without
+reading other days; removed cells, rejected revisions, missing blocks and
+journals from older builds rebuild the affected blocks from every contributing
+source. The merged cache also
 invalidates the compact statistics snapshot and affected render-hierarchy
 tiles when a source shard changes. Render artifacts use schema version 2 and
 store a 64x64 grayscale coverage mask plus exact canonical cell counts for
@@ -155,7 +180,7 @@ bounded background revision sweep in the existing preparation pipeline catches
 saves that outlive their asynchronous enqueue, older inserted days, remote
 edits, and deletions. Its cursor lives in the preparation checkpoint, and its
 completed-revision receipts share the raster staging contract. A completed sweep
-is throttled for an hour; convergence also depends on subsequent worker grants.
+is throttled for a day; convergence also depends on subsequent worker grants.
 Deleted Timeline days publish empty replacement contributions. Undated imported
 Fog sources are independent inputs and are never deleted by this sweep.
 

@@ -188,7 +188,10 @@ actor ExplorationFogTileProvider {
 
     private static func png(mask: Data?, crop: CGRect, style: ExplorationFogPresentationStyle) -> Data {
         let side = 256
-        let coverage = mask.map(Array.init) ?? [UInt8](repeating: 0, count: 4096)
+        // Like Fog of World, a travelled path stays visible at every zoom. Parent
+        // masks hold area-averaged values that fade a single route to nothing, so
+        // presentation treats any coverage in a mask pixel as explored.
+        let coverage = mask.map { $0.map { $0 == 0 ? UInt8(0) : 255 } } ?? [UInt8](repeating: 0, count: 4096)
         var rgba = [UInt8](repeating: 0, count: side * side * 4)
         func sample(_ u: Double, _ v: Double) -> Double {
             guard coverage.count == 4096 else { return 0 }
@@ -206,7 +209,8 @@ actor ExplorationFogTileProvider {
                 let index = (y * side + x) * 4
                 let normalized = covered / 255
                 let transition = min(max(style.edgeTransition, 0.001), 1)
-                let lower = 0.5 - transition / 2
+                // Below one half so diagonal neighbours join instead of beading.
+                let lower = 0.35 - transition / 2
                 let t = min(max((normalized - lower) / transition, 0), 1)
                 let smoothCoverage = t * t * (3 - 2 * t)
                 rgba[index + 3] = UInt8((Double(style.fogOpacity) * (1 - smoothCoverage)).rounded())

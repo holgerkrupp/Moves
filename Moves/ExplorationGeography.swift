@@ -139,7 +139,17 @@ struct ExplorationCountryResolver: Sendable {
         bucketIndex = index
     }
 
+    /// Preparation asks for the resolver several times per slice. Decoding the
+    /// boundary JSON costs far more than a typical day's raster, so the app
+    /// bundle's copy is parsed once per process.
+    private static let mainBundleResolver = Result { try load(bundle: .main) }
+
     static func bundled(bundle: Bundle = .main) throws -> Self {
+        if bundle == .main { return try mainBundleResolver.get() }
+        return try load(bundle: bundle)
+    }
+
+    private static func load(bundle: Bundle) throws -> Self {
         guard let url = explorationResourceURL(named: "ExplorationCountryBoundaries", bundle: bundle) else {
             throw ExplorationGeographyError.missingDataset
         }

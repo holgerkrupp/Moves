@@ -24,6 +24,14 @@ struct ExplorationShardBlock: Equatable, Sendable {
     func bitmap(for layer: ExplorationLayer) -> FogBitmapBlock? {
         layers.first { $0.layer == layer }?.bitmap
     }
+
+    /// Whether every cell of `other` is still set here, layer by layer.
+    func covers(_ other: Self) -> Bool {
+        other.layers.allSatisfy { previous in
+            guard let current = bitmap(for: previous.layer) else { return previous.bitmap.isEmpty }
+            return current.union(previous.bitmap) == current
+        }
+    }
 }
 
 /// Immutable bitmap collection. File-backed shards retain their mapped canonical
@@ -461,6 +469,9 @@ actor ExplorationShardFileStore {
     }
     let rootURL: URL
     private let fileManager: FileManager
+    /// The block index is large and read once per rebuilt block. Keyed by file
+    /// identity so an atomic rewrite by another store instance is picked up.
+    private var cachedManifest: (identity: ExplorationFileIdentity, value: [String: [String]])?
 
     init(rootURL: URL, fileManager: FileManager = .default) {
         self.rootURL = rootURL
@@ -484,9 +495,7 @@ actor ExplorationShardFileStore {
 
     func sourceIDs(containing blockID: FogBlockID) throws -> [String] {
         try recoverManifestMutationIfNeeded()
-        let manifestURL = rootURL.appendingPathComponent("v1/source-index.json")
-        if fileManager.fileExists(atPath: manifestURL.path),
-           let manifest = try? JSONDecoder().decode([String: [String]].self, from: ExplorationFileStorage.readData(from: manifestURL)) {
+        if let manifest = storedManifest() {
             return manifest[Self.blockKey(blockID), default: []].sorted()
         }
         // One-time bounded recovery path for installs predating the manifest.
@@ -556,10 +565,8 @@ actor ExplorationShardFileStore {
 
     private func updateManifest(old: ExplorationShard?, new: ExplorationShard?, deadline: ContinuousClock.Instant? = nil) throws {
         try check(deadline)
-        let url = rootURL.appendingPathComponent("v1/source-index.json")
         var manifest: [String: Set<String>] = [:]
-        if fileManager.fileExists(atPath: url.path),
-           let decoded = try? JSONDecoder().decode([String: [String]].self, from: ExplorationFileStorage.readData(from: url)) {
+        if let decoded = storedManifest() {
             manifest = decoded.mapValues(Set.init)
         } else {
             for shard in try allShards() {
@@ -587,7 +594,20 @@ actor ExplorationShardFileStore {
         let normalized = manifest.mapValues { $0.sorted() }
         let data = try JSONEncoder().encode(normalized)
         try check(deadline)
-        try ExplorationFileStorage.writeAtomically(data, to: rootURL.appendingPathComponent("v1/source-index.json"))
+        try ExplorationFileStorage.writeAtomically(data, to: manifestURL)
+        cachedManifest = (try? ExplorationFileIdentity.read(from: manifestURL)).map { ($0, normalized) }
+    }
+
+    private var manifestURL: URL { rootURL.appendingPathComponent("v1/source-index.json") }
+
+    private func storedManifest() -> [String: [String]]? {
+        guard fileManager.fileExists(atPath: manifestURL.path),
+              let identity = try? ExplorationFileIdentity.read(from: manifestURL) else { return nil }
+        if let cachedManifest, cachedManifest.identity == identity { return cachedManifest.value }
+        guard let value = try? JSONDecoder().decode([String: [String]].self,
+                                                    from: ExplorationFileStorage.readData(from: manifestURL)) else { return nil }
+        cachedManifest = (identity, value)
+        return value
     }
 
     private func saveManifestMutation(sourceID: String) throws {

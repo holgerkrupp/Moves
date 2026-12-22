@@ -395,7 +395,7 @@ actor ExplorationPreparationSourceWorker {
         descriptor.fetchLimit = 1
         guard let day = try context.fetch(descriptor).first else { return nil }
         let version = (try? ExplorationCountryResolver.bundled().datasetVersion) ?? -1
-        let identity = "preparation-v4-native-manifest|\(version)|\(dayKey)|\(day.dayStart.timeIntervalSince1970)"
+        let identity = "preparation-v5-native-manifest|\(version)|\(dayKey)|\(day.dayStart.timeIntervalSince1970)"
         let routes = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey })
         var generation = SHA256()
         generation.update(data: Data(identity.utf8))
@@ -475,7 +475,11 @@ actor ExplorationPreparationSourceWorker {
         let provenance: ExplorationTravelProvenance = move.importedRouteData != nil || track?.source == .fileRouteImport ? .imported : .recorded
         let points: [ExplorationCoordinate], next: Int, complete: Bool
         let importedReader = try move.importedRouteData.map(ExplorationCompactRouteReader.init(data:))
-        if let reader = importedReader, reader.count > 1 {
+        if let route = displayedRoute(of: move, hasTrack: track != nil) {
+            let end = min(route.count, offset + limit)
+            points = route[min(offset, end)..<end].map(ExplorationCoordinate.init)
+            next = end; complete = end == route.count
+        } else if let reader = importedReader, reader.count > 1 {
             let end = min(reader.count, offset + limit)
             points = try (offset..<end).map { try reader.coordinate(at: $0) }
             next = end; complete = end == reader.count
@@ -498,6 +502,21 @@ actor ExplorationPreparationSourceWorker {
         return ExplorationRouteInput(id: id, layer: move.transportMode == .plane ? .flight : .ground,
             start: move.startDate, end: move.endDate, distance: move.distanceMeters, provenance: provenance,
             minimumDistance: health ? 0 : 6, coordinates: points, nextOffset: next, complete: complete)
+    }
+
+    /// The route the timeline shows when that differs from the recorded fixes:
+    /// an edited route, or a street or rail match.
+    private func displayedRoute(of move: MoveSegment, hasTrack: Bool) -> [CLLocationCoordinate2D]? {
+        if let edited = move.manualRouteCoordinates { return edited }
+        guard !hasTrack, move.importedRouteData == nil,
+              RoadRouteMatchingPolicy.shouldMatch(move.transportMode) else { return nil }
+        let fallback = MoveRouteGeometry.rawCoordinates(for: move)
+        guard fallback.count > 1,
+              let matched = move.cachedRouteCoordinates(
+                for: MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
+              ),
+              matched.count > 1 else { return nil }
+        return matched
     }
 
     fileprivate func visit(id: UUID) throws -> ExplorationVisitInput? {
@@ -916,6 +935,11 @@ enum ExplorationPreparation {
                 checkpoint.lastDeferralReason = nil
                 checkpoint.isProcessing = false
                 checkpoint.processingLeaseUntil = nil
+                // The queue now owns this day's retry and backoff. Move the
+                // cursor past a broken day so it cannot stop all later history.
+                if !(error is CancellationError), !(error is ProtectedDataUnavailableError) {
+                    checkpoint.nextDayKey = dayKey
+                }
                 checkpoint.updatedAt = .now
                 try? await ExplorationPreparationCheckpointStore(rootURL: rootURL).save(checkpoint)
             } else {
@@ -1290,26 +1314,17 @@ enum ExplorationPreparation {
         )
     }
 
-    /// Runs several independently checkpointed day slices during one
-    /// opportunistic overnight window. Each iteration remains bounded and
-    /// cancellable; the window stops at the first resource/cancellation signal,
-    /// when the backlog is exhausted, or when either cap is reached.
+    /// Runs independently checkpointed slices for as long as one window of
+    /// execution lasts. Each iteration remains bounded and cancellable; the
+    /// window ends at its deadline, a resource signal, or an empty backlog.
     static func runBackgroundWindow(
         in modelContainer: ModelContainer,
         rootURL: URL = ExplorationStorageLocations.rootURL,
         sliceBudget: ExplorationPreparationBudget = ExplorationPreparationBudget(),
-        maximumDays: Int = 64,
+        maximumSlices: Int = 10_000,
         maximumDuration: TimeInterval = 240
     ) async throws -> [ExplorationPreparationResult] {
-        guard maximumDays > 0, maximumDuration > 0 else { return [] }
-        let checkpoint = try await ExplorationPreparationCheckpointStore(rootURL: rootURL).load()
-        let adaptiveDayLimit: Int
-        if checkpoint.successfulRuntime > 0, checkpoint.processedDayCount > 0 {
-            let secondsPerDay = checkpoint.successfulRuntime / Double(checkpoint.processedDayCount)
-            adaptiveDayLimit = min(maximumDays, max(1, Int(maximumDuration / max(secondsPerDay, 1))))
-        } else {
-            adaptiveDayLimit = min(maximumDays, 16)
-        }
+        guard maximumSlices > 0, maximumDuration > 0 else { return [] }
         let clock = ContinuousClock()
         let requestedDeadline = clock.now.advanced(by: .seconds(maximumDuration))
         let deadline: ContinuousClock.Instant
@@ -1319,9 +1334,21 @@ enum ExplorationPreparation {
             deadline = requestedDeadline
         }
         var results: [ExplorationPreparationResult] = []
-        results.reserveCapacity(adaptiveDayLimit)
+        var consecutiveFailures = 0
 
-        while results.count < adaptiveDayLimit,
+#if DEBUG
+        // Older trips get street and rail routes only where Exploration was
+        // switched on: matching sends their course to Apple and OpenStreetMap.
+        if isEnabled(), !ProcessInfo.processInfo.isRunningUnitTests {
+            let matchingDeadline = clock.now.advanced(by: .seconds(maximumDuration / 4))
+            let matcher = await Task.detached(priority: .utility) {
+                InferredMoveRouteMatchingWorker(modelContainer: modelContainer)
+            }.value
+            await matcher.matchOlderTrips(limit: 8, until: matchingDeadline)
+        }
+#endif
+
+        while results.count < maximumSlices,
               clock.now.advanced(by: .seconds(sliceBudget.deadlineSafetyInterval + 1)) < deadline {
             try Task.checkCancellation()
             try ExplorationPreparationResourceGate.check(context: .background)
@@ -1337,12 +1364,24 @@ enum ExplorationPreparation {
                 maximumSourceRecords: sliceBudget.maximumSourceRecords,
                 afterSourcePublication: sliceBudget.afterSourcePublication
             )
-            let result = try await runSlice(
-                in: modelContainer,
-                rootURL: rootURL,
-                budget: boundedBudget,
-                executionContext: .background
-            )
+            let result: ExplorationPreparationResult
+            do {
+                result = try await runSlice(
+                    in: modelContainer,
+                    rootURL: rootURL,
+                    budget: boundedBudget,
+                    executionContext: .background
+                )
+            } catch is CancellationError where !Task.isCancelled {
+                break // The window's own deadline; the slice resumes later.
+            } catch let error where !(error is CancellationError || error is ExplorationPreparationDeferralError
+                                      || error is ProtectedDataUnavailableError) {
+                // The failing day is queued with backoff; keep preparing others.
+                consecutiveFailures += 1
+                if consecutiveFailures >= 3 { throw error }
+                continue
+            }
+            consecutiveFailures = 0
             results.append(result)
 
             // A zero-day result means there is no next DayTimeline work unit.
@@ -1741,6 +1780,7 @@ enum ExplorationPreparationResourceGate {
         guard UIApplication.shared.isProtectedDataAvailable else {
             return .protectedDataUnavailable
         }
+        #endif
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return .lowPowerMode
         }
@@ -1750,7 +1790,6 @@ enum ExplorationPreparationResourceGate {
         default:
             break
         }
-        #endif
 
         // Import is authoritative and explicitly wins over derived work. The
         // importer can set this process-wide flag around a long foreground
@@ -1853,6 +1892,44 @@ enum ExplorationPreparationBackgroundTask {
                 defaults.set(now, forKey: "Moves.exploration.bg.lastScheduleAt")
             }
         }
+    }
+
+    @MainActor private static var backgroundingRun: Task<Void, Never>?
+    @MainActor private static var backgroundingRunStartedAt: Date?
+
+    /// BGProcessing grants are rare. Also use a few of the seconds iOS allows
+    /// after Moves leaves the screen, where nobody is waiting on the CPU.
+    @MainActor
+    static func runAfterBackgrounding(in container: ModelContainer, now: Date = .now) {
+        guard ExplorationPreparation.isEnabled(), backgroundingRun == nil,
+              backgroundingRunStartedAt.map({ now.timeIntervalSince($0) >= 10 * 60 }) ?? true,
+              ExplorationPreparationResourceGate.deferralReason(context: .background) == nil else { return }
+        var assertion = UIBackgroundTaskIdentifier.invalid
+        func endAssertion() {
+            guard assertion != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(assertion)
+            assertion = .invalid
+        }
+        assertion = UIApplication.shared.beginBackgroundTask(withName: "ExplorationPreparation") {
+            MainActor.assumeIsolated {
+                backgroundingRun?.cancel()
+                endAssertion()
+            }
+        }
+        guard assertion != .invalid else { return }
+        backgroundingRunStartedAt = now
+        backgroundingRun = Task(priority: .utility) { @MainActor in
+            // Cancellation and failures are recorded by the slice and retried.
+            _ = try? await ExplorationPreparation.runBackgroundWindow(in: container, maximumDuration: 20)
+            backgroundingRun = nil
+            endAssertion()
+        }
+    }
+
+    /// Returning to the app takes priority over derived map work.
+    @MainActor
+    static func cancelAfterBackgroundingRun() {
+        backgroundingRun?.cancel()
     }
 
     static func reconcileInterruptedRun(now: Date = .now) {
@@ -1962,6 +2039,28 @@ enum ExplorationPreparationBackgroundTask {
 }
 #else
 enum ExplorationPreparationBackgroundTask {
+    @MainActor private static var activity: NSBackgroundActivityScheduler?
+
+    /// macOS has no BGTaskScheduler; the system picks quiet moments instead.
+    @MainActor
+    static func startMacActivity(in container: ModelContainer) {
+        guard activity == nil else { return }
+        let scheduler = NSBackgroundActivityScheduler(identifier: "de.holgerkrupp.Moves.explorationPreparation")
+        scheduler.repeats = true
+        scheduler.interval = 15 * 60
+        scheduler.tolerance = 5 * 60
+        scheduler.qualityOfService = .background
+        scheduler.schedule { completion in
+            Task(priority: .background) {
+                if ExplorationPreparation.isEnabled() {
+                    _ = try? await ExplorationPreparation.runBackgroundWindow(in: container, maximumDuration: 60)
+                }
+                completion(.finished)
+            }
+        }
+        activity = scheduler
+    }
+
     static func register() {}
     static func schedule() {}
     static func reconcileInterruptedRun(now: Date = .now) {}

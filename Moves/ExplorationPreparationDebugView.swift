@@ -44,7 +44,7 @@ struct ExplorationPreparationDebugView: View {
                             ExplorationPreparationBackgroundTask.schedule()
                         }
                     }
-                Text(verbatim: "This switch is DEBUG-only. It enables bounded background preparation for testing and never exposes Exploration navigation in a release build.")
+                Text(verbatim: "This switch is DEBUG-only. It enables bounded background preparation for testing and never exposes Exploration navigation in a release build. Background runs also match streets for older trips, a few at a time, which sends their course to Apple Maps.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -446,7 +446,6 @@ struct ExplorationPreparationDebugView: View {
             do {
                 let results = try await ExplorationPreparation.runBackgroundWindow(
                     in: modelContext.container,
-                    maximumDays: 64,
                     maximumDuration: 10 * 60
                 )
                 await refresh()
