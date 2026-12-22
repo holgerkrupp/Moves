@@ -392,9 +392,10 @@ enum VisitedPlaceSpotlightStateStore {
         UserDefaults.standard.set(false, forKey: bootstrapKey)
     }
 
-    static func enqueue(_ id: UUID) {
+    static func enqueue(_ newIDs: some Collection<UUID>) {
+        guard !newIDs.isEmpty else { return }
         var ids = Set(UserDefaults.standard.stringArray(forKey: dirtyIDsKey) ?? [])
-        ids.insert(id.uuidString)
+        ids.formUnion(newIDs.map(\.uuidString))
         UserDefaults.standard.set(Array(ids), forKey: dirtyIDsKey)
     }
 

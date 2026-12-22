@@ -1059,6 +1059,9 @@ struct ImportFingerprintRecord: Codable, Hashable, Sendable {
     let originalFileName: String
     let checkpointID: UUID
     let completedAt: Date
+
+    /// Identifies the exact file content.
+    var key: String { "\(digest)|\(byteCount)" }
 }
 
 /// Durable exact-content ledger. It is intentionally local operational state and is updated
@@ -1080,16 +1083,12 @@ struct ImportFingerprintLedger: Sendable {
         var records = try load()
         records.removeAll { $0.digest == record.digest && $0.byteCount == record.byteCount }
         records.append(record)
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(records).write(to: fileURL, options: .atomic)
+        try save(records)
     }
 
-    /// Forgets the files one import job finished, so the job can start over.
-    func removeRecords(checkpointID: UUID) throws {
-        let records = try load()
-        let kept = records.filter { $0.checkpointID != checkpointID }
-        guard kept.count < records.count else { return }
-        try JSONEncoder().encode(kept).write(to: fileURL, options: .atomic)
+    func save(_ records: [ImportFingerprintRecord]) throws {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(records).write(to: fileURL, options: .atomic)
     }
 
     func matching(digest: String, byteCount: Int64) throws -> ImportFingerprintRecord? {

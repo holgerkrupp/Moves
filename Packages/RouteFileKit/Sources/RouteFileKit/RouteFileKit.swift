@@ -176,20 +176,32 @@ public enum RouteFileParser {
 }
 
 private enum RouteFileDateParser {
+    // Creating a formatter costs far more than using it, and this runs for every GPS point.
+    // These are configured once and only read afterwards; Foundation's formatters are then
+    // safe to share between threads.
+    nonisolated(unsafe) private static let fractional = iso8601([.withInternetDateTime, .withFractionalSeconds])
+    nonisolated(unsafe) private static let plain = iso8601([.withInternetDateTime])
+    private static let fallbacks = ["yyyy-MM-dd HH:mm:ss Z", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        return formatter
+    }
+
     static func parse(_ value: String) -> Date? {
         let candidate = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
         if let date = fractional.date(from: candidate) ?? plain.date(from: candidate) { return date }
-        for format in ["yyyy-MM-dd HH:mm:ss Z", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"] {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = format
+        for formatter in fallbacks {
             if let date = formatter.date(from: candidate) { return date }
         }
         return nil
+    }
+
+    private static func iso8601(_ options: ISO8601DateFormatter.Options) -> ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = options
+        return formatter
     }
 }
 

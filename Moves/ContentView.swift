@@ -891,11 +891,9 @@ struct ContentView: View {
             ) {
                 guard !Task.isCancelled else { return }
                 let objectIDs = notification.userInfo?["objectIDs"] as? [String] ?? []
-                for rawID in objectIDs {
-                    if let id = UUID(uuidString: rawID) { VisitedPlaceSpotlightStateStore.enqueue(id) }
-                }
+                VisitedPlaceSpotlightStateStore.enqueue(objectIDs.compactMap(UUID.init(uuidString:)))
                 if objectIDs.isEmpty, let id = notification.object as? UUID {
-                    VisitedPlaceSpotlightStateStore.enqueue(id)
+                    VisitedPlaceSpotlightStateStore.enqueue([id])
                 }
                 if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
                     for dayKey in affectedDayKeys {

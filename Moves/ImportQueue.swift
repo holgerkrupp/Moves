@@ -320,6 +320,8 @@ final class ImportCoordinator: ObservableObject {
     private var storeChangeObserver: AnyCancellable?
     private var finishedRemovalTask: Task<Void, Never>?
     private var hasRestoredPersistedState = false
+    private var isPersisting = false
+    private var lastPersistedAt: ContinuousClock.Instant?
 
     init(store: ImportQueueStore = ImportQueueStore(), recoveryStore: ImportRecoveryStore = ImportRecoveryStore()) {
         self.store = store
@@ -344,6 +346,8 @@ final class ImportCoordinator: ObservableObject {
         storeChangeObserver = NotificationCenter.default.publisher(for: .movesImportQueueStoreDidChange)
             .filter { ($0.object as? URL)?.standardizedFileURL == observedFileURL }
             .sink { [weak self] _ in
+                // Reading back its own write could undo newer progress held in memory.
+                if Thread.isMainThread, MainActor.assumeIsolated({ self?.isPersisting == true }) { return }
                 Task { @MainActor [weak self] in
                     self?.reloadQueueFromStore()
                 }
@@ -419,6 +423,14 @@ final class ImportCoordinator: ObservableObject {
         guard let index = snapshot.jobs.firstIndex(where: { $0.id == job.id }) else { return }
         snapshot.jobs[index] = job
         try persist()
+    }
+
+    /// Shows progress at once but writes the queue at most once a second.
+    func updateProgress(_ job: ImportJobRecord) {
+        guard let index = snapshot.jobs.firstIndex(where: { $0.id == job.id }) else { return }
+        snapshot.jobs[index] = job
+        if let lastPersistedAt, lastPersistedAt.duration(to: .now) < .seconds(1) { return }
+        try? persist()
     }
 
     func pause(id: UUID) throws { try transition(id: id, to: .paused) }
@@ -506,6 +518,9 @@ final class ImportCoordinator: ObservableObject {
     }
 
     private func persist() throws {
+        isPersisting = true
+        defer { isPersisting = false }
+        lastPersistedAt = .now
         do {
             try store.save(jobs)
             lastErrorMessage = nil

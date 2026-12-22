@@ -10,6 +10,7 @@ actor RouteFileImportWorker {
         var sampleCount = 0
         var dirtyAggregatePeriodKeys = Set<String>()
         var importedDayKeys = Set<String>()
+        var changedDayKeys = Set<String>()
     }
 
     enum WorkerError: Error, Sendable {
@@ -18,7 +19,6 @@ actor RouteFileImportWorker {
 
     private static let commitChunkSize = 256
     private static let placeLabelCommitChunkSize = 100
-    private static let summaryRefreshRouteInterval = 16
 
     func importTracks(
         _ tracks: [RouteTrackDTO],
@@ -37,12 +37,10 @@ actor RouteFileImportWorker {
         let importedTracks = tracks.map(makeImportedTrack).sorted {
             ($0.locations.first?.timestamp ?? .distantFuture) < ($1.locations.first?.timestamp ?? .distantFuture)
         }
-        var changedDayKeys = Set<String>()
 
         for track in importedTracks where track.locations.count >= 2 {
             try await checkpoint(shouldPause)
             let trackDayKeys = Set(track.locations.map { DayTimeline.makeDayKey(for: $0.timestamp) })
-            changedDayKeys.formUnion(trackDayKeys)
             if configuration.existingDataPolicy == .skipDate,
                try hasExistingData(for: track.locations,
                                    ignoring: importedDayKeys.union(result.importedDayKeys)) {
@@ -81,17 +79,11 @@ actor RouteFileImportWorker {
                     result.routeCount += 1
                     result.sampleCount += chunk.count
                     result.importedDayKeys.formUnion(trackDayKeys)
+                    result.changedDayKeys.formUnion(trackDayKeys)
                     result.dirtyAggregatePeriodKeys.formUnion(
                         aggregatePeriodKeys(for: chunk.map(\.timestamp))
                     )
                     lastMoveInTrack = move
-                    if result.routeCount == 1
-                        || result.routeCount.isMultiple(of: Self.summaryRefreshRouteInterval) {
-                        NotificationCenter.default.post(
-                            name: .movesImportedRouteDataDidChange,
-                            object: nil
-                        )
-                    }
                 }
                 if result.routeCount % Self.commitChunkSize == 0 {
                     try repository.saveIfNeeded()
@@ -101,9 +93,6 @@ actor RouteFileImportWorker {
             previousImportedMove = importsWholeTrack ? lastMoveInTrack : nil
         }
         try repository.saveIfNeeded()
-        if result.routeCount > 0 {
-            ExplorationIncrementalHooks.enqueueImportedDays(changedDayKeys)
-        }
         return result
     }
 

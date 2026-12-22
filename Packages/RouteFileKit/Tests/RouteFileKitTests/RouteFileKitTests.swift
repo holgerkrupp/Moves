@@ -17,6 +17,20 @@ final class RouteFileKitTests: XCTestCase {
         XCTAssertEqual(tracks[0].transportMode, .walking)
     }
 
+    func testParsesEverySupportedTimestampFormat() throws {
+        let expected = Date(timeIntervalSince1970: 1_767_261_600)
+        for value in ["2026-01-01T10:00:00Z", "2026-01-01T10:00:00.000Z", "2026-01-01T12:00:00+02:00", "2026-01-01 10:00:00 +0000"] {
+            let xml = """
+            <gpx><trk><trkseg>
+              <trkpt lat="52.0" lon="13.0"><time>\(value)</time></trkpt>
+              <trkpt lat="52.001" lon="13.002"><time>2026-01-01T10:01:00Z</time></trkpt>
+            </trkseg></trk></gpx>
+            """
+            let tracks = try RouteFileParser.parse(data: Data(xml.utf8), fileName: "walk.gpx")
+            XCTAssertEqual(tracks[0].points[0].timestamp, expected, value)
+        }
+    }
+
     func testParsesGeoJSONMultiLineStringAndRejectsInvalidCoordinates() throws {
         let json = #"{"type":"MultiLineString","coordinates":[[[13,52],[13.1,52.1]],[[181,52],[13.2,52.2]]]}"#
         let tracks = try RouteFileParser.parse(data: Data(json.utf8), fileName: "route.geojson")

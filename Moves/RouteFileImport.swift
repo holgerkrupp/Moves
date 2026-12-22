@@ -1234,6 +1234,34 @@ final class RouteFileImporter: ObservableObject {
     private var pausedByUser = false
     private var didRestoreLegacyState = false
 
+    /// A job can hold thousands of files, so its records are kept in memory while it runs
+    /// and written about once a second. Files repeated after a crash are recognized by
+    /// their fingerprint.
+    private static let writeInterval = Duration.seconds(1)
+    private var cachedCheckpoint: PersistedRouteFileImport?
+    private var lastCheckpointWrite: ContinuousClock.Instant?
+    private var fingerprints: [String: ImportFingerprintRecord]?
+    private var hasUnsavedFingerprints = false
+    private var lastRefresh: ContinuousClock.Instant?
+    private var unprocessedDayKeys = Set<String>()
+
+    private var checkpoint: PersistedRouteFileImport? {
+        get {
+            if let cachedCheckpoint { return cachedCheckpoint }
+            cachedCheckpoint = RouteFileImportStore.state
+            return cachedCheckpoint
+        }
+        set {
+            cachedCheckpoint = newValue
+            if let newValue, newValue.state == .running, let lastCheckpointWrite,
+               lastCheckpointWrite.duration(to: .now) < Self.writeInterval { return }
+            // Fingerprints first: a file must never count as done without one.
+            saveFingerprints()
+            RouteFileImportStore.state = newValue
+            lastCheckpointWrite = .now
+        }
+    }
+
     /// Presentation compatibility for the existing Settings screen. The coordinator's
     /// durable recovery records are canonical; this projection keeps older UI components
     /// working while allowing the Mac sidebar to use the same source of truth.
@@ -1280,19 +1308,19 @@ final class RouteFileImporter: ObservableObject {
                 configuration: item.configuration, kind: item.kind, reason: item.reason, createdAt: item.createdAt
             ))
         }
-        let persistedState = RouteFileImportStore.state?.state ?? .idle
-        activeJobID = RouteFileImportStore.state?.jobID
+        let persistedState = checkpoint?.state ?? .idle
+        activeJobID = checkpoint?.jobID
         state = persistedState == .running ? .paused : persistedState
-        if persistedState == .running, var persisted = RouteFileImportStore.state {
+        if persistedState == .running, var persisted = checkpoint {
             persisted.state = .paused
             persisted.pausedByUser = false
-            RouteFileImportStore.state = persisted
+            checkpoint = persisted
         }
         migrateLegacyQueueStateIfNeeded()
     }
 
     private func migrateLegacyQueueStateIfNeeded() {
-        guard importCoordinator.jobs.isEmpty, let persisted = RouteFileImportStore.state else { return }
+        guard importCoordinator.jobs.isEmpty, let persisted = checkpoint else { return }
         let jobID = UUID()
         let job = ImportJobRecord(
             id: jobID,
@@ -1317,7 +1345,7 @@ final class RouteFileImporter: ObservableObject {
         _ = try? importCoordinator.enqueue(job)
         var updatedPersisted = persisted
         updatedPersisted.jobID = jobID
-        RouteFileImportStore.state = updatedPersisted
+        checkpoint = updatedPersisted
     }
 
     var isImporting: Bool { state == .running }
@@ -1328,7 +1356,7 @@ final class RouteFileImporter: ObservableObject {
         return (counters.completedItemCount, max(counters.itemCount, counters.completedItemCount + 1))
     }
 
-    var canResume: Bool { state == .paused || state == .failed || (state == .idle && RouteFileImportStore.state != nil) }
+    var canResume: Bool { state == .paused || state == .failed || (state == .idle && checkpoint != nil) }
 
     @discardableResult
     func start(urls: [URL], configuration: RouteFileImportConfiguration) -> Bool {
@@ -1347,6 +1375,7 @@ final class RouteFileImporter: ObservableObject {
         importPhase = "Preparing files"
         shouldPause = false
         pausedByUser = false
+        lastCheckpointWrite = nil
         let initialJob = ImportJobRecord(
             displayName: urls.count == 1 ? urls[0].lastPathComponent : "Route file import",
             source: ImportJobSourceMetadata(
@@ -1383,7 +1412,7 @@ final class RouteFileImporter: ObservableObject {
                     discoveryComplete: false,
                     state: .running, updatedAt: .now
                 )
-                RouteFileImportStore.state = persisted
+                checkpoint = persisted
                 RouteFileImportBackgroundTask.schedule()
                 try await self.streamSources(
                     urls: urls,
@@ -1429,10 +1458,10 @@ final class RouteFileImporter: ObservableObject {
         lastErrorMessage = error.localizedDescription
         importPhase = "Import failed"
         importProgressText = error.localizedDescription
-        if var persisted = RouteFileImportStore.state {
+        if var persisted = checkpoint {
             persisted.state = .failed
             persisted.updatedAt = .now
-            RouteFileImportStore.state = persisted
+            checkpoint = persisted
         }
         updateActiveJob { job in
             job.state = jobState
@@ -1453,10 +1482,11 @@ final class RouteFileImporter: ObservableObject {
     }
 
     func resume() {
-        guard !isImporting, let persisted = RouteFileImportStore.state else { return }
+        guard !isImporting, let persisted = checkpoint else { return }
         activeJobID = persisted.jobID
         shouldPause = false
         pausedByUser = false
+        lastCheckpointWrite = nil
         state = .running
         if persisted.discoveryComplete == false, let roots = persisted.sourceRoots, !roots.isEmpty {
             replaceImportTask { [weak self] in
@@ -1496,7 +1526,7 @@ final class RouteFileImporter: ObservableObject {
 
     /// Continues an import that was cut off by the system. One the user paused stays paused.
     func resumeInterruptedImport() {
-        guard state == .paused, RouteFileImportStore.state?.pausedByUser == false else { return }
+        guard state == .paused, checkpoint?.pausedByUser == false else { return }
         resume()
     }
 
@@ -1550,11 +1580,11 @@ final class RouteFileImporter: ObservableObject {
         try Task.checkCancellation()
 
         guard summary.discoveredFileCount > 0 else { throw RouteFileImportError.noFiles }
-        guard var persisted = RouteFileImportStore.state else { return }
+        guard var persisted = checkpoint else { return }
         persisted.accessRoots = summary.accessRoots
         persisted.discoveryComplete = true
         persisted.updatedAt = .now
-        RouteFileImportStore.state = persisted
+        checkpoint = persisted
         if let activeJobID, var job = importCoordinator.jobs.first(where: { $0.id == activeJobID }) {
             job.source.bookmarkData = summary.bookmarkData
             job.counters.itemCount = summary.discoveredFileCount
@@ -1571,14 +1601,14 @@ final class RouteFileImporter: ObservableObject {
         _ item: RouteImportAcquiredFile
     ) async throws -> RouteImportAcquisitionDisposition {
         try Task.checkCancellation()
-        guard var persisted = RouteFileImportStore.state else {
+        guard var persisted = checkpoint else {
             throw CancellationError()
         }
         // Stop discovering as soon as the user pauses, so a large source waits too.
         if shouldPause {
             persisted.state = .paused
             persisted.pausedByUser = pausedByUser
-            RouteFileImportStore.state = persisted
+            checkpoint = persisted
             state = .paused
             importPhase = "Paused — progress saved"
             throw CancellationError()
@@ -1603,8 +1633,8 @@ final class RouteFileImporter: ObservableObject {
         }
         persisted.discoveryComplete = false
         persisted.updatedAt = .now
-        RouteFileImportStore.state = persisted
-        updateActiveJob { job in
+        checkpoint = persisted
+        updateActiveJob(isProgress: true) { job in
             job.source.originalFileNames.append(item.displayName)
             job.source.sourceIdentifiers.append(item.sourceIdentifier)
             if let bookmark = item.accessRoot?.bookmarkData, !job.source.bookmarkData.contains(bookmark) {
@@ -1616,7 +1646,7 @@ final class RouteFileImporter: ObservableObject {
 
         await runPersistedImport()
         try Task.checkCancellation()
-        guard let latest = RouteFileImportStore.state else {
+        guard let latest = checkpoint else {
             throw CancellationError()
         }
         if latest.state == .paused || latest.state == .failed {
@@ -1640,11 +1670,12 @@ final class RouteFileImporter: ObservableObject {
     }
 
     func restart() {
-        guard let persisted = RouteFileImportStore.state else { return }
+        guard let persisted = checkpoint else { return }
         importTask?.cancel()
         if let jobID = persisted.jobID {
             // Files finished before the restart are not duplicates of an earlier import.
-            try? RouteFileImportStore.fingerprintLedger.removeRecords(checkpointID: jobID)
+            fingerprints = (try? loadedFingerprints())?.filter { $0.value.checkpointID != jobID }
+            hasUnsavedFingerprints = true
         }
         var restarted = persisted
         if let roots = persisted.sourceRoots, !roots.isEmpty {
@@ -1661,7 +1692,7 @@ final class RouteFileImporter: ObservableObject {
         restarted.failureEntries = []
         restarted.pausedByUser = true
         restarted.state = .paused
-        RouteFileImportStore.state = restarted
+        checkpoint = restarted
         activeJobID = persisted.jobID
         updateActiveJob { job in
             if restarted.files.isEmpty {
@@ -1681,11 +1712,11 @@ final class RouteFileImporter: ObservableObject {
 
     func cancel() {
         importTask?.cancel()
-        if let persisted = RouteFileImportStore.state {
+        if let persisted = checkpoint {
             retainFailureReport(for: persisted)
         }
         try? FileManager.default.removeItem(at: RouteFileImportStore.stagingDirectory)
-        RouteFileImportStore.state = nil
+        checkpoint = nil
         if let activeJobID { try? importCoordinator.cancel(id: activeJobID) }
         activeJobID = nil
         state = .idle
@@ -1694,18 +1725,19 @@ final class RouteFileImporter: ObservableObject {
     }
 
     private func runPersistedImport() async {
-        guard var persisted = RouteFileImportStore.state else { return }
+        guard var persisted = checkpoint else { return }
         state = .running
         importPhase = "Importing route data"
         persisted.state = .running
-        RouteFileImportStore.state = persisted
-        updateActiveJob { job in
+        checkpoint = persisted
+        updateActiveJob(isProgress: true) { job in
             job.state = .importing
             job.phase = .importing
             job.lastError = nil
             job.updatedAt = .now
         }
         let worker = await makeRouteFileImportWorker(modelContainer: modelContainer)
+        defer { if state != .running || Task.isCancelled { publishImportedRoutes(force: true) } }
         var dirtyAggregatePeriodKeys = Set<String>()
         do {
             while persisted.nextIndex < persisted.files.count {
@@ -1755,10 +1787,12 @@ final class RouteFileImporter: ObservableObject {
                         checkpointID: activeJobID ?? UUID(),
                         completedAt: .now
                     )
-                    if let previous = try RouteFileImportStore.fingerprintLedger.matching(
-                        digest: fingerprint.digest,
-                        byteCount: fingerprint.byteCount
-                    ) {
+                    if let previous = try loadedFingerprints()[fingerprint.key] {
+                        if previous.checkpointID == persisted.jobID, previous.originalFileName == originalFileName {
+                            // Finished just before this import was cut off.
+                            completeCurrentFile(&persisted)
+                            continue
+                        }
                         let reason = "This file has already been imported as \(previous.originalFileName) on \(previous.completedAt.formatted(date: .abbreviated, time: .shortened))."
                         try quarantineDuplicate(
                             workingFile.url,
@@ -1826,6 +1860,7 @@ final class RouteFileImporter: ObservableObject {
                             }
                         )
                     }
+                    unprocessedDayKeys.formUnion(result.changedDayKeys)
                     try Task.checkCancellation()
                     persisted.routeCount += result.routeCount
                     persisted.sampleCount += result.sampleCount
@@ -1835,13 +1870,11 @@ final class RouteFileImporter: ObservableObject {
                     }
                     didImportSuccessfully = true
                 }
+                // A termination before the next write is safe: the repository import is
+                // idempotent, so the next resume can repeat these files.
+                if didImportSuccessfully { try recordFingerprint(fingerprint) }
                 completeCurrentFile(&persisted)
-                if didImportSuccessfully {
-                    // The ledger follows the durable per-file checkpoint. A termination before
-                    // this write is safe because the repository import is idempotent and the
-                    // next resume will retry the item rather than classify it as a duplicate.
-                    try RouteFileImportStore.fingerprintLedger.record(fingerprint)
-                }
+                publishImportedRoutes()
             }
             guard persisted.discoveryComplete ?? true else {
                 // Discovery is still feeding the bounded staging window. The producer will
@@ -1874,7 +1907,7 @@ final class RouteFileImporter: ObservableObject {
                 job.updatedAt = .now
                 try? importCoordinator.update(job)
             }
-            RouteFileImportStore.state = nil
+            checkpoint = nil
             try? FileManager.default.removeItem(at: RouteFileImportStore.stagingDirectory)
             if (persisted.failedFileCount ?? 0) > 0 {
                 importProgressText = "Import complete · \(persisted.failedFileCount ?? 0) failed file(s)"
@@ -1897,7 +1930,7 @@ final class RouteFileImporter: ObservableObject {
             persisted.state = .paused
             persisted.pausedByUser = pausedByUser
             persisted.updatedAt = .now
-            RouteFileImportStore.state = persisted
+            checkpoint = persisted
             RouteFileImportBackgroundTask.schedule()
             state = .paused
             if let activeJobID { try? importCoordinator.pause(id: activeJobID) }
@@ -1906,14 +1939,14 @@ final class RouteFileImporter: ObservableObject {
         } catch is CancellationError {
             persisted.state = .paused
             persisted.pausedByUser = pausedByUser
-            RouteFileImportStore.state = persisted
+            checkpoint = persisted
             RouteFileImportBackgroundTask.schedule()
             state = .paused
             if let activeJobID { try? importCoordinator.pause(id: activeJobID) }
             importPhase = "Paused — progress saved"
         } catch {
             persisted.state = .failed
-            RouteFileImportStore.state = persisted
+            checkpoint = persisted
             retainFailureReport(for: persisted)
             state = .failed
             if let activeJobID, var job = importCoordinator.jobs.first(where: { $0.id == activeJobID }) {
@@ -1927,22 +1960,61 @@ final class RouteFileImporter: ObservableObject {
         }
     }
 
-    private func updateActiveJob(_ update: (inout ImportJobRecord) -> Void) {
+    private func updateActiveJob(isProgress: Bool = false, _ update: (inout ImportJobRecord) -> Void) {
         guard let activeJobID,
               var job = importCoordinator.jobs.first(where: { $0.id == activeJobID }) else { return }
         update(&job)
-        try? importCoordinator.update(job)
+        if isProgress {
+            importCoordinator.updateProgress(job)
+        } else {
+            try? importCoordinator.update(job)
+        }
+    }
+
+    private func loadedFingerprints() throws -> [String: ImportFingerprintRecord] {
+        if let fingerprints { return fingerprints }
+        let records = try RouteFileImportStore.fingerprintLedger.load()
+        let loaded = Dictionary(records.map { ($0.key, $0) }, uniquingKeysWith: { $1 })
+        fingerprints = loaded
+        return loaded
+    }
+
+    private func recordFingerprint(_ record: ImportFingerprintRecord) throws {
+        _ = try loadedFingerprints()
+        fingerprints?[record.key] = record
+        hasUnsavedFingerprints = true
+    }
+
+    private func saveFingerprints() {
+        guard hasUnsavedFingerprints, let fingerprints else { return }
+        do {
+            try RouteFileImportStore.fingerprintLedger.save(Array(fingerprints.values))
+            hasUnsavedFingerprints = false
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Shows newly imported routes and queues their days for Exploration, every few seconds
+    /// during an import instead of once per file.
+    private func publishImportedRoutes(force: Bool = false) {
+        guard !unprocessedDayKeys.isEmpty else { return }
+        if !force, let lastRefresh, lastRefresh.duration(to: .now) < .seconds(2) { return }
+        lastRefresh = .now
+        ExplorationIncrementalHooks.enqueueImportedDays(unprocessedDayKeys)
+        unprocessedDayKeys = []
+        NotificationCenter.default.post(name: .movesImportedRouteDataDidChange, object: nil)
     }
 
     private func completeCurrentFile(_ persisted: inout PersistedRouteFileImport) {
         persisted.nextIndex += 1
         persisted.importedFileCount = persisted.nextIndex
         persisted.updatedAt = .now
-        RouteFileImportStore.state = persisted
+        checkpoint = persisted
         importProgress = (persisted.discoveryComplete ?? true)
             ? Double(persisted.nextIndex) / Double(max(persisted.files.count, 1))
             : nil
-        updateActiveJob { job in
+        updateActiveJob(isProgress: true) { job in
             job.state = .importing
             job.phase = .importing
             job.counters.completedItemCount = persisted.importedFileCount
@@ -1985,6 +2057,7 @@ final class RouteFileImporter: ObservableObject {
         guard result.routeCount > 0 else {
             throw RouteFileImportError.noRoutesImportedForSelectedDate
         }
+        ExplorationIncrementalHooks.enqueueImportedDays(result.changedDayKeys)
         removeFailedImport(id, deleteFile: true)
         NotificationCenter.default.post(name: .movesLocationSamplesDidChange, object: nil)
         NotificationCenter.default.post(name: .movesImportedRouteDataDidChange, object: nil)
@@ -2017,14 +2090,16 @@ final class RouteFileImporter: ObservableObject {
                                           shouldPause: { false })
         }
         guard result.routeCount > 0 else { throw RouteFileImportError.noRoutesImportedForSelectedDate }
+        ExplorationIncrementalHooks.enqueueImportedDays(result.changedDayKeys)
         if let fingerprint = duplicate.fingerprint {
-            try RouteFileImportStore.fingerprintLedger.record(ImportFingerprintRecord(
+            try recordFingerprint(ImportFingerprintRecord(
                 digest: fingerprint.digest,
                 byteCount: fingerprint.byteCount,
                 originalFileName: duplicate.originalFileName,
                 checkpointID: UUID(),
                 completedAt: .now
             ))
+            saveFingerprints()
         }
         removeFailedImport(id, deleteFile: true)
         NotificationCenter.default.post(name: .movesLocationSamplesDidChange, object: nil)

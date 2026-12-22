@@ -159,6 +159,40 @@ final class RouteFileImporterTests: XCTestCase {
         XCTAssertTrue(second.canResume)
     }
 
+    func testFilesFinishedJustBeforeAnInterruptionAreNotDuplicates() async throws {
+        let container = try makeContainer()
+        let files = try makeFiles(8)
+        let first = makeImporter(container)
+        first.start(urls: files, configuration: .init())
+        try await wait { try self.moveCount(container) >= 1 }
+        // The checkpoint of a crashed import may be older than its fingerprints.
+        let olderCheckpoint = try XCTUnwrap(UserDefaults.standard.data(forKey: stateKey))
+        try await wait { try self.moveCount(container) >= 4 }
+        first.suspend()
+        try await wait { first.state == .paused }
+        UserDefaults.standard.set(olderCheckpoint, forKey: stateKey)
+
+        let second = makeImporter(container)
+        second.restorePersistedStateIfNeeded()
+        second.resumeInterruptedImport()
+        await second.waitUntilIdle()
+        XCTAssertEqual(second.state, .completed)
+        XCTAssertEqual(try moveCount(container), files.count)
+        XCTAssertTrue(second.importCoordinator.recoveryItems.isEmpty)
+    }
+
+    /// Compare the printed time before and after changes to the import path.
+    func testImportThroughput() async throws {
+        let container = try makeContainer()
+        let importer = makeImporter(container)
+        let files = try makeFiles(200)
+        let start = ContinuousClock.now
+        importer.start(urls: files, configuration: .init())
+        await importer.waitUntilIdle()
+        print("Imported 200 files in \(start.duration(to: .now))")
+        XCTAssertEqual(try moveCount(container), files.count)
+    }
+
     // MARK: - Helpers
 
     private var hasStoredState: Bool { UserDefaults.standard.data(forKey: stateKey) != nil }
@@ -175,7 +209,10 @@ final class RouteFileImporterTests: XCTestCase {
     }
 
     private func makeContainer() throws -> ModelContainer {
-        try MovesTimelineStore.makeApplicationContainer(isStoredInMemoryOnly: true)
+        try MovesTimelineStore.makeApplicationContainer(
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none
+        )
     }
 
     private func makeImporter(_ container: ModelContainer) -> RouteFileImporter {
