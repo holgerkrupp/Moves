@@ -1639,9 +1639,18 @@ final class RouteFileImporter: ObservableObject {
 
     func restart() {
         guard let persisted = RouteFileImportStore.state else { return }
-        shouldPause = true
         importTask?.cancel()
+        if let jobID = persisted.jobID {
+            // Files finished before the restart are not duplicates of an earlier import.
+            try? RouteFileImportStore.fingerprintLedger.removeRecords(checkpointID: jobID)
+        }
         var restarted = persisted
+        if let roots = persisted.sourceRoots, !roots.isEmpty {
+            // Staged copies are deleted as they finish, so read the sources again.
+            restarted.files = []
+            restarted.fileSourceIdentifiers = []
+            restarted.discoveryComplete = false
+        }
         restarted.nextIndex = 0
         restarted.importedFileCount = 0
         restarted.routeCount = 0
@@ -1650,6 +1659,18 @@ final class RouteFileImporter: ObservableObject {
         restarted.failureEntries = []
         restarted.state = .paused
         RouteFileImportStore.state = restarted
+        activeJobID = persisted.jobID
+        updateActiveJob { job in
+            if restarted.files.isEmpty {
+                job.source.originalFileNames = []
+                job.source.sourceIdentifiers = []
+            }
+            job.state = .paused
+            job.phase = nil
+            job.lastError = nil
+            job.counters = ImportJobCounters(itemCount: restarted.files.count)
+            job.updatedAt = .now
+        }
         state = .paused
         importProgress = 0
         importProgressText = "Ready to restart"

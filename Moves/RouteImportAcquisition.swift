@@ -1084,6 +1084,14 @@ struct ImportFingerprintLedger: Sendable {
         try JSONEncoder().encode(records).write(to: fileURL, options: .atomic)
     }
 
+    /// Forgets the files one import job finished, so the job can start over.
+    func removeRecords(checkpointID: UUID) throws {
+        let records = try load()
+        let kept = records.filter { $0.checkpointID != checkpointID }
+        guard kept.count < records.count else { return }
+        try JSONEncoder().encode(kept).write(to: fileURL, options: .atomic)
+    }
+
     func matching(digest: String, byteCount: Int64) throws -> ImportFingerprintRecord? {
         try load().last { $0.digest == digest && $0.byteCount == byteCount }
     }

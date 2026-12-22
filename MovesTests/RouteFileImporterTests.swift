@@ -102,6 +102,26 @@ final class RouteFileImporterTests: XCTestCase {
         XCTAssertTrue(importer.importCoordinator.recoveryItems.isEmpty)
     }
 
+    func testRestartDoesNotFlagItsOwnFilesAsDuplicates() async throws {
+        for handling in [RouteFileImportFileHandlingMode.oneAtATime, .stageAll] {
+            resetImportState()
+            let container = try makeContainer()
+            let importer = makeImporter(container)
+            let files = try makeFiles(10)
+            importer.start(urls: files, configuration: .init(fileHandlingMode: handling))
+            try await wait { try self.moveCount(container) >= 3 }
+
+            importer.restart()
+            XCTAssertEqual(importer.state, .paused)
+            await importer.resumeAndWait()
+
+            XCTAssertEqual(importer.state, .completed)
+            XCTAssertEqual(importer.lastReport?.fileCount, files.count)
+            XCTAssertEqual(try moveCount(container), files.count)
+            XCTAssertTrue(importer.importCoordinator.recoveryItems.isEmpty)
+        }
+    }
+
     // MARK: - Helpers
 
     private var hasStoredState: Bool { UserDefaults.standard.data(forKey: stateKey) != nil }
