@@ -848,6 +848,14 @@ final class LocationServiceSyncManager: ObservableObject {
         await performSync(service: service, allHistory: true)
     }
 
+    /// Everything saved before this date has reached every service that uploads automatically.
+    var automaticUploadsCompleteThrough: Date? {
+        LocationService.allCases
+            .filter { state(for: $0).automaticSyncEnabled }
+            .compactMap { defaults.object(forKey: key($0, "uploadCursor")) as? Date }
+            .min()
+    }
+
     private func performSync(service: LocationService, allHistory: Bool) async {
         guard !state(for: service).isSyncing else {
             resyncRequested.insert(service)

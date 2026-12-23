@@ -619,6 +619,7 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var locationServiceSyncManager: LocationServiceSyncManager
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedDayKey = ""
@@ -954,6 +955,14 @@ struct ContentView: View {
             publishWidgetSnapshot(periods: Set(TimelineWidgetPeriod.allCases))
             cloudDataPresencePublisher.publishSoon()
             MovesStartupInstrumentation.event("deferredTimelineMaintenanceEnd")
+            do {
+                try await RawDataRetention.deleteOldRawData(
+                    in: modelContext.container,
+                    uploadedThrough: locationServiceSyncManager.automaticUploadsCompleteThrough
+                )
+            } catch {
+                print("Old raw data not deleted: \(error.localizedDescription)")
+            }
         }
         .onChange(of: recordedDaySignature) { _, _ in
             syncSelectedDayIfNeeded()
@@ -986,7 +995,7 @@ struct ContentView: View {
         .task(id: selectedDayKey) {
             let dayKey = selectedDayKey
             guard !dayKey.isEmpty, !gapFilledDayKeys.contains(dayKey),
-                  VisitGapFillingSettings.isEnabled() else { return }
+                  VisitGapFillingSettings.isEnabled(), !hasDeletedRawData(dayKey: dayKey) else { return }
             await MovesStartupMilestone.waitForFirstTimelineInteractive()
             // Let paging settle: swiping past a day must not reconstruct it.
             try? await Task.sleep(for: .seconds(1))
@@ -1727,6 +1736,7 @@ struct ContentView: View {
 
     private func fillGapsOnSelectedDay() {
         guard let selectedDay, !isFillingSelectedDayGaps else { return }
+        guard !explainDeletedRawData(dayKey: selectedDay.dayKey) else { return }
         isFillingSelectedDayGaps = true
 
         Task { @MainActor in
@@ -1741,8 +1751,21 @@ struct ContentView: View {
         }
     }
 
+    private func hasDeletedRawData(dayKey: String) -> Bool {
+        RawDataRetention.isDeleted(dayKey: dayKey)
+            && recordedDayTimelines.contains { $0.dayKey == dayKey && !($0.places.isEmpty && $0.moves.isEmpty) }
+    }
+
+    private func explainDeletedRawData(dayKey: String) -> Bool {
+        guard hasDeletedRawData(dayKey: dayKey) else { return false }
+        gapFillResultMessage = "The raw data of this day was deleted after \(RawDataRetention.days) days, so its trips can no longer be rebuilt. The existing places and trips stay as they are."
+        isShowingGapFillResult = true
+        return true
+    }
+
     private func reconstructSelectedDay() {
         guard let dayKey = reconstructionDayKey, !isFillingSelectedDayGaps else { return }
+        guard !explainDeletedRawData(dayKey: dayKey) else { return }
         isFillingSelectedDayGaps = true
         Task { @MainActor in
             defer { isFillingSelectedDayGaps = false }
@@ -1771,7 +1794,7 @@ struct ContentView: View {
         // a full-history migration. Each repair is idempotent and future visits are handled
         // immediately by DefaultTimelineAssembler.
         let recentDayKeys = recordedDayTimelines.suffix(2).map(\.dayKey)
-        for dayKey in recentDayKeys {
+        for dayKey in recentDayKeys where !hasDeletedRawData(dayKey: dayKey) {
             guard !Task.isCancelled else { return }
             _ = await captureManager.fillVisitGaps(onDayWithKey: dayKey)
         }

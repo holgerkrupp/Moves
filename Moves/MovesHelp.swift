@@ -303,6 +303,9 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "For sync delays, check Settings → Status for recent import/export times and refresh diagnostics after allowing iCloud time to process changes. Avoid deleting data to resolve a temporary delay.",
                     "Detailed GPS route tracking uses more battery than background place recording. Stop an active route session when it is no longer needed."
                 ]),
+                .init("Deleting old raw data", paragraphs: [
+                    "On iPhone and iPad, Settings → Data Maintenance → Delete raw data after 30 days is off by default. When it is on, Moves removes location points outside trips, surplus route tracking points and motion history from days older than 30 days, on all devices that sync with iCloud. Places, trips, imported and Health routes stay, and recorded routes keep their shape. This cannot be undone, and those days can no longer be reconstructed. Export the raw location fixes first if you want to keep them."
+                ]),
                 .init("Safe maintenance", paragraphs: [
                     "Use Data Maintenance only after reviewing its description. Historical deduplication creates an undo snapshot; keep that snapshot available until you have confirmed the timeline."
                 ])

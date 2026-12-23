@@ -1232,6 +1232,79 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)).count, samples.count, "No fix may be lost")
     }
 
+    func testOldRawDataIsDeletedButTripsKeepTheirShape() async throws {
+        let schema = MovesTimelineStore.authoritativeSchema
+        let container = try ModelContainer(for: schema, configurations: ModelConfiguration(
+            schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        let suite = "RawDataRetention-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date.now
+        let context = ModelContext(container)
+
+        func addDay(daysAgo: Int) throws -> (dayKey: String, moveID: UUID) {
+            let noon = Calendar.current.startOfDay(for: now.addingTimeInterval(Double(-daysAgo) * 86_400))
+                .addingTimeInterval(12 * 3_600)
+            let day = DayTimeline(dayStart: noon)
+            context.insert(day)
+            let move = MoveSegment(dedupeKey: "journey-v2|\(daysAgo)", startDate: noon, endDate: noon.addingTimeInterval(999),
+                                   transportMode: .automotive, distanceMeters: 15_000, stepCount: nil)
+            context.insert(move)
+            move.dayTimeline = day
+            func add(_ location: CLLocation, _ source: LocationSampleSource, to move: MoveSegment?) {
+                let sample = LocationSample(location: location, source: source, dedupeKey: UUID().uuidString)
+                sample.createdAt = location.timestamp
+                context.insert(sample)
+                sample.dayTimeline = day
+                sample.moveSegment = move
+            }
+            // A curved drive with a fix every 15 m, then two loose fixes and one taken by hand.
+            for second in 0..<1_000 {
+                add(makeLocation(latitude: 52.5 + 0.02 * sin(Double(second) / 150), longitude: 13.4 + Double(second) * 0.00015,
+                                 speed: 15, timestamp: noon.addingTimeInterval(Double(second))), .routeTracking, to: move)
+            }
+            for (minute, source) in [(60, LocationSampleSource.significantChange), (90, .visit), (120, .manualPreciseCapture)] {
+                add(makeLocation(latitude: 52.6, longitude: 13.6, speed: 0,
+                                 timestamp: noon.addingTimeInterval(Double(minute) * 60)), source, to: nil)
+            }
+            try MotionEvidenceDay.record([MotionActivityInterval(startDate: noon, endDate: noon.addingTimeInterval(999),
+                                                                 mode: .automotive, confidence: 3)], device: "phone", context: context)
+            return (day.dayKey, move.id)
+        }
+        let old = try addDay(daysAgo: 40), recent = try addDay(daysAgo: 5)
+        try context.save()
+
+        func route(_ id: UUID) throws -> [CLLocationCoordinate2D] {
+            let move = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == id })).first)
+            XCTAssertTrue(move.usesHighAccuracyRouteTracking)
+            return MoveRouteGeometry.rawCoordinates(for: move)
+        }
+        func samples(_ dayKey: String) throws -> [LocationSample] {
+            try ModelContext(container).fetch(FetchDescriptor<LocationSample>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey }))
+        }
+        let before = try route(old.moveID)
+
+        try await RawDataRetention.deleteOldRawData(in: container, uploadedThrough: nil, now: now, defaults: defaults)
+        XCTAssertEqual(try samples(old.dayKey).count, 1_003, "The option is off by default")
+        defaults.set(true, forKey: RawDataRetention.isEnabledKey)
+        try await RawDataRetention.deleteOldRawData(in: container, uploadedThrough: now.addingTimeInterval(-50 * 86_400), now: now, defaults: defaults)
+        XCTAssertEqual(try samples(old.dayKey).count, 1_003, "Fixes that still have to be uploaded stay")
+
+        try await RawDataRetention.deleteOldRawData(in: container, uploadedThrough: nil, now: now, defaults: defaults)
+        let left = try samples(old.dayKey)
+        XCTAssertLessThan(left.count, 250)
+        XCTAssertEqual(left.filter { $0.moveSegment == nil }.map(\.source), [.manualPreciseCapture])
+        let after = try route(old.moveID).map { CLLocation(latitude: $0.latitude, longitude: $0.longitude) }
+        for coordinate in before {
+            XCTAssertLessThan(RouteMatchPlausibility.accuracyAdjustedDeviation(
+                [CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)], from: after.map(\.coordinate)), 6)
+        }
+        XCTAssertEqual(try samples(recent.dayKey).count, 1_003)
+        XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<MotionEvidenceDay>()), 1)
+        XCTAssertTrue(RawDataRetention.isDeleted(dayKey: old.dayKey, defaults: defaults))
+        XCTAssertFalse(RawDataRetention.isDeleted(dayKey: recent.dayKey, defaults: defaults))
+    }
+
     func testThinningALongTripKeepsItsOrdinaryFixes() {
         let start = Date(timeIntervalSince1970: 1_710_000_000)
         let samples: [LocationSample] = (0..<3_000).map { index in

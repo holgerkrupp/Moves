@@ -211,6 +211,23 @@ not contribute rows. Export does not reconstruct discarded observations and is
 independent of Route appearance. Files contain precise location history; choose
 the intended save or share destination.
 
+## Deleting old raw data
+
+On iPhone and iPad, **Settings → Data Maintenance → Delete raw data after 30
+days** (off by default) cleans up days older than 30 days, including existing
+history, each time Moves is opened. The deletion syncs to all devices and cannot
+be undone.
+
+- **Deleted:** location points outside trips, motion history, and route tracking
+  points that are not needed for the shape of the route (it stays within 5 m).
+- **Kept:** places, trips, other points of a trip, precise locations captured by
+  hand, and imported and Health routes. Days without any place or trip are left
+  alone.
+
+Cleaned days can no longer be repaired or reconstructed, and their raw export
+only has the remaining points. If automatic upload to a location service is on,
+a day is cleaned only after its points were uploaded.
+
 ## Pausing, stopping and interrupted imports
 
 The import queue can pause, resume, restart or stop an import. **Stop Import**

@@ -205,7 +205,7 @@ struct MovesSettingsView: View {
                     } label: {
                         SettingsMenuRow(
                             title: "Data Maintenance",
-                            subtitle: "Deduplicate and restore timeline data",
+                            subtitle: "Raw data, deduplication and restore",
                             systemImage: "wrench.and.screwdriver.fill",
                             tint: .gray
                         )
@@ -1272,10 +1272,33 @@ private struct SettingsMaintenanceDetailView: View {
     @Binding var hasUndoSnapshot: Bool
     let deduplicate: () -> Void
     let undo: () -> Void
+    @AppStorage(RawDataRetention.isEnabledKey) private var deletesOldRawData = false
+    @State private var isConfirmingRawDataDeletion = false
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 14) {
+                SettingsCard(title: "Raw Data") {
+                    Toggle("Delete raw data after 30 days", isOn: Binding(
+                        get: { deletesOldRawData },
+                        set: { isOn in
+                            if isOn { isConfirmingRawDataDeletion = true } else { deletesOldRawData = false }
+                        }
+                    ))
+                    .confirmationDialog(
+                        "Delete Raw Data After 30 Days?",
+                        isPresented: $isConfirmingRawDataDeletion,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Delete Automatically", role: .destructive) { deletesOldRawData = true }
+                        Button(role: .cancel) {}
+                    } message: {
+                        Text("This also applies to your existing history, on all devices that sync with iCloud, and cannot be undone. It starts the next time you open Moves. To keep a copy, export the raw location fixes first.")
+                    }
+                    Text("Keeps your places and trips, including the shape of recorded routes. Removes location points outside trips, surplus route tracking points and motion history. Older days can then no longer be rebuilt.")
+                        .settingsHelpText()
+                }
+
                 SettingsCard(title: "Timeline Data") {
                     SettingsActionRow(
                         title: isRunningDeduplication ? "Deduplicating existing data…" : "Deduplicate existing data",

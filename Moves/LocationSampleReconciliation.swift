@@ -1,6 +1,7 @@
 import Foundation
 import CoreLocation
 import MapKit
+import SwiftData
 #if os(iOS)
 import AVFAudio
 import CoreMotion
@@ -1689,5 +1690,137 @@ enum MotionOnlyWalks {
         #else
         return []
         #endif
+    }
+}
+
+/// Optional removal of old raw evidence. Places, trips and the points that give a recorded
+/// route its shape stay; loose fixes, dense track points and motion history go.
+enum RawDataRetention {
+    static let isEnabledKey = "Moves.rawDataRetention.isEnabled"
+    static let days = 30
+    private static let deletedThroughKey = "Moves.rawDataRetention.deletedThroughDay"
+
+    /// Rebuilding such a day from what is left could replace good trips with worse ones. The
+    /// deletion syncs, so other devices learn through iCloud which days it reached.
+    static func isDeleted(dayKey: String, defaults: UserDefaults = .standard) -> Bool {
+        let shared = defaults === UserDefaults.standard
+            ? NSUbiquitousKeyValueStore.default.string(forKey: deletedThroughKey) : nil
+        return dayKey <= max(defaults.string(forKey: deletedThroughKey) ?? "", shared ?? "")
+    }
+
+    /// Goes through the days that became old enough, one saved day at a time, so it can stop at
+    /// any point. `uploadedThrough` keeps days a location service has not received completely.
+    static func deleteOldRawData(
+        in container: ModelContainer, uploadedThrough: Date?, now: Date = .now, defaults: UserDefaults = .standard
+    ) async throws {
+        guard defaults.bool(forKey: isEnabledKey),
+              let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Calendar.current.startOfDay(for: now))
+        else { return }
+        let lastKey = DayTimeline.makeDayKey(for: cutoff)
+        let worker = await makeBackgroundWorker(priority: .utility) { RawDataRetentionWorker(modelContainer: container) }
+        defer {
+            if defaults === UserDefaults.standard, let reached = defaults.string(forKey: deletedThroughKey),
+               reached > NSUbiquitousKeyValueStore.default.string(forKey: deletedThroughKey) ?? "" {
+                NSUbiquitousKeyValueStore.default.set(reached, forKey: deletedThroughKey)
+            }
+        }
+        while !Task.isCancelled, defaults.bool(forKey: isEnabledKey) {
+            let previous = defaults.string(forKey: deletedThroughKey) ?? ""
+            guard let dayKey = try await inBackground(priority: .utility, {
+                try await worker.deleteRawData(afterDay: previous, beforeDay: lastKey, uploadedThrough: uploadedThrough)
+            }) else { break }
+            defaults.set(dayKey, forKey: deletedThroughKey)
+            #if os(iOS)
+            await MainActor.run { TimelinePresentationCacheInvalidator.removePersisted(dayKey: dayKey) }
+            #endif
+        }
+        guard !Task.isCancelled, defaults.bool(forKey: isEnabledKey) else { return }
+        try await inBackground(priority: .utility) { try await worker.deleteMotion(before: cutoff) }
+    }
+
+    /// The track points to keep: the line stays within five meters, and no new gap is wide or
+    /// long enough to look like a part that was not tracked.
+    static func shapePoints(of track: [LocationSample]) -> [LocationSample] {
+        let ordered = track.sorted { $0.timestamp < $1.timestamp }
+        guard ordered.count > 2 else { return ordered }
+        var kept = [ordered[0]]
+        var start = 0
+        for index in 2..<ordered.count {
+            let from = ordered[start], to = ordered[index]
+            let meters = 111_195.0, scale = cos(from.latitude * .pi / 180)
+            func offset(_ sample: LocationSample) -> (x: Double, y: Double) {
+                let longitude = (sample.longitude - from.longitude).remainder(dividingBy: 360)
+                return (longitude * scale * meters, (sample.latitude - from.latitude) * meters)
+            }
+            let end = offset(to), squared = end.x * end.x + end.y * end.y
+            let isStraight = squared <= 250 * 250 && to.timestamp.timeIntervalSince(from.timestamp) <= 4 * 60
+                && ordered[(start + 1)..<index].allSatisfy {
+                    let point = offset($0)
+                    let along = squared > 0 ? min(max((point.x * end.x + point.y * end.y) / squared, 0), 1) : 0
+                    return hypot(point.x - along * end.x, point.y - along * end.y) <= 5
+                }
+            if !isStraight {
+                start = index - 1
+                kept.append(ordered[start])
+            }
+        }
+        kept.append(ordered[ordered.count - 1])
+        return kept
+    }
+}
+
+@ModelActor
+actor RawDataRetentionWorker {
+    /// Handles the next day and returns its key, or `nil` when there is none to handle now.
+    func deleteRawData(afterDay previous: String, beforeDay end: String, uploadedThrough: Date?) throws -> String? {
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var next = FetchDescriptor<DayTimeline>(
+            predicate: #Predicate { $0.dayKey > previous && $0.dayKey < end }, sortBy: [SortDescriptor(\.dayKey)]
+        )
+        next.fetchLimit = 1
+        guard let dayKey = try context.fetch(next).first?.dayKey else { return nil }
+        // Without a place or trip, the fixes are all that is known about the day.
+        let hasTimeline = try context.fetchCount(FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey })) > 0
+            || context.fetchCount(FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey })) > 0
+        guard hasTimeline else { return dayKey }
+
+        // Imported and Health routes are not raw data, and a precise capture was made by hand.
+        let fixes = try context.fetch(FetchDescriptor<LocationSample>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey }))
+            .filter { $0.source.isOSLocationFix && $0.source != .manualPreciseCapture }
+        if let uploadedThrough, fixes.contains(where: { $0.createdAt > uploadedThrough }) { return nil }
+
+        var removed = fixes.filter { $0.moveSegment == nil && !$0.source.isRouteTrack }
+        var partlyTracked: [MoveSegment] = []
+        let tracks = Dictionary(grouping: fixes.filter { $0.source.isRouteTrack }) {
+            "\($0.deviceIdentifier)|\($0.moveSegment?.id.uuidString ?? "")"
+        }
+        for track in tracks.values {
+            let kept = Set(RawDataRetention.shapePoints(of: track).map(\.persistentModelID))
+            removed += track.filter { !kept.contains($0.persistentModelID) }
+            if let move = track.first?.moveSegment, move.hasPartialRouteTrack { partlyTracked.append(move) }
+        }
+        guard !removed.isEmpty else { return dayKey }
+        // Matched roads are found again by the points of the trip, which change here.
+        let matched = partlyTracked.compactMap { move -> (move: MoveSegment, route: [CLLocationCoordinate2D])? in
+            let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: MoveRouteGeometry.rawCoordinates(for: move))
+            return move.cachedRouteCoordinates(for: signature).map { (move, $0) }
+        }
+        for sample in removed { context.delete(sample) }
+        try context.save()
+        for (move, route) in matched {
+            let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: MoveRouteGeometry.rawCoordinates(for: move))
+            move.storeCachedRouteCoordinates(route, signature: signature)
+        }
+        return dayKey
+    }
+
+    func deleteMotion(before cutoff: Date) throws {
+        let context = ModelContext(modelContainer)
+        let end = cutoff.addingTimeInterval(-MotionEvidenceCodec.dayLength)
+        for row in try context.fetch(FetchDescriptor<MotionEvidenceDay>(predicate: #Predicate { $0.dayStart <= end })) {
+            context.delete(row)
+        }
+        if context.hasChanges { try context.save() }
     }
 }
