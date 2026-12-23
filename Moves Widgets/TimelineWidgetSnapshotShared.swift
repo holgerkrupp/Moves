@@ -3,6 +3,7 @@ import Foundation
 enum MovesWidgetSharedStore {
     static let appGroupIdentifier = "group.de.holgerkrupp.Moves"
     static let snapshotKey = "Moves.widgetSnapshot.v1"
+    static let periodSnapshotsKey = "Moves.widgetPeriodSnapshots.v1"
 
     static var userDefaults: UserDefaults {
         UserDefaults(suiteName: appGroupIdentifier) ?? .standard
@@ -72,6 +73,35 @@ struct TimelineWidgetSnapshot: Codable, Hashable {
 
 enum TimelineWidgetSnapshotStore {
     private static let decoder = JSONDecoder()
+
+    /// Snapshot for a period (`today`, `week`, `month`, `year`, `total`). Today's summary
+    /// is only valid on the day it was made, so an older one shows as an empty day.
+    static func load(period: String) -> TimelineWidgetSnapshot {
+        guard let data = MovesWidgetSharedStore.userDefaults.data(
+            forKey: MovesWidgetSharedStore.periodSnapshotsKey
+        ),
+              let all = try? decoder.decode([String: TimelineWidgetSnapshot].self, from: data),
+              let snapshot = all[period] else {
+            return period == "today" ? load() : emptySnapshot(title: period == "today" ? "Today" : "No data yet")
+        }
+        if period == "today", !Calendar.current.isDateInToday(snapshot.generatedAt) {
+            return emptySnapshot(title: "Today")
+        }
+        return snapshot
+    }
+
+    private static func emptySnapshot(title: String) -> TimelineWidgetSnapshot {
+        TimelineWidgetSnapshot(
+            generatedAt: .now,
+            dayKey: "empty",
+            dayTitle: title,
+            totalDistanceMeters: 0,
+            visitedLocationCount: 0,
+            moveCount: 0,
+            transportMetrics: [],
+            routeSegments: []
+        )
+    }
 
     static func load() -> TimelineWidgetSnapshot {
         guard let data = MovesWidgetSharedStore.userDefaults.data(

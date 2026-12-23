@@ -19,6 +19,23 @@ enum MovesWidgetBackgroundStyle: String, AppEnum {
     ]
 }
 
+enum MovesWidgetPeriod: String, AppEnum {
+    case today
+    case week
+    case month
+    case year
+    case total
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Period"
+    static let caseDisplayRepresentations: [MovesWidgetPeriod: DisplayRepresentation] = [
+        .today: "Today",
+        .week: "This week",
+        .month: "This month",
+        .year: "This year",
+        .total: "All time"
+    ]
+}
+
 /// Background chosen for the current entry. `mapImageData` is a pre-rendered PNG of today's track.
 struct MovesWidgetBackgroundSpec {
     var style: MovesWidgetBackgroundStyle = .green

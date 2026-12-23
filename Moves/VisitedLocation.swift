@@ -564,8 +564,12 @@ final class DayTimeline {
         set { samplesStorage = newValue }
     }
 
+    var uniqueLocationKeys: Set<String> {
+        Set(places.map(\.locationKey))
+    }
+
     var uniqueLocationCount: Int {
-        Set(places.map(\.locationKey)).count
+        uniqueLocationKeys.count
     }
 
     init(dayStart: Date) {

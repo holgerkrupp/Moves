@@ -276,7 +276,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
             [
                 .init("Widgets and Shortcuts", paragraphs: [
                     "Moves provides supported widgets and App Intents on compatible Apple platforms. Add a widget from the system widget gallery or find Moves actions in Shortcuts; the actions offered depend on the device and installed app version.",
-                    "Edit the Moves Today widget to choose a green, map, or green-tinted map background. The map styles draw today\u{2019}s track on iPhone home screen widgets and fall back to green when no track has been recorded yet.",
+                    "Edit the Moves Today widget to choose its period (today, this week, this month, this year, or all time) and a green, map, or green-tinted map background. The widget refreshes from the app when Moves opens or leaves the foreground, so open Moves once to update it. The map styles draw the period\u{2019}s tracks on iPhone home screen widgets and fall back to green when no track has been recorded in that period.",
                     "Available actions can include tracking controls, status, timeline summaries, and export. Check the Shortcuts action description before running an action that changes tracking or creates a file."
                 ]),
                 .init("Apple Watch", paragraphs: [

@@ -10,6 +10,7 @@ import WatchConnectivity
 enum MovesWidgetSharedStore {
     static let appGroupIdentifier = "group.de.holgerkrupp.Moves"
     static let snapshotKey = "Moves.widgetSnapshot.v1"
+    static let periodSnapshotsKey = "Moves.widgetPeriodSnapshots.v1"
 
     static var userDefaults: UserDefaults {
         UserDefaults(suiteName: appGroupIdentifier) ?? .standard
@@ -105,6 +106,30 @@ enum TimelineWidgetSnapshotStore {
         return snapshot
     }
 
+    /// Snapshots for every period, keyed by `TimelineWidgetPeriod.rawValue`.
+    static func loadPeriods() -> [String: TimelineWidgetSnapshot] {
+        guard let data = MovesWidgetSharedStore.userDefaults.data(
+            forKey: MovesWidgetSharedStore.periodSnapshotsKey
+        ) else { return [:] }
+        return (try? decoder.decode([String: TimelineWidgetSnapshot].self, from: data)) ?? [:]
+    }
+
+    /// Replaces the given periods, keeps the others, and sends today's summary to the Watch.
+    static func savePeriods(_ snapshots: [TimelineWidgetPeriod: TimelineWidgetSnapshot]) {
+        var stored = loadPeriods()
+        for (period, snapshot) in snapshots {
+            stored[period.rawValue] = snapshot
+        }
+        if let data = try? encoder.encode(stored) {
+            MovesWidgetSharedStore.userDefaults.set(data, forKey: MovesWidgetSharedStore.periodSnapshotsKey)
+        }
+        if let today = snapshots[.today] {
+            save(today)
+        } else {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
     static func save(_ snapshot: TimelineWidgetSnapshot) {
         guard let data = try? encoder.encode(snapshot) else { return }
         MovesWidgetSharedStore.userDefaults.set(data, forKey: MovesWidgetSharedStore.snapshotKey)
@@ -131,11 +156,30 @@ enum TimelineWidgetSnapshotPhoneRelay {
 }
 #endif
 
+enum TimelineWidgetPeriod: String, CaseIterable, Sendable {
+    case today, week, month, year, total
+}
+
 extension TimelineWidgetSnapshot {
     static func make(from dayTimeline: DayTimeline) -> TimelineWidgetSnapshot {
+        make(
+            from: [dayTimeline],
+            dayKey: dayTimeline.dayKey,
+            title: dayTimeline.displayDate.formatted(.dateTime.weekday(.wide).day().month(.abbreviated))
+        )
+    }
+
+    /// Summarises one or more days. Only the most recent moves get a map track so the
+    /// stored snapshot stays small for long periods.
+    static func make(
+        from days: [DayTimeline],
+        dayKey: String,
+        title: String
+    ) -> TimelineWidgetSnapshot {
+        let moves = days.flatMap(\.moves)
         var distanceByMode: [TransportMode: Double] = [:]
 
-        for move in dayTimeline.moves {
+        for move in moves {
             let aggregatedMode = aggregatedDisplayMode(for: move.transportMode)
             distanceByMode[aggregatedMode, default: 0] += max(move.distanceMeters, 0)
         }
@@ -158,17 +202,17 @@ extension TimelineWidgetSnapshot {
             }
 
         let totalDistance = metrics.reduce(0) { $0 + $1.distanceMeters }
-        let routeSegments = compressedRouteSegments(for: dayTimeline, limit: 320)
+        let locationCount = days.reduce(into: Set<String>()) { $0.formUnion($1.uniqueLocationKeys) }.count
 
         return TimelineWidgetSnapshot(
             generatedAt: .now,
-            dayKey: dayTimeline.dayKey,
-            dayTitle: dayTimeline.displayDate.formatted(.dateTime.weekday(.wide).day().month(.abbreviated)),
+            dayKey: dayKey,
+            dayTitle: title,
             totalDistanceMeters: totalDistance,
-            visitedLocationCount: dayTimeline.uniqueLocationCount,
-            moveCount: dayTimeline.moves.count,
+            visitedLocationCount: locationCount,
+            moveCount: moves.count,
             transportMetrics: metrics,
-            routeSegments: routeSegments
+            routeSegments: compressedRouteSegments(for: moves, limit: 320)
         )
     }
 
@@ -182,10 +226,11 @@ extension TimelineWidgetSnapshot {
     }
 
     private static func compressedRouteSegments(
-        for dayTimeline: DayTimeline,
+        for allMoves: [MoveSegment],
         limit: Int
     ) -> [TimelineWidgetRouteSegment] {
-        let moves = dayTimeline.moves.sorted { $0.startDate < $1.startDate }
+        // Long periods keep only the latest moves to bound the stored size.
+        let moves = allMoves.sorted { $0.startDate < $1.startDate }.suffix(150)
         let tracks: [(mode: TransportMode, coordinates: [CLLocationCoordinate2D])] = moves.map { move in
             let fallback = MoveRouteGeometry.rawCoordinates(for: move)
             let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)

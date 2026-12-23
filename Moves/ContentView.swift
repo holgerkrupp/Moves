@@ -608,6 +608,7 @@ final class TimelineDayWindowStore: ObservableObject {
 }
 
 struct ContentView: View {
+    @AppStorage(TrackingRouteDisplayMode.storageKey) private var routeDisplayMode: TrackingRouteDisplayMode = .reconstructed
     @EnvironmentObject private var captureManager: MovesLocationCaptureManager
     @EnvironmentObject private var routeFileImporter: RouteFileImporter
     @EnvironmentObject private var importCoordinator: ImportCoordinator
@@ -645,6 +646,7 @@ struct ContentView: View {
     @State private var isShowingDayDeletionError = false
     @StateObject private var timelineScreenshotService = TimelineScreenshotServiceCoordinator()
     @State private var spotlightTask: Task<Void, Never>?
+    @State private var widgetSnapshotTask: Task<Void, Never>?
     @State private var lastForegroundDayKey = ""
     @State private var navigationIntentGeneration = 0
     /// Days whose gaps were already filled since their evidence last changed.
@@ -949,6 +951,7 @@ struct ContentView: View {
             await repairRecentMoveGapsIfNeeded()
             await repairDuplicateDayTimelinesIfNeeded()
             refreshSpotlightIndex()
+            publishWidgetSnapshot(periods: Set(TimelineWidgetPeriod.allCases))
             cloudDataPresencePublisher.publishSoon()
             MovesStartupInstrumentation.event("deferredTimelineMaintenanceEnd")
         }
@@ -957,6 +960,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
+                publishWidgetSnapshot(periods: Set(TimelineWidgetPeriod.allCases))
                 importedRouteDataSummary.setProcessingEnabled(false)
                 spotlightTask?.cancel()
                 spotlightTask = nil
@@ -1144,6 +1148,15 @@ struct ContentView: View {
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        rawFixesToolbarToggle
+                    } label: {
+                        Label("Map", systemImage: "map")
+                    }
+                    .help("Map display options")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
                     fillGapsToolbarButton
                 }
 
@@ -1217,6 +1230,20 @@ struct ContentView: View {
         .help("Statistics & Share")
     }
 
+    private var rawFixesToolbarToggle: some View {
+        Toggle(isOn: showsRawFixes) {
+            Label("Show Raw Location Fixes", systemImage: "mappin.and.ellipse")
+        }
+        .help("Show the individual location fixes iOS delivered on the map")
+    }
+
+    private var showsRawFixes: Binding<Bool> {
+        Binding(
+            get: { routeDisplayMode == .rawOSLocationFixes },
+            set: { routeDisplayMode = $0 ? .rawOSLocationFixes : .reconstructed }
+        )
+    }
+
     private var fillGapsToolbarButton: some View {
         Menu {
             Button { fillGapsOnSelectedDay() } label: {
@@ -1273,6 +1300,7 @@ struct ContentView: View {
                 isPresented: $isShowingImportQueue
             )
 
+            rawFixesToolbarToggle
             fillGapsToolbarButton
             deleteDayToolbarButton
         } label: {
@@ -1626,9 +1654,75 @@ struct ContentView: View {
         }
     }
 
-    private func publishWidgetSnapshot() {
-        guard let dayTimeline = selectedDay ?? recordedDayTimelines.last else { return }
-        TimelineWidgetSnapshotStore.save(.make(from: dayTimeline))
+    /// Summarises today, this week and month (and optionally the year and all time) for the
+    /// Moves Today widget, independent of the day currently shown in the timeline.
+    private func publishWidgetSnapshot(
+        periods: Set<TimelineWidgetPeriod> = [.today, .week, .month]
+    ) {
+        guard !ProcessInfo.processInfo.isRunningForPreviews else { return }
+
+        // Long periods read the whole history, so this runs off the main thread, one update
+        // after another. The summary reads the store, so it needs edits not saved yet.
+        if modelContext.hasChanges { try? modelContext.save() }
+        let container = modelContext.container
+        let previous = widgetSnapshotTask
+        // Lets the update that starts when Moves is closed finish.
+        let activity = BackgroundActivity(name: "Widget summaries")
+        widgetSnapshotTask = Task {
+            await previous?.value
+            let snapshots = await inBackground(priority: .utility) {
+                Self.widgetSnapshots(for: periods, in: container)
+            }
+            TimelineWidgetSnapshotStore.savePeriods(snapshots)
+            activity.end()
+        }
+    }
+
+    nonisolated private static func widgetSnapshots(
+        for periods: Set<TimelineWidgetPeriod>,
+        in container: ModelContainer
+    ) -> [TimelineWidgetPeriod: TimelineWidgetSnapshot] {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        let calendar = Calendar.current
+        let now = Date.now
+        var snapshots: [TimelineWidgetPeriod: TimelineWidgetSnapshot] = [:]
+
+        for period in periods {
+            let start: Date?
+            let title: String
+            switch period {
+            case .today:
+                start = calendar.startOfDay(for: now)
+                title = now.formatted(.dateTime.weekday(.wide).day().month(.abbreviated))
+            case .week:
+                start = calendar.dateInterval(of: .weekOfYear, for: now)?.start
+                title = "This week"
+            case .month:
+                start = calendar.dateInterval(of: .month, for: now)?.start
+                title = "This month"
+            case .year:
+                start = calendar.dateInterval(of: .year, for: now)?.start
+                title = now.formatted(.dateTime.year())
+            case .total:
+                start = nil
+                title = "All time"
+            }
+
+            var descriptor = FetchDescriptor<DayTimeline>(sortBy: [SortDescriptor(\.dayStart)])
+            if let start {
+                descriptor.predicate = #Predicate { $0.dayStart >= start }
+            }
+            guard let days = try? context.fetch(descriptor) else { continue }
+
+            snapshots[period] = .make(
+                from: days,
+                dayKey: DayTimeline.makeDayKey(for: now),
+                title: title
+            )
+        }
+
+        return snapshots
     }
 
     private func fillGapsOnSelectedDay() {
@@ -2912,6 +3006,22 @@ private final class ShakeToUndoView: UIView {
         if !isFirstResponder {
             becomeFirstResponder()
         }
+    }
+}
+
+/// Keeps the app running briefly after it is closed. The system terminates apps that do not
+/// end this in time, so it also ends itself when the time runs out.
+@MainActor
+private final class BackgroundActivity {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init(name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in self?.end() }
+    }
+
+    func end() {
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }
 

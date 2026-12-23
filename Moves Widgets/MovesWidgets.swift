@@ -14,16 +14,19 @@ struct MovesWidgets: WidgetBundle {
 
 struct MovesTodayConfigurationIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Configure Moves Today"
-    static let description = IntentDescription("Choose how much transport detail the widget shows.")
+    static let description = IntentDescription("Choose the period, background and how much transport detail the widget shows.")
 
     @Parameter(title: "Show transport breakdown", default: true)
     var showsTransportBreakdown: Bool
+
+    @Parameter(title: "Period", default: .today)
+    var period: MovesWidgetPeriod
 
     @Parameter(title: "Background", default: .green)
     var backgroundStyle: MovesWidgetBackgroundStyle
 
     static var parameterSummary: some ParameterSummary {
-        Summary("Show transport breakdown: \(\.$showsTransportBreakdown)") {
+        Summary("Show \(\.$period) with transport breakdown: \(\.$showsTransportBreakdown)") {
             \.$backgroundStyle
         }
     }
@@ -55,7 +58,7 @@ struct MovesAppIntentWidgetProvider: AppIntentTimelineProvider {
         for configuration: MovesTodayConfigurationIntent,
         in context: Context
     ) async -> MovesWidgetEntry {
-        let snapshot = TimelineWidgetSnapshotStore.load()
+        let snapshot = TimelineWidgetSnapshotStore.load(period: configuration.period.rawValue)
         var background = MovesWidgetBackgroundSpec(style: configuration.backgroundStyle)
 
         #if os(iOS)
@@ -94,7 +97,7 @@ struct MovesTodayWidget: Widget {
                 .widgetURL(URL(string: "moves://today"))
         }
         .configurationDisplayName("Moves Today")
-        .description("Shows today’s move distance, transport split, and visited locations.")
+        .description("Shows move distance, transport split, and visited locations.")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
