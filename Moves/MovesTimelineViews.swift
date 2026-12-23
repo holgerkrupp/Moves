@@ -1766,7 +1766,7 @@ enum TimelinePresentationLimits {
     /// interactive phone surfaces (rows, markers, and polylines).
     static let maxLoadedMoves = 240
     static let maxLoadedPlaces = 240
-    static let maxLoadedSamples = 4_000
+    static let maxLoadedSamples = TimelineDayPresentationLimits.maxLoadedSamples
     static let maxRouteSamplesPerMove = 500
     static let maxTimelineImportedMoves = 120
     static let maxTimelineMoves = 180

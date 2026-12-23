@@ -13,7 +13,7 @@ enum JourneyWindowConfidence: Sendable, Equatable { case weak, supported }
 /// coordinate, while persistence assigns the original sample row only once.
 struct ReconstructedJourneyWindow: Sendable {
     let kind: JourneyWindowKind
-    let samples: [TimelineSampleSnapshot]
+    var samples: [TimelineSampleSnapshot]
     let startDate: Date
     let endDate: Date
     let transportMode: TransportMode
@@ -542,11 +542,92 @@ enum JourneyEvidenceSegmentation {
     static let minimumStayDuration: TimeInterval = 5 * 60
     static let maximumStaySampleGap: TimeInterval = 20 * 60
 
+    /// Every stored fix ends up in a window, but stays and trips are told apart on spaced
+    /// fixes: from one second to the next, even a car hardly seems to move.
     static func windows(
         samples: [TimelineSampleSnapshot],
         visits: [TimelinePlaceSnapshot] = [],
         motion: [MotionActivityInterval] = [],
         evidence: MotionEvidence? = nil
+    ) -> [ReconstructedJourneyWindow] {
+        var spaced: [TimelineSampleSnapshot] = []
+        var between: [String: [TimelineSampleSnapshot]] = [:]
+        for (device, deviceSamples) in Dictionary(grouping: samples, by: \.deviceIdentifier) {
+            let split = spacedFixes(deviceSamples)
+            spaced += split.spaced
+            between[device] = split.between
+        }
+        var result = windows(spacedSamples: spaced, visits: visits, motion: motion, evidence: evidence)
+        for (device, fixes) in between where !fixes.isEmpty {
+            let indices = result.indices.filter { result[$0].samples.first?.deviceIdentifier == device }
+            guard let final = indices.last else { continue }
+            var added: [Int: [TimelineSampleSnapshot]] = [:]
+            var position = 0
+            for fix in fixes {
+                while position < indices.count - 1, result[indices[position]].endDate < fix.timestamp { position += 1 }
+                let index = position < indices.count ? indices[position] : final
+                added[index, default: []].append(fix)
+            }
+            for (index, fixes) in added {
+                result[index].samples = (result[index].samples + fixes).sorted { $0.timestamp < $1.timestamp }
+            }
+        }
+        return result
+    }
+
+    private static let evidenceSpacing: CLLocationDistance = 120
+    private static let evidenceInterval: TimeInterval = 5 * 60
+
+    private static func spacedFixes(
+        _ samples: [TimelineSampleSnapshot]
+    ) -> (spaced: [TimelineSampleSnapshot], between: [TimelineSampleSnapshot]) {
+        var spaced: [TimelineSampleSnapshot] = [], between: [TimelineSampleSnapshot] = []
+        let ordered = samples.sorted { $0.timestamp < $1.timestamp }
+        // The first and last fix of an observed stop mark exactly when it began and ended.
+        let stops = stayIntervals(points: ordered.filter {
+            $0.source.isOSLocationFix && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250
+        }, visits: [])
+        let arrivals = Set(stops.map(\.start)), departures = Set(stops.map(\.end))
+        for sample in ordered {
+            let isAccurate = sample.horizontalAccuracy >= 0 && sample.horizontalAccuracy <= 250
+            let here = location(sample)
+            if isAccurate, arrivals.contains(sample.timestamp) || departures.contains(sample.timestamp) {
+                // The approach just before the stop would look like a hop of its own.
+                if spaced.count > 1, let approach = spaced.last, arrivals.contains(sample.timestamp),
+                   !departures.contains(approach.timestamp),
+                   sample.timestamp.timeIntervalSince(approach.timestamp) < evidenceInterval,
+                   location(approach).distance(from: here) <= evidenceSpacing {
+                    spaced.removeLast()
+                    between.append(approach)
+                }
+                spaced.append(sample)
+                continue
+            }
+            let isRepeated = sample.source.isOSLocationFix && !sample.source.preservesRouteResolution
+                && spaced.reversed()
+                    .prefix { sample.timestamp.timeIntervalSince($0.timestamp) < evidenceInterval }
+                    .contains {
+                        (!isAccurate || ($0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250))
+                            && location($0).distance(from: here) <= evidenceSpacing
+                    }
+            if isRepeated { between.append(sample) } else { spaced.append(sample) }
+        }
+        // A trip ends at its last fix, not up to 120 m before it.
+        if spaced.count > 1, let last = between.max(by: { $0.timestamp < $1.timestamp }), let kept = spaced.last, last.timestamp > kept.timestamp,
+           last.timestamp.timeIntervalSince(kept.timestamp) <= 60,
+           last.horizontalAccuracy >= 0, last.horizontalAccuracy <= max(kept.horizontalAccuracy, 50) {
+            spaced[spaced.count - 1] = last
+            between.removeAll { $0.id == last.id }
+            between.append(kept)
+        }
+        return (spaced, between.sorted { $0.timestamp < $1.timestamp })
+    }
+
+    private static func windows(
+        spacedSamples samples: [TimelineSampleSnapshot],
+        visits: [TimelinePlaceSnapshot],
+        motion: [MotionActivityInterval],
+        evidence: MotionEvidence?
     ) -> [ReconstructedJourneyWindow] {
         var result: [ReconstructedJourneyWindow] = []
         for (device, deviceSamples) in Dictionary(grouping: samples, by: \.deviceIdentifier) {

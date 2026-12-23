@@ -529,6 +529,36 @@ extension Array where Element == LocationSample {
 }
 
 enum RouteDisplaySamples {
+    /// Live tracking covered only part of this move; the rest has ordinary, sparse fixes.
+    static func isPartlyTracked<Sample>(
+        _ samples: [Sample],
+        source: (Sample) -> LocationSampleSource,
+        timestamp: (Sample) -> Date
+    ) -> Bool {
+        samples.contains { source($0).isRouteTrack }
+            && preferred(samples, source: source, timestamp: timestamp).contains { !source($0).isRouteTrack }
+    }
+
+    /// Bounds a move for the map. Ordinary fixes always stay: they may be the only evidence of
+    /// the part that was not tracked, and thinning by position would drop most of them.
+    static func capped<Sample>(
+        _ samples: [Sample],
+        limit: Int,
+        source: (Sample) -> LocationSampleSource,
+        timestamp: (Sample) -> Date
+    ) -> [Sample] {
+        guard limit > 1, samples.count > limit else { return samples }
+        func thinned(_ values: [Sample], to count: Int) -> [Sample] {
+            guard count > 1, values.count > count else { return values }
+            let ordered = values.sorted { timestamp($0) < timestamp($1) }
+            let step = Double(ordered.count - 1) / Double(count - 1)
+            return (0..<count).map { ordered[Int((Double($0) * step).rounded())] }
+        }
+        let ordinary = samples.filter { !source($0).isRouteTrack }
+        guard ordinary.count <= limit / 2 else { return thinned(samples, to: limit) }
+        return ordinary + thinned(samples.filter { source($0).isRouteTrack }, to: limit - ordinary.count)
+    }
+
     /// Detailed tracks replace the ordinary fixes recorded at the same time. Live tracking may
     /// cover only part of a move, so ordinary fixes from the rest of it stay: a single tracking
     /// fix at the end of a drive must not hide the drive.
@@ -2064,6 +2094,14 @@ final class MoveSegment {
         samples.contains { $0.source.isRouteTrack }
     }
 
+    /// Long hops outside the tracked part may follow roads; the tracked part never changes.
+    var hasPartialRouteTrack: Bool {
+        transportMode != .train
+            && RouteDisplaySamples.isPartlyTracked(samples, source: \.source, timestamp: \.timestamp)
+    }
+
+    var allowsRouteMatching: Bool { !usesHighAccuracyRouteTracking || hasPartialRouteTrack }
+
     var usesHealthWorkoutRoute: Bool {
         samples.contains { $0.source == .healthWorkoutRoute }
     }
@@ -2646,8 +2684,6 @@ enum TimelineDeduplicationSnapshotStore {
 final class SwiftDataTimelineRepository: TimelineRepository {
     private let modelContext: ModelContext
     private let deviceIdentifier: String
-    private static let sampleDedupeTimeWindow: TimeInterval = 5 * 60
-    private static let sampleDedupeDistanceThreshold: CLLocationDistance = 120
     private static let placeDedupeArrivalWindow: TimeInterval = 3 * 60
     private static let placeDedupeDepartureWindow: TimeInterval = 3 * 60
     private static let placeDedupeDistanceThreshold: CLLocationDistance = 90
@@ -3164,14 +3200,11 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             // phone trace remains available as a fallback/comparison route. Re-imports stay
             // idempotent because an existing route sample with the same key is reused.
             let exactMatches = try findSamples(byDedupeKey: dedupeKey)
-            let existing: LocationSample?
-            if source.preservesRouteResolution {
-                existing = exactMatches.first(where: { $0.source.isRouteTrack })
-            } else if let exact = exactMatches.first {
-                existing = exact
-            } else {
-                existing = try findNearbySample(matching: location)
-            }
+            // Only the same fix delivered twice is merged. A nearby one is a separate
+            // observation, and every observation is kept so that trips can be rebuilt.
+            let existing = source.preservesRouteResolution
+                ? exactMatches.first(where: { $0.source.isRouteTrack })
+                : exactMatches.first
             if let existing {
                 existing.source = Self.preferredSource(existing: existing.source, new: source)
                 inserted.append(existing)
@@ -3497,11 +3530,12 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         let protectedMoves = existingMoves.filter { !replaceableIDs.contains($0.id) }
         var accepted = ordered.filter { window in
             guard let device = window.samples.first?.deviceIdentifier else { return false }
-            // An untouched manual/imported/workout/precise route wins over all
-            // automatic windows, not merely over a matching endpoint pair.
+            // An untouched manual/imported/workout route wins over all automatic
+            // windows, not merely over a matching endpoint pair. Live tracking on
+            // this device is ordinary evidence: without it a tracked trip has no move.
             guard !window.samples.contains(where: {
                 switch $0.source {
-                case .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture, .routeTracking, .watchRouteTracking: return true
+                case .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture, .watchRouteTracking: return true
                 default: return false
                 }
             }) else { return false }
@@ -3712,7 +3746,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 // Compared with the stored bytes below, so key order must be stable.
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = .sortedKeys
-                let anchors = try encoder.encode(coordinates.map(RouteCoordinateStoragePoint.init))
+                // A tracked leg draws its own dense samples; only its ends may belong to a neighbour.
+                let isTracked = window.samples.contains { $0.source.isRouteTrack }
+                let anchors = try encoder.encode((isTracked ? [first.coordinate, last.coordinate] : coordinates)
+                    .map(RouteCoordinateStoragePoint.init))
                 let distance = zip(coordinates, coordinates.dropFirst()).reduce(0.0) {
                     $0 + Self.distanceMeters(from: $1.0, to: $1.1)
                 }
@@ -3901,7 +3938,11 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     }
 
     private func isEligibleForJourneyReconstruction(_ move: MoveSegment) -> Bool {
-        guard isEligibleForAutomaticContainmentReconciliation(move), !move.usesHighAccuracyRouteTracking else { return false }
+        guard isEligibleForAutomaticContainmentReconciliation(move) else { return false }
+        // Only a move that reconstruction itself built from live tracking may change again.
+        let tracks = move.samples.filter { $0.source.isRouteTrack }
+        guard tracks.isEmpty || (move.dedupeKey.hasPrefix("journey-v2|")
+                                 && tracks.allSatisfy { $0.source == .routeTracking }) else { return false }
         return !move.samples.contains { $0.source == .manualPreciseCapture }
             && [move.startPlace, move.endPlace].compactMap { $0 }.allSatisfy {
                 !$0.hasAuthoritativeRegularPlaceAssignment
@@ -4438,28 +4479,6 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         descriptor.fetchLimit = 32
         return try modelContext.fetch(descriptor).filter {
             belongsToCurrentDevice($0.deviceIdentifier)
-        }
-    }
-
-    private func findNearbySample(matching location: CLLocation) throws -> LocationSample? {
-        let windowStart = location.timestamp.addingTimeInterval(-Self.sampleDedupeTimeWindow)
-        let windowEnd = location.timestamp.addingTimeInterval(Self.sampleDedupeTimeWindow)
-
-        var descriptor = FetchDescriptor<LocationSample>(
-            predicate: #Predicate { sample in
-                sample.timestamp >= windowStart && sample.timestamp <= windowEnd
-            },
-            sortBy: [SortDescriptor(\LocationSample.timestamp, order: .reverse)]
-        )
-        descriptor.fetchLimit = 24
-
-        let candidates = try modelContext.fetch(descriptor)
-        return candidates.first {
-            belongsToCurrentDevice($0.deviceIdentifier)
-                && Self.distanceMeters(
-                from: location.coordinate,
-                to: $0.coordinate
-            ) <= Self.sampleDedupeDistanceThreshold
         }
     }
 

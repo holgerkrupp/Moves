@@ -5,8 +5,10 @@ import SwiftData
 enum TimelineDayPresentationLimits {
     static let maxLoadedMoves = 240
     static let maxLoadedPlaces = 240
-    static let maxLoadedSamples = 4_000
+    /// About five hours of route tracking at driving speed.
+    static let maxLoadedSamples = 20_000
     static let maxRouteSamplesPerMove = 500
+    static let maxTrackedSamplesPerMove = 2_000
 }
 
 struct TimelinePlaceSnapshot: Identifiable, Sendable, Hashable, Codable {
@@ -144,6 +146,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     let usesImportedRoute: Bool
     let usesHealthWorkoutRoute: Bool
     let usesRouteTracking: Bool
+    var hasPartialRouteTrack = false
     let startPlace: TimelinePlaceSnapshot?
     let endPlace: TimelinePlaceSnapshot?
     var startRegularPlaceName: String? = nil
@@ -242,6 +245,8 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         self.usesImportedRoute = usesImportedRoute || move.importedRouteData != nil
         self.usesHealthWorkoutRoute = usesHealthWorkoutRoute
         self.usesRouteTracking = usesRouteTracking
+        hasPartialRouteTrack = usesRouteTracking && move.transportMode != .train
+            && RouteDisplaySamples.isPartlyTracked(samples, source: \.source, timestamp: \.timestamp)
         self.startPlace = startPlace
         self.endPlace = endPlace
         // Labels describe actual endpoint observations, never synthetic VisitPlace models.
@@ -379,7 +384,7 @@ enum TimelineRouteMatchRequestBuilder {
                   move.manualRouteCoordinates == nil,
                   move.cachedRouteCoordinates == nil,
                   !move.usesImportedRoute,
-                  !move.usesRouteTracking,
+                  !move.usesRouteTracking || move.hasPartialRouteTrack,
                   move.rawRouteCoordinates.count > 1
             else {
                 return nil
@@ -389,7 +394,8 @@ enum TimelineRouteMatchRequestBuilder {
                 moveID: move.id,
                 cacheSignature: move.routeCacheSignature,
                 transportMode: move.transportMode,
-                fallback: move.rawRouteCoordinates
+                fallback: move.rawRouteCoordinates,
+                matchesOnlyGaps: move.hasPartialRouteTrack
             )
         }
     }
@@ -607,9 +613,11 @@ actor TimelineDayPresentationWorker {
 
     private static func routeSamples(_ samples: [LocationSample]) -> [LocationSample] {
         guard samples.count > TimelineDayPresentationLimits.maxRouteSamplesPerMove else { return samples }
-        let ordered = samples.sorted { $0.timestamp < $1.timestamp }
-        let limit = TimelineDayPresentationLimits.maxRouteSamplesPerMove
-        let step = Double(ordered.count - 1) / Double(limit - 1)
-        return (0..<limit).map { ordered[Int((Double($0) * step).rounded())] }
+        return RouteDisplaySamples.capped(
+            samples,
+            limit: samples.contains { $0.source.isRouteTrack } ? TimelineDayPresentationLimits.maxTrackedSamplesPerMove
+                : TimelineDayPresentationLimits.maxRouteSamplesPerMove,
+            source: \.source, timestamp: \.timestamp
+        )
     }
 }

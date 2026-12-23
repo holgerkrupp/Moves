@@ -443,11 +443,13 @@ enum RouteTrackingFixRules {
     }
 
     /// Core Location runs without a distance filter during a session, because iOS may suspend
-    /// Moves otherwise. This keeps the saved route as compact as the filter did.
+    /// Moves otherwise. This keeps the saved route as compact as the filter did, plus one
+    /// fix a minute while staying put, which shows that and when the stay happened.
     static func thinned(_ locations: [CLLocation], after last: CLLocation?) -> [CLLocation] {
         var last = last
         return locations.filter { location in
-            if let previous = last, location.distance(from: previous) < minimumDistance { return false }
+            if let previous = last, location.distance(from: previous) < minimumDistance,
+               abs(location.timestamp.timeIntervalSince(previous.timestamp)) < 60 { return false }
             last = location
             return true
         }
@@ -670,7 +672,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private var pendingSampleReconciliationTask: Task<Void, Never>?
     private var pendingSampleReconciliationSamples: [LocationSample] = []
     private var lastSampleReconciliationAt: Date?
-    private var didArchiveRecentMotion = false
+    private var lastMotionArchiveAt: Date?
 
     init(
         repository: TimelineRepository,
@@ -1073,12 +1075,12 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         }
     }
 
-    /// Once per launch, on the back of an ordinary capture, keep whatever
-    /// motion history iOS still has. No extra wakeups or location tracking.
+    /// Every few hours, on the back of an ordinary capture, keep whatever motion
+    /// history iOS still has: it forgets after a week, and Moves can run for longer. No extra wakeups or location tracking.
     private func archiveRecentMotion() async {
-        guard !didArchiveRecentMotion else { return }
-        didArchiveRecentMotion = true
         let end = Date.now
+        if let lastMotionArchiveAt, end.timeIntervalSince(lastMotionArchiveAt) < 6 * 60 * 60 { return }
+        lastMotionArchiveAt = end
         let start = end.addingTimeInterval(-7 * 24 * 60 * 60)
         let observed = await motionClassifier.activityIntervals(from: start, to: end)
         guard !observed.isEmpty else { return }
@@ -1319,7 +1321,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             .map { "\($0.rawValue): \(locationCallbackCounts[$0.rawValue, default: 0])" }
             .joined(separator: ", ")
         let configuration = isTemporaryRouteTrackingActive
-            ? "Real Route Tracking: best-for-navigation, saved every 10 m, continuous updates"
+            ? "Real Route Tracking: best-for-navigation, continuous updates, at least 10 m apart"
             : "Background Tracking: low-power significant-change and visit monitoring"
         return [
             "Moves tracking diagnostics",
@@ -1881,8 +1883,18 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         persistTemporaryRouteTrackingState()
         notifyTemporaryRouteTrackingStoppedImmediatelyIfNeeded()
         applyTrackingConfiguration()
+        buildTripsFromFinishedRouteTracking()
         Task {
             await routeTrackingLiveActivity.end()
+        }
+    }
+
+    /// Tracking fixes alone never trigger a rebuild, so the trip would otherwise stay
+    /// missing until the next visit or significant change.
+    private func buildTripsFromFinishedRouteTracking() {
+        guard VisitGapFillingSettings.isEnabled(userDefaults: userDefaults) else { return }
+        enqueueCapturePersistence(flushWhenFinished: true) { [weak self] in
+            _ = await self?.assembler.fillVisitGaps(onDayWithKey: DayTimeline.makeDayKey(for: .now))
         }
     }
 
@@ -2296,6 +2308,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             notifyTemporaryRouteTrackingStoppedImmediatelyIfNeeded()
         }
         applyTrackingConfiguration()
+        buildTripsFromFinishedRouteTracking()
         Task {
             await routeTrackingLiveActivity.end()
         }

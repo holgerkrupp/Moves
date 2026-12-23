@@ -1075,7 +1075,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(samples.first?.source, .significantChange)
     }
 
-    func testNearbyLocationSamplesWithinTheDedupWindowCollapseToOneRecord() throws {
+    func testNearbyLocationFixesAreAllKeptAsDelivered() throws {
         let container = try makeInMemoryContainer()
         let repository = SwiftDataTimelineRepository(modelContainer: container)
 
@@ -1099,10 +1099,10 @@ final class TimelineAssemblerTests: XCTestCase {
         let samples = try repository.samples(
             from: start.addingTimeInterval(-60),
             to: start.addingTimeInterval(120)
-        )
+        ).sorted { $0.timestamp < $1.timestamp }
 
-        XCTAssertEqual(samples.count, 1)
-        XCTAssertEqual(samples.first?.source, .significantChange)
+        XCTAssertEqual(samples.map(\.source), [.authorizationGrant, .significantChange])
+        XCTAssertEqual(samples.map(\.latitude), [firstLocation, secondLocation].map(\.coordinate.latitude))
     }
 
     func testRouteTrackingSamplesOverrideWeakerSourcesWhenTheyDeduplicate() throws {
@@ -1178,6 +1178,78 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(imported.preferredRouteDisplaySamples.count, 1)
     }
 
+    /// Tracking that starts during a drive must not hide the drive or cut it short.
+    func testDriveWithRouteTrackingBecomesATripAndKeepsGrowing() async throws {
+        let container = try makeInMemoryContainer()
+        let assembler = DefaultTimelineAssembler(
+            repository: SwiftDataTimelineRepository(modelContainer: container),
+            motionClassifier: StubMotionClassifier(), placeNameResolver: StubPlaceNameResolver(),
+            automaticallyFillsVisitGaps: { true }
+        )
+        let start = Date(timeIntervalSince1970: 1_710_072_000)
+        let dayKey = DayTimeline.makeDayKey(for: start)
+        func fix(_ seconds: Double) -> CLLocation { // 20 m/s due north
+            makeLocation(latitude: 52.5 + seconds * 20 / 111_195, longitude: 13.4, speed: 20,
+                         timestamp: start.addingTimeInterval(seconds))
+        }
+        await assembler.ingestLocations([fix(0)], source: .significantChange)
+        await assembler.ingestLocations([fix(120)], source: .significantChange)
+        await assembler.ingestLocations(stride(from: 121, through: 300, by: 1).map { fix($0) }, source: .routeTracking)
+        _ = try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
+        await assembler.ingestLocations(stride(from: 301, through: 900, by: 1).map { fix($0) }, source: .routeTracking)
+        _ = try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
+
+        let moves = try ModelContext(container).fetch(FetchDescriptor<MoveSegment>())
+        XCTAssertEqual(moves.count, 1)
+        let move = try XCTUnwrap(moves.first)
+        XCTAssertEqual(move.startDate, start)
+        XCTAssertEqual(move.endDate, start.addingTimeInterval(900))
+        XCTAssertEqual(move.distanceMeters, 18_000, accuracy: 100)
+        XCTAssertGreaterThan(MoveRouteGeometry.rawCoordinates(for: move).count, 700)
+        // The untracked first two minutes can still follow roads.
+        move.transportMode = .automotive
+        XCTAssertTrue(move.hasPartialRouteTrack)
+        XCTAssertTrue(move.allowsRouteMatching)
+        move.samples = move.samples.filter { $0.source == .routeTracking }
+        XCTAssertFalse(move.allowsRouteMatching)
+    }
+
+    func testDenseFixesWithoutMotionHistoryFormTwoDrivesAroundOneStop() throws {
+        let start = Date(timeIntervalSince1970: 1_710_072_000)
+        var north = 0.0
+        let samples: [TimelineSampleSnapshot] = (0...1_620).map { second in
+            let isStopped = second > 600 && second <= 1_020
+            if second > 0, !isStopped { north += 20 }
+            let location = makeLocation(latitude: 52.5 + north / 111_195, longitude: 13.4, speed: isStopped ? 0 : 20,
+                                        timestamp: start.addingTimeInterval(Double(second)))
+            return TimelineSampleSnapshot(LocationSample(location: location, source: .routeTracking, dedupeKey: "\(second)"))
+        }
+        let windows = JourneyEvidenceSegmentation.windows(samples: samples)
+        XCTAssertEqual(windows.map(\.kind), [.movement, .stationary, .movement])
+        let stop = try XCTUnwrap(windows.dropFirst().first)
+        XCTAssertEqual(stop.startDate.timeIntervalSince(start), 600, accuracy: 10)
+        XCTAssertEqual(stop.endDate.timeIntervalSince(start), 1_020, accuracy: 10)
+        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)).count, samples.count, "No fix may be lost")
+    }
+
+    func testThinningALongTripKeepsItsOrdinaryFixes() {
+        let start = Date(timeIntervalSince1970: 1_710_000_000)
+        let samples: [LocationSample] = (0..<3_000).map { index in
+            let isOrdinary = index < 5
+            let seconds: Double = isOrdinary ? Double(index) * 200 : 1_000 + Double(index)
+            let latitude: Double = 52.5 + Double(index) * 0.0002
+            let location = makeLocation(latitude: latitude, longitude: 13.4, speed: 20,
+                                        timestamp: start.addingTimeInterval(seconds))
+            return LocationSample(location: location, source: isOrdinary ? .significantChange : .routeTracking,
+                                  dedupeKey: "\(index)")
+        }
+        let capped = RouteDisplaySamples.capped(samples, limit: 500, source: \.source, timestamp: \.timestamp)
+        XCTAssertEqual(capped.count, 500)
+        XCTAssertEqual(capped.filter { $0.source == .significantChange }.count, 5)
+        XCTAssertEqual(RouteDisplaySamples.capped(capped, limit: 500, source: \.source, timestamp: \.timestamp).map(\.dedupeKey),
+                       capped.map(\.dedupeKey))
+    }
+
     func testLiveRouteStartsOnlyFromAPlaceJustLeft() {
         let arrival = Date(timeIntervalSince1970: 1_710_000_000)
         let day = DayTimeline(dayStart: arrival)
@@ -1203,6 +1275,7 @@ final class TimelineAssemblerTests: XCTestCase {
         let steps = (0..<6).map { fix(speed: 1, latitude: 52.5 + Double($0) * 0.00005) } // about 5.6 m apart
         XCTAssertEqual(RouteTrackingFixRules.thinned(steps, after: nil).count, 3)
         XCTAssertEqual(RouteTrackingFixRules.thinned([steps[0]], after: steps[0]).count, 0)
+        XCTAssertEqual(RouteTrackingFixRules.thinned([steps[0]], after: fix(speed: 0, age: 90)).count, 1)
     }
 
     func testMoveSegmentFlagsHighAccuracyRoutesWhenRouteTrackingSamplesArePresent() {

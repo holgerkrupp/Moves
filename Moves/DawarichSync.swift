@@ -1041,7 +1041,7 @@ final class LocationServiceSyncManager: ObservableObject {
                     preferredCoordinates = manual
                 } else if move.usesImportedRoute {
                     preferredCoordinates = fallback
-                } else if move.usesHighAccuracyRouteTracking {
+                } else if !move.allowsRouteMatching {
                     preferredCoordinates = RouteCoordinateOps.dedupeSequentialCoordinates(
                         fallback,
                         minimumDistanceMeters: MoveRouteGeometry.highAccuracyDisplayDedupeDistance(for: move)

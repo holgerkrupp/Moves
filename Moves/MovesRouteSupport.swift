@@ -752,7 +752,13 @@ enum MoveRouteGeometry {
             )
         }
 
-        let sampleCoordinates = samples.preferredRouteDisplaySamples
+        // Matched routes are found again by their points, so every caller must see the same
+        // ones, whether or not it already thinned a long, partly tracked move.
+        let displayed = RouteDisplaySamples.isPartlyTracked(samples, source: \.source, timestamp: \.timestamp)
+            ? RouteDisplaySamples.capped(samples, limit: TimelineDayPresentationLimits.maxTrackedSamplesPerMove,
+                                         source: \.source, timestamp: \.timestamp)
+            : samples
+        let sampleCoordinates = displayed.preferredRouteDisplaySamples
             .sorted(by: { $0.timestamp < $1.timestamp })
             .map(\.coordinate)
 
@@ -766,11 +772,13 @@ enum MoveRouteGeometry {
         }
 
         var coordinates: [CLLocationCoordinate2D] = []
-        if let start = move.startPlace?.coordinate {
+        // A boundary fix shared by two legs is stored with the later one only.
+        let ends = move.reconstructionAnchorCoordinates
+        if let start = move.startPlace?.coordinate ?? ends?.first {
             coordinates.append(start)
         }
         coordinates.append(contentsOf: sampleCoordinates)
-        if let end = move.endPlace?.coordinate {
+        if let end = move.endPlace?.coordinate ?? ends?.last {
             coordinates.append(end)
         }
 
@@ -906,6 +914,7 @@ struct InferredMoveRouteMatchRequest: Sendable, Hashable {
     let cacheSignature: String
     let transportMode: TransportMode
     let fallback: [RouteCoordinateStoragePoint]
+    var matchesOnlyGaps = false
 
     var coordinates: [CLLocationCoordinate2D] {
         fallback.map(\.coordinate)
@@ -946,7 +955,8 @@ actor InferredMoveRouteMatchingWorker {
     func match(_ request: InferredMoveRouteMatchRequest) async -> Bool {
         let result = await RoadRouteMatcher.matchingResult(
             fallback: request.coordinates,
-            transportMode: request.transportMode
+            transportMode: request.transportMode,
+            onlyGaps: request.matchesOnlyGaps
         )
 
         guard !Task.isCancelled, result.cacheable else { return false }
@@ -960,7 +970,7 @@ actor InferredMoveRouteMatchingWorker {
         guard let move = try? modelContext.fetch(descriptor).first,
               !move.hasManualRouteCoordinates,
               !move.usesImportedRoute,
-              !move.usesHighAccuracyRouteTracking,
+              move.allowsRouteMatching,
               move.transportMode == request.transportMode,
               RoadRouteMatchingPolicy.shouldMatch(move.transportMode),
               let currentFallback = Self.rawCoordinates(for: move),
@@ -1053,7 +1063,7 @@ actor InferredMoveRouteMatchingWorker {
         guard RoadRouteMatchingPolicy.shouldMatch(move.transportMode),
               !move.hasManualRouteCoordinates,
               !move.usesImportedRoute,
-              !move.usesHighAccuracyRouteTracking
+              move.allowsRouteMatching
         else {
             return nil
         }
@@ -1068,7 +1078,8 @@ actor InferredMoveRouteMatchingWorker {
             moveID: move.id,
             cacheSignature: cacheSignature,
             transportMode: move.transportMode,
-            fallback: fallback.map(RouteCoordinateStoragePoint.init)
+            fallback: fallback.map(RouteCoordinateStoragePoint.init),
+            matchesOnlyGaps: move.hasPartialRouteTrack
         )
     }
 
@@ -1156,7 +1167,7 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
         guard RoadRouteMatchingPolicy.shouldMatch(move.transportMode),
               !move.hasManualRouteCoordinates,
               !move.usesImportedRoute,
-              !move.usesHighAccuracyRouteTracking
+              move.allowsRouteMatching
         else {
             return nil
         }
@@ -1170,7 +1181,8 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
             moveID: move.id,
             cacheSignature: signature,
             transportMode: move.transportMode,
-            fallback: fallback.map(RouteCoordinateStoragePoint.init)
+            fallback: fallback.map(RouteCoordinateStoragePoint.init),
+            matchesOnlyGaps: move.hasPartialRouteTrack
         )
     }
 
@@ -1178,7 +1190,7 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
         guard RoadRouteMatchingPolicy.shouldMatch(move.transportMode),
               !move.hasManualRouteCoordinates,
               !move.usesImportedRoute,
-              !move.usesHighAccuracyRouteTracking else {
+              move.allowsRouteMatching else {
             return false
         }
 
@@ -1974,9 +1986,10 @@ enum RoadRouteMatcher {
 
     static func matchingResult(
         fallback: [CLLocationCoordinate2D],
-        transportMode: TransportMode
+        transportMode: TransportMode,
+        onlyGaps: Bool = false
     ) async -> (coordinates: [CLLocationCoordinate2D], cacheable: Bool) {
-        await resolveCoordinates(fallback: fallback, transportMode: transportMode)
+        await resolveCoordinates(fallback: fallback, transportMode: transportMode, onlyGaps: onlyGaps)
     }
 
     private static func resolveDisplayedCoordinates(
@@ -1998,7 +2011,7 @@ enum RoadRouteMatcher {
         let cacheKey = MoveRouteGeometry.cacheKey(for: move, fallback: fallback)
         let cacheSignature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
 
-        if move.usesHighAccuracyRouteTracking {
+        if !move.allowsRouteMatching {
             let coordinates = RouteCoordinateOps.dedupeSequentialCoordinates(
                 fallback,
                 minimumDistanceMeters: MoveRouteGeometry.highAccuracyDisplayDedupeDistance(for: move)
@@ -2048,8 +2061,9 @@ enum RoadRouteMatcher {
         }
 
         let transportMode = move.transportMode
+        let onlyGaps = move.hasPartialRouteTrack
         let task = Task.detached(priority: .utility) {
-            await resolveCoordinates(fallback: fallback, transportMode: transportMode)
+            await resolveCoordinates(fallback: fallback, transportMode: transportMode, onlyGaps: onlyGaps)
         }
         await memo.setInFlightTask(task, for: cacheKey)
 
@@ -2101,7 +2115,8 @@ enum RoadRouteMatcher {
     private static func resolveCoordinates(
         fallback: [CLLocationCoordinate2D],
         transportMode: TransportMode,
-        anchorsOverride: [CLLocationCoordinate2D]? = nil
+        anchorsOverride: [CLLocationCoordinate2D]? = nil,
+        onlyGaps: Bool = false
     ) async -> (coordinates: [CLLocationCoordinate2D], cacheable: Bool) {
         guard fallback.count > 1 else {
             return (fallback, true)
@@ -2124,7 +2139,7 @@ enum RoadRouteMatcher {
             return (fallback, true)
         }
 
-        let anchorIndices = anchorsOverride == nil
+        let anchorIndices = anchorsOverride == nil && !onlyGaps
             ? routeAnchorIndices(for: fallback, transportMode: transportMode)
             : Array(fallback.indices)
         guard anchorIndices.count > 1 else {
@@ -2144,7 +2159,7 @@ enum RoadRouteMatcher {
             let recordedSegment = Array(fallback[startIndex...endIndex])
             let segmentDistance = RouteCoordinateOps.distanceMeters(from: start, to: end)
 
-            if segmentDistance < minimumMatchDistance(for: transportMode) {
+            if segmentDistance < (onlyGaps ? minimumGapDistance : minimumMatchDistance(for: transportMode)) {
                 RouteCoordinateOps.append(recordedSegment, to: &matchedCoordinates)
                 continue
             }
@@ -2302,6 +2317,9 @@ enum RoadRouteMatcher {
             return []
         }
     }
+
+    /// Hops in a partly tracked move that are too long to be recorded GPS.
+    private static let minimumGapDistance: CLLocationDistance = 500
 
     private static func minimumMatchDistance(for mode: TransportMode) -> CLLocationDistance {
         switch mode {
