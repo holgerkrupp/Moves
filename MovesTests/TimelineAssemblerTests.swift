@@ -1153,6 +1153,58 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(samples.preferredRouteDisplaySamples.first?.source, .routeTracking)
     }
 
+    func testSingleTrackingFixDoesNotHideTheRestOfADrive() async throws {
+        let start = Date(timeIntervalSince1970: 1_710_000_000)
+        func sample(_ minutes: Double, _ source: LocationSampleSource) -> LocationSample {
+            LocationSample(
+                location: makeLocation(latitude: 52.5 + minutes * 0.01, longitude: 13.4, speed: 20,
+                                       timestamp: start.addingTimeInterval(minutes * 60)),
+                source: source, dedupeKey: "\(minutes)"
+            )
+        }
+        let drive = [0.0, 5, 5.1, 10, 14.5].map { sample($0, .significantChange) } + [sample(15, .routeTracking)]
+        // The ordinary fix 30 seconds before the tracking fix is replaced by it.
+        XCTAssertEqual(drive.preferredRouteDisplaySamples.map(\.dedupeKey), ["0.0", "5.0", "5.1", "10.0", "15.0"])
+
+        let prepared = try await TimelineRouteGeometryPreparer.prepare([TimelineMoveRouteGeometryInput(
+            moveID: UUID(), importedRouteData: nil, startPlace: nil, endPlace: nil,
+            samples: drive.map(TimelineSampleSnapshot.init), usesHealthWorkoutRoute: false
+        )])
+        XCTAssertEqual(prepared.first?.rawCoordinates.count, 5)
+
+        let tracked = [sample(0, .routeTracking), sample(1.5, .significantChange), sample(3, .routeTracking)]
+        XCTAssertEqual(tracked.preferredRouteDisplaySamples.count, 2, "A detailed track still wins while it runs")
+        let imported = [sample(0, .significantChange), sample(15, .fileRouteImport)]
+        XCTAssertEqual(imported.preferredRouteDisplaySamples.count, 1)
+    }
+
+    func testLiveRouteStartsOnlyFromAPlaceJustLeft() {
+        let arrival = Date(timeIntervalSince1970: 1_710_000_000)
+        let day = DayTimeline(dayStart: arrival)
+        let place = VisitPlace(arrivalDate: arrival, departureDate: arrival.addingTimeInterval(600),
+                               latitude: 52.5, longitude: 13.4, horizontalAccuracy: 20)
+        day.places = [place]
+        XCTAssertNotNil(liveRouteAnchorCoordinate(for: day, startDate: arrival.addingTimeInterval(660)))
+        XCTAssertNil(liveRouteAnchorCoordinate(for: day, startDate: arrival.addingTimeInterval(1_500)))
+    }
+
+    func testRouteTrackingFixRules() {
+        let now = Date(timeIntervalSince1970: 1_710_000_000)
+        func fix(speed: Double, speedAccuracy: Double = 1, age: TimeInterval = 0, latitude: Double = 52.5) -> CLLocation {
+            CLLocation(coordinate: .init(latitude: latitude, longitude: 13.4), altitude: 0, horizontalAccuracy: 5,
+                       verticalAccuracy: 5, course: 0, courseAccuracy: 1, speed: speed, speedAccuracy: speedAccuracy,
+                       timestamp: now.addingTimeInterval(-age))
+        }
+        XCTAssertTrue(RouteTrackingFixRules.indicatesDriving(fix(speed: 12.6), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.indicatesDriving(fix(speed: 1.4), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.indicatesDriving(fix(speed: 12.6, age: 300), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.indicatesDriving(fix(speed: 12.6, speedAccuracy: -1), now: now))
+
+        let steps = (0..<6).map { fix(speed: 1, latitude: 52.5 + Double($0) * 0.00005) } // about 5.6 m apart
+        XCTAssertEqual(RouteTrackingFixRules.thinned(steps, after: nil).count, 3)
+        XCTAssertEqual(RouteTrackingFixRules.thinned([steps[0]], after: steps[0]).count, 0)
+    }
+
     func testMoveSegmentFlagsHighAccuracyRoutesWhenRouteTrackingSamplesArePresent() {
         let startDate = Date(timeIntervalSince1970: 1_710_000_000)
         let endDate = startDate.addingTimeInterval(900)
@@ -4291,6 +4343,37 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(network.railway.first?.count, 2)
     }
 
+    func testRailRouteFollowsCurvedTrackAcrossConnectedWays() throws {
+        func point(_ latitude: Double, _ longitude: Double) -> CLLocationCoordinate2D {
+            .init(latitude: latitude, longitude: longitude)
+        }
+        // A bend to the north, split into two ways that share a node, and an
+        // unconnected parallel track beside the start.
+        let network = RailwayTrackEvidence.Network(railway: [
+            [point(52.000, 10.000), point(52.010, 10.020), point(52.015, 10.050)],
+            [point(52.015, 10.050), point(52.010, 10.080), point(52.000, 10.100)],
+            [point(51.999, 10.000), point(51.999, 10.010)]
+        ])
+        let route = try XCTUnwrap(RailRouteGeometry.coordinates(
+            following: [point(52.0001, 10.000), point(52.0001, 10.100)], network: network))
+
+        XCTAssertEqual(route.map(\.latitude).max() ?? 0, 52.015, accuracy: 0.000_001)
+        XCTAssertEqual(route.last?.longitude ?? 0, 10.100, accuracy: 0.000_001)
+        XCTAssertNil(RailRouteGeometry.coordinates(
+            following: [point(53.0, 10.0), point(53.0, 10.1)], network: network), "No track nearby")
+    }
+
+    func testRailRoutingAreasCoverTheTripAndRefuseContinentSizedOnes() throws {
+        let trip = (0...20).map { CLLocationCoordinate2D(latitude: 52.0, longitude: 10.0 + Double($0) * 0.05) }
+        let areas = try XCTUnwrap(RailwayTrackEvidence.routingAreas(for: trip))
+        XCTAssertTrue(trip.allSatisfy { coordinate in
+            areas.contains { $0.contains([CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)]) }
+        })
+        XCTAssertNil(RailwayTrackEvidence.routingAreas(for: [
+            .init(latitude: 48.1, longitude: 11.6), .init(latitude: 53.5, longitude: 10.0)
+        ]))
+    }
+
     func testRailwayTrackDecoderNeverBridgesMissingGeometry() throws {
         let geometry: [Any] = [
             ["lat": 40.0, "lon": -80.0], ["lat": 40.0, "lon": -79.99], NSNull(),
@@ -4376,37 +4459,6 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(updated.id, journey.intermediate.id)
         XCTAssertEqual(journey.intermediate.departureDate, authoritative)
         XCTAssertEqual(try journey.context.fetchCount(FetchDescriptor<VisitPlace>()), placeCount)
-    func testRailRouteFollowsCurvedTrackAcrossConnectedWays() throws {
-        func point(_ latitude: Double, _ longitude: Double) -> CLLocationCoordinate2D {
-            .init(latitude: latitude, longitude: longitude)
-        }
-        // A bend to the north, split into two ways that share a node, and an
-        // unconnected parallel track beside the start.
-        let network = RailwayTrackEvidence.Network(railway: [
-            [point(52.000, 10.000), point(52.010, 10.020), point(52.015, 10.050)],
-            [point(52.015, 10.050), point(52.010, 10.080), point(52.000, 10.100)],
-            [point(51.999, 10.000), point(51.999, 10.010)]
-        ])
-        let route = try XCTUnwrap(RailRouteGeometry.coordinates(
-            following: [point(52.0001, 10.000), point(52.0001, 10.100)], network: network))
-
-        XCTAssertEqual(route.map(\.latitude).max() ?? 0, 52.015, accuracy: 0.000_001)
-        XCTAssertEqual(route.last?.longitude ?? 0, 10.100, accuracy: 0.000_001)
-        XCTAssertNil(RailRouteGeometry.coordinates(
-            following: [point(53.0, 10.0), point(53.0, 10.1)], network: network), "No track nearby")
-    }
-
-    func testRailRoutingAreasCoverTheTripAndRefuseContinentSizedOnes() throws {
-        let trip = (0...20).map { CLLocationCoordinate2D(latitude: 52.0, longitude: 10.0 + Double($0) * 0.05) }
-        let areas = try XCTUnwrap(RailwayTrackEvidence.routingAreas(for: trip))
-        XCTAssertTrue(trip.allSatisfy { coordinate in
-            areas.contains { $0.contains([CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)]) }
-        })
-        XCTAssertNil(RailwayTrackEvidence.routingAreas(for: [
-            .init(latitude: 48.1, longitude: 11.6), .init(latitude: 53.5, longitude: 10.0)
-        ]))
-    }
-
         XCTAssertEqual(try journey.moves().count, 2)
         XCTAssertEqual(try journey.moves().last?.startPlace?.id, journey.intermediate.id)
     }

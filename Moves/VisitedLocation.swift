@@ -524,8 +524,37 @@ extension LocationSampleSource {
 
 extension Array where Element == LocationSample {
     var preferredRouteDisplaySamples: [LocationSample] {
-        let routeTrackingSamples = filter { $0.source.isRouteTrack }
-        return routeTrackingSamples.isEmpty ? self : routeTrackingSamples
+        RouteDisplaySamples.preferred(self, source: \.source, timestamp: \.timestamp)
+    }
+}
+
+enum RouteDisplaySamples {
+    /// Detailed tracks replace the ordinary fixes recorded at the same time. Live tracking may
+    /// cover only part of a move, so ordinary fixes from the rest of it stay: a single tracking
+    /// fix at the end of a drive must not hide the drive.
+    static func preferred<Sample>(
+        _ samples: [Sample],
+        source: (Sample) -> LocationSampleSource,
+        timestamp: (Sample) -> Date
+    ) -> [Sample] {
+        let tracks = samples.filter { source($0).isRouteTrack }
+        guard !tracks.isEmpty else { return samples }
+        // Imported and workout routes are complete recordings.
+        guard tracks.allSatisfy({ [.routeTracking, .watchRouteTracking].contains(source($0)) }) else { return tracks }
+
+        let trackDates = tracks.map(timestamp).sorted()
+        return samples.filter { sample in
+            if source(sample).isRouteTrack { return true }
+            let date = timestamp(sample)
+            var lower = 0, upper = trackDates.count
+            while lower < upper {
+                let middle = (lower + upper) / 2
+                if trackDates[middle] < date { lower = middle + 1 } else { upper = middle }
+            }
+            let sincePrevious = lower > 0 ? date.timeIntervalSince(trackDates[lower - 1]) : .infinity
+            let untilNext = lower < trackDates.count ? trackDates[lower].timeIntervalSince(date) : .infinity
+            return min(sincePrevious, untilNext) > 60 && sincePrevious + untilNext > 5 * 60
+        }
     }
 }
 

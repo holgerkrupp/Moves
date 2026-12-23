@@ -607,11 +607,15 @@ func liveRouteAnchorCoordinate(
     for dayTimeline: DayTimeline,
     startDate: Date
 ) -> CLLocationCoordinate2D? {
-    let sortedPlaces = dayTimeline.places.sorted(by: { $0.arrivalDate < $1.arrivalDate })
-    if let anchorPlace = sortedPlaces.last(where: { $0.arrivalDate <= startDate }) {
-        return anchorPlace.coordinate
-    }
-    return sortedPlaces.last?.coordinate
+    // Only a place the session started from. One left earlier would be joined to the first
+    // fix by a straight line that nobody travelled.
+    dayTimeline.places
+        .filter { $0.arrivalDate <= startDate }
+        .max { $0.arrivalDate < $1.arrivalDate }
+        .flatMap { place in
+            guard let departure = place.departureDate else { return place.coordinate }
+            return departure >= startDate.addingTimeInterval(-5 * 60) ? place.coordinate : nil
+        }
 }
 
 func routeDistance(for coordinates: [CLLocationCoordinate2D]) -> CLLocationDistance {

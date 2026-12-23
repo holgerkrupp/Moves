@@ -863,6 +863,7 @@ private struct SettingsTrackingDetailView: View {
     @Binding var automaticallyFillsVisitGaps: Bool
     @AppStorage(RailwayTrackSettings.isEnabledKey) private var checksRailwayTracks = false
     @AppStorage(RailwayTrackSettings.drawsRoutesKey) private var drawsRoutesAlongTracks = false
+    @AppStorage(MotionRouteTrackingSettings.isEnabledKey) private var startsRouteTrackingOnMovement = MotionRouteTrackingSettings.defaultIsEnabled
 
     var body: some View {
         ScrollView {
@@ -887,6 +888,12 @@ private struct SettingsTrackingDetailView: View {
                 }
 
                 SettingsCard(title: "Route Tracking") {
+                    Toggle("Start when I start moving", isOn: $startsRouteTrackingOnMovement)
+                        .onChange(of: startsRouteTrackingOnMovement) {
+                            captureManager.updateMovementWatcher()
+                        }
+                    Text("When iOS reports walking, running, cycling or driving for about 30 seconds, or a location update shows that you are driving, Moves starts a 30-minute Real Route Tracking session and continues it while the trip lasts. It uses more battery, and the first minutes can be missing because iOS decides when Moves may run. The battery and Low Power Mode safeguards below still apply.")
+                        .settingsHelpText()
                     NavigationLink {
                         RouteTrackingSettingsSheet(captureManager: captureManager)
                     } label: {

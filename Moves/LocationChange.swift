@@ -420,6 +420,93 @@ enum VisitGapFillingSettings {
     }
 }
 
+enum MotionRouteTrackingSettings {
+    static let isEnabledKey = "Moves.motionRouteTracking.isEnabled"
+    static let defaultIsEnabled = true
+
+    static func isEnabled(userDefaults: UserDefaults = .standard) -> Bool {
+        guard userDefaults.object(forKey: isEnabledKey) != nil else { return defaultIsEnabled }
+        return userDefaults.bool(forKey: isEnabledKey)
+    }
+}
+
+/// Decisions for Real Route Tracking that do not depend on Core Location state.
+enum RouteTrackingFixRules {
+    static let minimumDistance: CLLocationDistance = 10
+
+    /// Faster than running, from a fresh and trustworthy GPS speed.
+    static func indicatesDriving(_ location: CLLocation, now: Date = .now) -> Bool {
+        location.speed >= 7
+            && location.speedAccuracy >= 0 && location.speedAccuracy <= 5
+            && location.horizontalAccuracy >= 0 && location.horizontalAccuracy <= 100
+            && abs(now.timeIntervalSince(location.timestamp)) <= 30
+    }
+
+    /// Core Location runs without a distance filter during a session, because iOS may suspend
+    /// Moves otherwise. This keeps the saved route as compact as the filter did.
+    static func thinned(_ locations: [CLLocation], after last: CLLocation?) -> [CLLocation] {
+        var last = last
+        return locations.filter { location in
+            if let previous = last, location.distance(from: previous) < minimumDistance { return false }
+            last = location
+            return true
+        }
+    }
+}
+
+/// Watches live CoreMotion activity and calls `onSustainedMovement` once the
+/// device has been walking, running, cycling or driving for `minimumDuration`. Updates are
+/// only delivered while Moves is running, so this is best effort.
+@MainActor
+final class MotionMovementWatcher {
+    private let activityManager = CMMotionActivityManager()
+    private let minimumDuration: Duration = .seconds(30)
+    private let onSustainedMovement: @MainActor () -> Void
+    private var confirmationTask: Task<Void, Never>?
+    private(set) var isRunning = false
+
+    init(onSustainedMovement: @escaping @MainActor () -> Void) {
+        self.onSustainedMovement = onSustainedMovement
+    }
+
+    func start() {
+        guard !isRunning, CMMotionActivityManager.isActivityAvailable(),
+              CMMotionActivityManager.authorizationStatus() != .denied,
+              CMMotionActivityManager.authorizationStatus() != .restricted else { return }
+        isRunning = true
+        activityManager.startActivityUpdates(to: .main) { [weak self] activity in
+            guard let activity else { return }
+            let isMoving = (activity.walking || activity.running || activity.cycling
+                || (activity.automotive && !activity.stationary))
+                && activity.confidence != .low
+            Task { @MainActor in self?.handle(isMoving: isMoving) }
+        }
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        activityManager.stopActivityUpdates()
+        confirmationTask?.cancel()
+        confirmationTask = nil
+        isRunning = false
+    }
+
+    private func handle(isMoving: Bool) {
+        guard isMoving else {
+            confirmationTask?.cancel()
+            confirmationTask = nil
+            return
+        }
+        guard confirmationTask == nil else { return }
+        confirmationTask = Task { [weak self, minimumDuration] in
+            try? await Task.sleep(for: minimumDuration)
+            guard !Task.isCancelled, let self else { return }
+            self.confirmationTask = nil
+            self.onSustainedMovement()
+        }
+    }
+}
+
 final class CoreMotionTransportClassifier: MotionClassifier {
     private let activityManager = CMMotionActivityManager()
     private let pedometer = CMPedometer()
@@ -1171,6 +1258,9 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     private var pendingPreciseCaptureAuthorization = false
     private var preciseCapturePreviousAccuracy: CLLocationAccuracy?
     private var pendingTemporaryRouteTrackingDuration: TemporaryRouteTrackingDuration?
+    private lazy var movementWatcher = MotionMovementWatcher { [weak self] in
+        self?.startRouteTrackingForSustainedMovement()
+    }
     private var shouldChainToAlwaysAfterWhenInUse = false
     private var isHighAccuracyMonitoring = false
     private var temporaryRouteTrackingExpiryTask: Task<Void, Never>?
@@ -1181,6 +1271,9 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     private var didRequestAlwaysAuthorization = false
     private var isSignificantChangeMonitoringActive = false
     private var isLowPowerLocationUpdating = false
+    /// Tells iOS to keep Moves running during Real Route Tracking.
+    private var backgroundActivitySession: CLBackgroundActivitySession?
+    private var lastRouteTrackingLocation: CLLocation?
     private var lastAuthorizationGrantStatus: CLAuthorizationStatus?
 
     private var batteryDiagnosticText: String {
@@ -1226,7 +1319,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             .map { "\($0.rawValue): \(locationCallbackCounts[$0.rawValue, default: 0])" }
             .joined(separator: ", ")
         let configuration = isTemporaryRouteTrackingActive
-            ? "Real Route Tracking: best-for-navigation, 10 m filter, continuous updates"
+            ? "Real Route Tracking: best-for-navigation, saved every 10 m, continuous updates"
             : "Background Tracking: low-power significant-change and visit monitoring"
         return [
             "Moves tracking diagnostics",
@@ -1277,6 +1370,8 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         static let stopAtFiftyPercentBattery = "Moves.temporaryRouteTracking.stopAtFiftyPercentBattery"
         static let stopInLowPowerMode = "Moves.temporaryRouteTracking.stopInLowPowerMode"
         static let stopNotificationEnabled = "Moves.temporaryRouteTracking.stopNotificationEnabled"
+        static let startedAutomatically = "Moves.temporaryRouteTracking.startedAutomatically"
+        static let automaticStartBlockedUntil = "Moves.temporaryRouteTracking.automaticStartBlockedUntil"
     }
 
     private enum AuthorizationStorageKey {
@@ -1443,6 +1538,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
 
         let status = manager.authorizationStatus
         handleAuthorization(status)
+        updateMovementWatcher()
         scheduleTemporaryRouteTrackingStoppedNotificationIfNeeded()
         await routeTrackingLiveActivity.synchronize(
             startedAt: temporaryRouteTrackingStartedAt,
@@ -1496,6 +1592,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         assembler.flushPendingChanges()
         guard !shouldSkipLiveTracking else { return }
 
+        movementWatcher.stop()
         manager.stopMonitoringVisits()
         manager.stopMonitoringSignificantLocationChanges()
         manager.stopUpdatingLocation()
@@ -1503,11 +1600,59 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         manager.allowsBackgroundLocationUpdates = false
         oneShotManager.allowsBackgroundLocationUpdates = false
         manager.showsBackgroundLocationIndicator = false
+        backgroundActivitySession?.invalidate()
+        backgroundActivitySession = nil
         pendingOneShotLocationSource = nil
         isMonitoring = false
         isSignificantChangeMonitoringActive = false
         isLowPowerLocationUpdating = false
         isHighAccuracyMonitoring = false
+    }
+
+    /// Starts or stops motion watching to match the "start route tracking when I
+    /// start moving" setting. Call again after the setting changes.
+    func updateMovementWatcher() {
+        guard !shouldSkipLiveTracking else { return }
+        if isBackgroundLocationListeningEnabled, isAuthorizedForTracking,
+           MotionRouteTrackingSettings.isEnabled(userDefaults: userDefaults) {
+            movementWatcher.start()
+        } else {
+            movementWatcher.stop()
+        }
+    }
+
+    private func startRouteTrackingForSustainedMovement() {
+        guard MotionRouteTrackingSettings.isEnabled(userDefaults: userDefaults),
+              isBackgroundLocationListeningEnabled, isAuthorizedForTracking,
+              !shouldExpireTemporaryRouteTrackingNow
+        else { return }
+        // Turning a session off by hand must not start the next one moments later.
+        if let blockedUntil = userDefaults.object(
+            forKey: TemporaryRouteTrackingStorageKey.automaticStartBlockedUntil
+        ) as? Date, blockedUntil > .now { return }
+
+        if isTemporaryRouteTrackingActive {
+            extendAutomaticRouteTrackingIfNeeded()
+        } else {
+            enableTemporaryRouteTracking(duration: .thirtyMinutes)
+            userDefaults.set(true, forKey: TemporaryRouteTrackingStorageKey.startedAutomatically)
+        }
+    }
+
+    /// Keeps an automatic session going while the trip lasts longer than its 30 minutes.
+    private func extendAutomaticRouteTrackingIfNeeded() {
+        guard userDefaults.bool(forKey: TemporaryRouteTrackingStorageKey.startedAutomatically),
+              let endsAt = temporaryRouteTrackingEndsAt, endsAt.timeIntervalSinceNow < 5 * 60 else { return }
+        temporaryRouteTrackingEndsAt = TemporaryRouteTrackingDuration.thirtyMinutes.endDate(from: .now)
+        persistTemporaryRouteTrackingState()
+        scheduleTemporaryRouteTrackingExpiryTask()
+        scheduleTemporaryRouteTrackingStoppedNotificationIfNeeded()
+        Task {
+            await routeTrackingLiveActivity.synchronize(
+                startedAt: temporaryRouteTrackingStartedAt,
+                endsAt: temporaryRouteTrackingEndsAt
+            )
+        }
     }
 
     func setBackgroundLocationListeningEnabled(_ isEnabled: Bool) {
@@ -1644,6 +1789,9 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
 
         pendingTemporaryRouteTrackingDuration = nil
 
+        userDefaults.set(false, forKey: TemporaryRouteTrackingStorageKey.startedAutomatically)
+        userDefaults.removeObject(forKey: TemporaryRouteTrackingStorageKey.automaticStartBlockedUntil)
+        lastRouteTrackingLocation = nil
         lastRouteTrackingStopReason = "Not recorded"
         recentRouteTrackingLocationCount = 0
         routeTrackingCallbackDates.removeAll(keepingCapacity: true)
@@ -1722,6 +1870,10 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         guard temporaryRouteTrackingEndsAt != nil else { return }
 
         lastRouteTrackingStopReason = "Stopped by user"
+        userDefaults.set(
+            Date.now.addingTimeInterval(30 * 60),
+            forKey: TemporaryRouteTrackingStorageKey.automaticStartBlockedUntil
+        )
 
         cancelTemporaryRouteTrackingExpiryTask()
         temporaryRouteTrackingStartedAt = nil
@@ -1766,6 +1918,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         authorizationStatus = status
         updateBackgroundLocationAllowance()
         refreshTemporaryRouteTrackingStateIfNeeded()
+        updateMovementWatcher()
 
         if shouldSkipLiveTracking {
             if status == .authorizedWhenInUse && shouldChainToAlwaysAfterWhenInUse {
@@ -1856,19 +2009,27 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
 
         let shouldUseHighAccuracy = isTemporaryRouteTrackingActive
         if shouldUseHighAccuracy {
-            manager.stopMonitoringSignificantLocationChanges()
-            isSignificantChangeMonitoringActive = false
+            // Significant changes stay on: they relaunch Moves if iOS ends it during a session.
             isLowPowerLocationUpdating = false
+            if backgroundActivitySession == nil {
+                backgroundActivitySession = CLBackgroundActivitySession()
+            }
+            manager.activityType = .otherNavigation
             manager.desiredAccuracy = Self.highAccuracyDesiredAccuracy
-            manager.distanceFilter = Self.highAccuracyDistanceFilter
+            manager.distanceFilter = kCLDistanceFilterNone
             manager.pausesLocationUpdatesAutomatically = false
             manager.showsBackgroundLocationIndicator = authorizationStatus == .authorizedAlways
 
             if !isHighAccuracyMonitoring {
+                // Passive updates may be paused, and only a fresh start ends a pause.
+                manager.stopUpdatingLocation()
                 manager.startUpdatingLocation()
                 isHighAccuracyMonitoring = true
             }
         } else {
+            backgroundActivitySession?.invalidate()
+            backgroundActivitySession = nil
+            manager.activityType = .fitness
             if isBackgroundLocationListeningEnabled {
                 startLowPowerMonitoringIfNeeded()
             } else {
@@ -2323,11 +2484,35 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
         }
     }
 
+    func locationManagerDidPauseLocationUpdates(_ manager: CLLocationManager) {
+        guard manager !== oneShotManager else { return }
+        // iOS never resumes on its own. The next significant change starts updates again.
+        manager.stopUpdatingLocation()
+        isLowPowerLocationUpdating = false
+        isHighAccuracyMonitoring = false
+    }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard !locations.isEmpty else { return }
         let isOneShotCallback = manager === oneShotManager
 
         refreshTemporaryRouteTrackingStateIfNeeded()
+
+        var locations = locations
+        if !isOneShotCallback {
+            if let latest = locations.last, RouteTrackingFixRules.indicatesDriving(latest) {
+                startRouteTrackingForSustainedMovement()
+            }
+            if isBackgroundLocationListeningEnabled, isAuthorizedForTracking,
+               !isLowPowerLocationUpdating, !isHighAccuracyMonitoring {
+                applyTrackingConfiguration()
+            }
+            if isTemporaryRouteTrackingActive {
+                locations = RouteTrackingFixRules.thinned(locations, after: lastRouteTrackingLocation)
+                guard let last = locations.last else { return }
+                lastRouteTrackingLocation = last
+            }
+        }
 
         lastCaptureAt = .now
         #if os(iOS)

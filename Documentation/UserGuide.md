@@ -95,6 +95,22 @@ destination. A stay close to a major airport from Moves' built-in list suggests
 the airport name. A stay there that has no name is titled with the airport
 instead of its coordinates.
 
+## Automatic route tracking
+
+Settings > Tracking > Route Tracking > Start when I start moving (on by
+default) starts a 30-minute Real Route Tracking session after about 30 seconds
+of walking, running, cycling or driving, or as soon as a location update shows
+that you are driving. The session continues while the trip lasts. It is best
+effort: iOS decides when Moves may run, so the first minutes of a trip can be
+missing, and the session uses more battery. If you turn a session off, Moves
+waits 30 minutes before it starts another one by itself. The battery and Low
+Power Mode safeguards still apply. Turn the option off to start route tracking
+only by hand.
+
+Toolbar > Show Raw Location Fixes (More menu on iPhone) draws each location fix
+iOS delivered as an unconnected dot on the map, which helps explain why a walk
+or stay looks the way it does. It mirrors Settings > Route display.
+
 ## Time zones, guesses and detection
 
 Settings > Tracking > Check railway tracks automatically (off by default)

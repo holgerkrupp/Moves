@@ -328,9 +328,8 @@ enum TimelineRouteGeometryPreparer {
                       anchors.count > 1 {
                 coordinates = anchors.map(\.coordinate)
             } else {
-                let routeSamples = input.samples.filter { $0.source.isRouteTrack }
-                let selectedSamples = routeSamples.isEmpty ? input.samples : routeSamples
-                let orderedSamples = selectedSamples
+                let orderedSamples = RouteDisplaySamples
+                    .preferred(input.samples, source: \.source, timestamp: \.timestamp)
                     .sorted {
                         if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
                         return $0.dedupeKey < $1.dedupeKey

@@ -143,7 +143,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 .init("Real Route Tracking", bullets: [
                     "Start a route-tracking session from the Tracking controls when you need a detailed path for a trip.",
                     "The session records more frequent GPS locations and uses more battery. It is time-limited; use the status shown in Moves, Live Activity, or Watch when available to check whether it is active.",
-                    "Optionally, \"Start when I start moving\" (Settings → Tracking → Route Tracking, on by default) starts a 30-minute session automatically after about 30 seconds of walking, running or cycling. It is best effort, because iOS only delivers motion updates while Moves is running, and it can be turned off.",
+                    "Optionally, \"Start when I start moving\" (Settings → Tracking → Route Tracking, on by default) starts a 30-minute session automatically after about 30 seconds of walking, running, cycling or driving, or as soon as a location update shows that you are driving. It continues while the trip lasts. It is best effort, because iOS decides when Moves may run, so the first minutes can be missing. After you turn a session off, Moves waits 30 minutes before starting another by itself.",
                     "To inspect what iOS actually delivered, choose Show Raw Location Fixes from the toolbar (More menu on iPhone). Each fix appears as an unconnected dot on the map; it is the same as Settings → Route display → Raw OS Location Fixes.",
                     "Stop tracking when the trip ends. The saved route retains its recorded GPS geometry."
                 ]),
