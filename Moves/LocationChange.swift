@@ -389,12 +389,13 @@ struct MapKitTerrestrialRouteProbe: TerrestrialRouteFeasibilityProber, Sendable 
 @MainActor
 protocol TimelineAssembler {
     func ingestVisit(_ visit: CLVisit) async
-    func ingestLocations(_ locations: [CLLocation], source: LocationSampleSource) async
+    func ingestLocations(_ locations: [CLLocation], source: LocationSampleSource)
     func fillVisitGaps(onDayWithKey dayKey: String) async -> Int
     func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int
     var reconstructionDiagnostics: String { get }
     var reconstructionHasProvisionalModes: Bool { get }
     func flushPendingChanges()
+    func finishRouteTracking(from start: Date?, through end: Date) async
 }
 
 @MainActor
@@ -654,6 +655,7 @@ final class CoreMotionTransportClassifier: MotionClassifier {
 final class DefaultTimelineAssembler: TimelineAssembler {
     private static let liveSampleSaveBatchSize = 128
     private static let liveSampleSaveDebounce: Duration = .seconds(2)
+    private static let maximumRouteSaveDelay: Duration = .seconds(15)
 
     private let repository: TimelineRepository
     private let motionClassifier: MotionClassifier
@@ -666,12 +668,24 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private(set) var reconstructionHasProvisionalModes = false
     private var pendingLiveSampleCount = 0
     private var pendingLiveDayKeys = Set<String>()
-    private var pendingLiveSamples: [LocationSample] = []
-    private var pendingLiveSampleWindow: DateInterval?
+    private var unsavedOrdinaryDayKeys = Set<String>()
+    private var unsavedRouteDayKeys = Set<String>()
     private var pendingLiveSampleSaveTask: Task<Void, Never>?
-    private var pendingSampleReconciliationTask: Task<Void, Never>?
-    private var pendingSampleReconciliationSamples: [LocationSample] = []
-    private var lastSampleReconciliationAt: Date?
+    private var routeSaveDeadline: ContinuousClock.Instant?
+    private let reconciliationClock = ContinuousClock()
+    private let routeReconciliationInterval: Duration
+    private var reconciliationTask: Task<Void, Never>?
+    private var scheduledReconciliationAt: ContinuousClock.Instant?
+    private var lastOrdinaryReconciliationAt: ContinuousClock.Instant?
+    private var ordinaryReconciliationAt: ContinuousClock.Instant?
+    private var routeReconciliationAt: ContinuousClock.Instant?
+    private var ordinaryDayKeys = Set<String>()
+    private var routeDayKeys = Set<String>()
+    private var routeSessionDayKeys = Set<String>()
+    private var finalRouteDayKeys = Set<String>()
+    private var finalRouteWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isReconstructing = false
+    private var reconstructionWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastMotionArchiveAt: Date?
 
     init(
@@ -680,6 +694,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         placeNameResolver: PlaceNameResolver,
         routeMatchingScheduler: InferredMoveRouteMatchingScheduler? = nil,
         terrestrialRouteProber: TerrestrialRouteFeasibilityProber = MapKitTerrestrialRouteProbe(),
+        routeReconciliationInterval: Duration = .seconds(120),
         automaticallyFillsVisitGaps: @escaping () -> Bool = {
             VisitGapFillingSettings.isEnabled()
         }
@@ -691,9 +706,10 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         self.terrestrialRouteProber = terrestrialRouteProber
         self.sampleReconciliation = LocationSampleReconciliation()
         self.automaticallyFillsVisitGaps = automaticallyFillsVisitGaps
+        self.routeReconciliationInterval = routeReconciliationInterval
     }
 
-    func ingestLocations(_ locations: [CLLocation], source: LocationSampleSource) async {
+    func ingestLocations(_ locations: [CLLocation], source: LocationSampleSource) {
         guard !locations.isEmpty else { return }
 
         do {
@@ -712,25 +728,28 @@ final class DefaultTimelineAssembler: TimelineAssembler {
                 source: source,
                 saveImmediately: shouldPersistImmediately
             )
-            pendingLiveSamples.append(contentsOf: insertedSamples)
             pendingLiveSampleCount += locations.count
             pendingLiveDayKeys.formUnion(
                 locations.map { DayTimeline.makeDayKey(for: $0.timestamp) }
             )
-            let timestamps = locations.map(\.timestamp)
-            if let first = timestamps.min(), let last = timestamps.max() {
-                let interval = DateInterval(start: first, end: last)
-                if let existing = pendingLiveSampleWindow {
-                    pendingLiveSampleWindow = DateInterval(
-                        start: min(existing.start, interval.start),
-                        end: max(existing.end, interval.end)
-                    )
-                } else {
-                    pendingLiveSampleWindow = interval
+            for sample in insertedSamples {
+                let dayKey = sample.dayTimeline?.dayKey ?? DayTimeline.makeDayKey(for: sample.timestamp)
+                switch sample.source {
+                case .routeTracking where source == .routeTracking:
+                    unsavedRouteDayKeys.insert(dayKey)
+                case .routeTracking, .watchRouteTracking, .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture:
+                    break
+                default:
+                    unsavedOrdinaryDayKeys.insert(dayKey)
                 }
             }
 
-            if shouldPersistImmediately || pendingLiveSampleCount >= Self.liveSampleSaveBatchSize {
+            let now = reconciliationClock.now
+            if !unsavedRouteDayKeys.isEmpty, routeSaveDeadline == nil {
+                routeSaveDeadline = now.advanced(by: Self.maximumRouteSaveDelay)
+            }
+            if shouldPersistImmediately || pendingLiveSampleCount >= Self.liveSampleSaveBatchSize
+                || routeSaveDeadline.map({ $0 <= now }) == true {
                 try flushPendingLiveSamples()
             } else {
                 schedulePendingLiveSampleSave()
@@ -804,6 +823,21 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     }
 
     func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int {
+        // A capture or manual rebuild may arrive while Core Motion is suspended
+        // in another replay. Take the next snapshot only after that replay saves.
+        if isReconstructing {
+            await withCheckedContinuation { reconstructionWaiters.append($0) }
+        } else {
+            isReconstructing = true
+        }
+        defer {
+            if reconstructionWaiters.isEmpty {
+                isReconstructing = false
+            } else {
+                reconstructionWaiters.removeFirst().resume()
+            }
+        }
+        try Task.checkCancellation()
         try flushPendingLiveSamples()
         let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
         let windows = await sampleReconciliation.reconstruct(
@@ -995,9 +1029,13 @@ final class DefaultTimelineAssembler: TimelineAssembler {
 
     private func schedulePendingLiveSampleSave() {
         pendingLiveSampleSaveTask?.cancel()
-        pendingLiveSampleSaveTask = Task { @MainActor [weak self] in
+        // A steady stream of route fixes must reach disk even if the normal
+        // debounce never sees a quiet moment.
+        let quietDeadline = reconciliationClock.now.advanced(by: Self.liveSampleSaveDebounce)
+        let deadline = min(quietDeadline, routeSaveDeadline ?? quietDeadline)
+        pendingLiveSampleSaveTask = Task { @MainActor [weak self, reconciliationClock] in
             do {
-                try await Task.sleep(for: Self.liveSampleSaveDebounce)
+                try await reconciliationClock.sleep(until: deadline)
             } catch {
                 return
             }
@@ -1018,58 +1056,105 @@ final class DefaultTimelineAssembler: TimelineAssembler {
 
         try repository.saveIfNeeded()
         let changedDayKeys = pendingLiveDayKeys.sorted()
-        let reconciliationSamples = pendingLiveSamples
+        let now = reconciliationClock.now
+        if !unsavedOrdinaryDayKeys.isEmpty {
+            ordinaryDayKeys.formUnion(unsavedOrdinaryDayKeys)
+            ordinaryReconciliationAt = ordinaryReconciliationAt ?? max(
+                now.advanced(by: .seconds(2)),
+                lastOrdinaryReconciliationAt?.advanced(by: .seconds(30)) ?? now
+            )
+        }
+        if !unsavedRouteDayKeys.isEmpty {
+            routeSessionDayKeys.formUnion(unsavedRouteDayKeys)
+            if automaticallyFillsVisitGaps() {
+                routeDayKeys.formUnion(unsavedRouteDayKeys)
+                routeReconciliationAt = routeReconciliationAt ?? now.advanced(by: routeReconciliationInterval)
+            }
+        }
         for dayKey in changedDayKeys {
             ExplorationIncrementalHooks.enqueueLiveDay(dayKey)
         }
         pendingLiveSampleCount = 0
+        routeSaveDeadline = nil
         pendingLiveDayKeys.removeAll(keepingCapacity: true)
-        pendingLiveSampleWindow = nil
-        pendingLiveSamples.removeAll(keepingCapacity: true)
+        unsavedOrdinaryDayKeys.removeAll(keepingCapacity: true)
+        unsavedRouteDayKeys.removeAll(keepingCapacity: true)
         NotificationCenter.default.post(
             name: .movesLocationSamplesDidChange,
             object: nil,
             userInfo: ["dayKeys": changedDayKeys]
         )
-        if !reconciliationSamples.isEmpty {
-            scheduleSampleReconciliation(for: reconciliationSamples)
-        }
+        scheduleSampleReconciliation()
     }
 
-    private func scheduleSampleReconciliation(for samples: [LocationSample]) {
-        // Precise recording and imports already own their route; do not replay
-        // an entire day for every high-frequency location callback.
-        pendingSampleReconciliationSamples.append(contentsOf: samples.filter {
-            switch $0.source {
-            case .routeTracking, .watchRouteTracking, .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture:
-                return false
-            default: return true
-            }
-        })
-        guard !pendingSampleReconciliationSamples.isEmpty, pendingSampleReconciliationTask == nil else { return }
-        let elapsed = lastSampleReconciliationAt.map { Date.now.timeIntervalSince($0) } ?? 30
-        let delay = max(2, 30 - elapsed)
-        pendingSampleReconciliationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard let self, !Task.isCancelled else { return }
-            let samples = self.pendingSampleReconciliationSamples
-            self.pendingSampleReconciliationSamples.removeAll(keepingCapacity: true)
-            self.lastSampleReconciliationAt = .now
-            await self.reconcileRecentSamples(samples)
-            self.pendingSampleReconciliationTask = nil
-            if !self.pendingSampleReconciliationSamples.isEmpty {
-                self.scheduleSampleReconciliation(for: [])
-            }
-        }
-    }
-
-    /// One coalesced replay per affected day, using the same contract as explicit
-    /// recovery and visit updates. Raw fixes are already saved before inference.
-    private func reconcileRecentSamples(_ triggerSamples: [LocationSample]) async {
-        await archiveRecentMotion()
+    func finishRouteTracking(from start: Date?, through end: Date) async {
+        flushPendingChanges()
+        var dayKeys = routeSessionDayKeys
+        routeSessionDayKeys.removeAll(keepingCapacity: true)
         guard automaticallyFillsVisitGaps() else { return }
-        for dayKey in Set(triggerSamples.map { DayTimeline.makeDayKey(for: $0.timestamp) }).sorted() {
-            guard !Task.isCancelled else { return }
+
+        // Include days from a session restored after launch, as well as the
+        // actual stored day keys (which can differ after a time-zone change).
+        let calendar = Calendar.current
+        var day = calendar.startOfDay(for: min(start ?? end, end))
+        while day <= end {
+            dayKeys.insert(DayTimeline.makeDayKey(for: day))
+            guard let nextDay = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = nextDay
+        }
+        await withCheckedContinuation { continuation in
+            finalRouteDayKeys.formUnion(dayKeys)
+            finalRouteWaiters.append(continuation)
+            scheduleSampleReconciliation()
+        }
+    }
+
+    private func scheduleSampleReconciliation() {
+        // A running replay owns its snapshot. Requests received while it
+        // awaits motion data stay queued for a subsequent pass.
+        if reconciliationTask != nil, scheduledReconciliationAt == nil { return }
+        let deadline = finalRouteDayKeys.isEmpty
+            ? [ordinaryReconciliationAt, routeReconciliationAt].compactMap { $0 }.min()
+            : reconciliationClock.now
+        guard let deadline else { return }
+        if let scheduledReconciliationAt, scheduledReconciliationAt <= deadline { return }
+
+        reconciliationTask?.cancel()
+        scheduledReconciliationAt = deadline
+        reconciliationTask = Task { @MainActor [weak self, reconciliationClock] in
+            try? await reconciliationClock.sleep(until: deadline)
+            guard let self, !Task.isCancelled else { return }
+            self.scheduledReconciliationAt = nil
+            await self.reconcilePendingDays()
+            self.reconciliationTask = nil
+            self.scheduleSampleReconciliation()
+        }
+    }
+
+    private func reconcilePendingDays() async {
+        let now = reconciliationClock.now
+        let finalWaiters = finalRouteWaiters
+        var days = finalRouteDayKeys
+        finalRouteWaiters.removeAll(keepingCapacity: true)
+        finalRouteDayKeys.removeAll(keepingCapacity: true)
+        defer { for waiter in finalWaiters { waiter.resume() } }
+
+        if let ordinaryReconciliationAt, ordinaryReconciliationAt <= now {
+            days.formUnion(ordinaryDayKeys)
+        }
+        if let routeReconciliationAt, routeReconciliationAt <= now {
+            days.formUnion(routeDayKeys)
+        }
+        let includesOrdinaryCapture = !ordinaryDayKeys.isDisjoint(with: days)
+        ordinaryDayKeys.subtract(days)
+        routeDayKeys.subtract(days)
+        if includesOrdinaryCapture { lastOrdinaryReconciliationAt = now }
+        if ordinaryDayKeys.isEmpty { ordinaryReconciliationAt = nil }
+        if routeDayKeys.isEmpty { routeReconciliationAt = nil }
+
+        if includesOrdinaryCapture { await archiveRecentMotion() }
+        for dayKey in days.sorted() {
+            guard automaticallyFillsVisitGaps() else { return }
             do { _ = try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false) }
             catch { print("Recent journey reconstruction deferred: \(error.localizedDescription)") }
         }
@@ -1871,9 +1956,11 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         guard !shouldSkipLiveTracking else { return }
         guard temporaryRouteTrackingEndsAt != nil else { return }
 
+        let startedAt = temporaryRouteTrackingStartedAt
+        let stoppedAt = Date.now
         lastRouteTrackingStopReason = "Stopped by user"
         userDefaults.set(
-            Date.now.addingTimeInterval(30 * 60),
+            stoppedAt.addingTimeInterval(30 * 60),
             forKey: TemporaryRouteTrackingStorageKey.automaticStartBlockedUntil
         )
 
@@ -1883,18 +1970,15 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         persistTemporaryRouteTrackingState()
         notifyTemporaryRouteTrackingStoppedImmediatelyIfNeeded()
         applyTrackingConfiguration()
-        buildTripsFromFinishedRouteTracking()
+        buildTripsFromFinishedRouteTracking(from: startedAt, through: stoppedAt)
         Task {
             await routeTrackingLiveActivity.end()
         }
     }
 
-    /// Tracking fixes alone never trigger a rebuild, so the trip would otherwise stay
-    /// missing until the next visit or significant change.
-    private func buildTripsFromFinishedRouteTracking() {
-        guard VisitGapFillingSettings.isEnabled(userDefaults: userDefaults) else { return }
+    private func buildTripsFromFinishedRouteTracking(from start: Date?, through end: Date) {
         enqueueCapturePersistence(flushWhenFinished: true) { [weak self] in
-            _ = await self?.assembler.fillVisitGaps(onDayWithKey: DayTimeline.makeDayKey(for: .now))
+            await self?.assembler.finishRouteTracking(from: start, through: end)
         }
     }
 
@@ -2228,8 +2312,13 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             return
         }
 
+        let startedAt = temporaryRouteTrackingStartedAt
+        temporaryRouteTrackingStartedAt = nil
         temporaryRouteTrackingEndsAt = nil
         persistTemporaryRouteTrackingState()
+        if !shouldSkipLiveTracking {
+            buildTripsFromFinishedRouteTracking(from: startedAt, through: storedEndsAt)
+        }
     }
 
     private func scheduleTemporaryRouteTrackingExpiryTask() {
@@ -2293,6 +2382,8 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     }
 
     private func expireTemporaryRouteTracking(notifyImmediately: Bool) {
+        let startedAt = temporaryRouteTrackingStartedAt
+        let stoppedAt = min(temporaryRouteTrackingEndsAt ?? .now, .now)
         if ProcessInfo.processInfo.isLowPowerModeEnabled && temporaryRouteTrackingStopsInLowPowerMode {
             lastRouteTrackingStopReason = "Low Power Mode rule"
         } else if temporaryRouteTrackingStopsAtFiftyPercentBattery && batteryThresholdIsMet {
@@ -2308,7 +2399,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             notifyTemporaryRouteTrackingStoppedImmediatelyIfNeeded()
         }
         applyTrackingConfiguration()
-        buildTripsFromFinishedRouteTracking()
+        buildTripsFromFinishedRouteTracking(from: startedAt, through: stoppedAt)
         Task {
             await routeTrackingLiveActivity.end()
         }
@@ -2492,7 +2583,7 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
 
         enqueueCapturePersistence(flushWhenFinished: shouldFlushCapturePromptly) { [weak self] in
             guard let self else { return }
-            await self.assembler.ingestLocations([visitLocation], source: .visit)
+            self.assembler.ingestLocations([visitLocation], source: .visit)
             await self.assembler.ingestVisit(visit)
         }
     }
@@ -2588,15 +2679,16 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
             }
         }
 
-        enqueueCapturePersistence(flushWhenFinished: shouldFlushCapturePromptly) { [weak self] in
-            guard let self else { return }
-            if source == .routeTracking {
-                await self.routeTrackingLiveActivity.record(
-                    locations,
-                    endsAt: self.temporaryRouteTrackingEndsAt
-                )
+        if source == .routeTracking {
+            // Queue the fixes before any Live Activity suspension or stop task.
+            assembler.ingestLocations(capturedLocations, source: source)
+            if shouldFlushCapturePromptly { assembler.flushPendingChanges() }
+            let endsAt = temporaryRouteTrackingEndsAt
+            Task { await routeTrackingLiveActivity.record(capturedLocations, endsAt: endsAt) }
+        } else {
+            enqueueCapturePersistence(flushWhenFinished: shouldFlushCapturePromptly) { [weak self] in
+                self?.assembler.ingestLocations(capturedLocations, source: source)
             }
-            await self.assembler.ingestLocations(capturedLocations, source: source)
         }
     }
 

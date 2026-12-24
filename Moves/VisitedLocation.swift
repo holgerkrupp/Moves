@@ -3443,7 +3443,17 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
             )
             boundaryQuery.fetchLimit = 1
-            if let sample = try modelContext.fetch(boundaryQuery).first { samples.insert(sample, at: 0) }
+            guard let sample = try modelContext.fetch(boundaryQuery).first else { continue }
+            if sample.source == .routeTracking, let owner = sample.moveSegment,
+               owner.endDate < start, owner.transportMode != .plane,
+               samples.lazy.filter({ $0.deviceIdentifier == device && $0.source == .routeTracking })
+                .prefix(2).count == 2 {
+                // Today's recording can start at its own first fix. Carrying
+                // yesterday's owned fix into the window would make the
+                // ownership checks reject the entire continuation.
+                continue
+            }
+            samples.insert(sample, at: 0)
         }
         let lower = samples.map(\.timestamp).min() ?? start
         let visitsQuery = FetchDescriptor<VisitPlace>(

@@ -5,9 +5,14 @@
 Replay synthetic fixtures; use a signed device for background recording, motion permission, sync and watch; redact route coordinates in QA reports.
 
 - Discover schemes with `xcodebuild -list -project 'Moves.xcodeproj'` on macOS, then build/test the actual affected scheme and destination. Treat a generic compile as different from a device test.
-- Checked-in schemes: [Moves Mac](../Moves.xcodeproj/xcshareddata/xcschemes/Moves%20Mac.xcscheme), [Moves Watch App](../Moves.xcodeproj/xcshareddata/xcschemes/Moves%20Watch%20App.xcscheme), [Moves Widgets](../Moves.xcodeproj/xcshareddata/xcschemes/Moves%20Widgets.xcscheme), [Moves](../Moves.xcodeproj/xcshareddata/xcschemes/Moves.xcscheme).
+- Build the [Moves scheme](../Moves.xcodeproj/xcshareddata/xcschemes/Moves.xcscheme) for both iOS and macOS. The checked-in `Moves Mac` scheme references a target ID absent from the current project. Separate schemes cover [Moves Watch App](../Moves.xcodeproj/xcshareddata/xcschemes/Moves%20Watch%20App.xcscheme) and [Moves Widgets](../Moves.xcodeproj/xcshareddata/xcschemes/Moves%20Widgets.xcscheme).
 - Repository workflows: [cloudkit-schema-preflight.yml](../.github/workflows/cloudkit-schema-preflight.yml).
 
 ## Record results
 
 For app or host changes, record the commit, toolchain, scheme/configuration, OS/device, the path tested and whether it passed. Test a representative permission/denial or offline path when the change crosses that boundary. Consider compact width, resizing, VoiceOver, keyboard and localization as appropriate to the surface. Mark simulator-only, unsigned and synthetic checks separately; do not report real hardware, paid transactions or production services as verified unless tested.
+
+## Background recording on iPhone
+
+- During an active drive, confirm the timeline updates as fixes arrive. Check manual stop and scheduled expiry, including an overnight session and a run with automatic gap filling off.
+- Record signed-device results in [#199](https://github.com/holgerkrupp/Moves/issues/199).

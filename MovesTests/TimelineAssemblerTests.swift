@@ -823,7 +823,7 @@ final class TimelineAssemblerTests: XCTestCase {
             arrivalDate: start,
             departureDate: departure
         ))
-        await assembler.ingestLocations([
+        assembler.ingestLocations([
             makeLocation(
                 latitude: 53.5660,
                 longitude: 10.0020,
@@ -999,7 +999,7 @@ final class TimelineAssemblerTests: XCTestCase {
             arrivalDate: homeArrival,
             departureDate: .distantFuture
         ))
-        await assembler.ingestLocations([
+        assembler.ingestLocations([
             makeLocation(
                 latitude: 53.4705,
                 longitude: 9.6980,
@@ -1192,11 +1192,11 @@ final class TimelineAssemblerTests: XCTestCase {
             makeLocation(latitude: 52.5 + seconds * 20 / 111_195, longitude: 13.4, speed: 20,
                          timestamp: start.addingTimeInterval(seconds))
         }
-        await assembler.ingestLocations([fix(0)], source: .significantChange)
-        await assembler.ingestLocations([fix(120)], source: .significantChange)
-        await assembler.ingestLocations(stride(from: 121, through: 300, by: 1).map { fix($0) }, source: .routeTracking)
+        assembler.ingestLocations([fix(0)], source: .significantChange)
+        assembler.ingestLocations([fix(120)], source: .significantChange)
+        assembler.ingestLocations(stride(from: 121, through: 300, by: 1).map { fix($0) }, source: .routeTracking)
         _ = try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
-        await assembler.ingestLocations(stride(from: 301, through: 900, by: 1).map { fix($0) }, source: .routeTracking)
+        assembler.ingestLocations(stride(from: 301, through: 900, by: 1).map { fix($0) }, source: .routeTracking)
         _ = try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
 
         let moves = try ModelContext(container).fetch(FetchDescriptor<MoveSegment>())
@@ -1219,7 +1219,7 @@ final class TimelineAssemblerTests: XCTestCase {
         let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
         let assembler = DefaultTimelineAssembler(
             repository: repository, motionClassifier: StubMotionClassifier(),
-            placeNameResolver: StubPlaceNameResolver(),
+            placeNameResolver: StubPlaceNameResolver(), routeReconciliationInterval: .milliseconds(20),
             automaticallyFillsVisitGaps: { true }
         )
         let start = Date(timeIntervalSince1970: 1_710_072_000)
@@ -1231,8 +1231,8 @@ final class TimelineAssemblerTests: XCTestCase {
         }
         let trailingFix = makeLocation(latitude: 52.5 + 1_805 / 111_195, longitude: 13.4,
                                        speed: 0, timestamp: end.addingTimeInterval(120))
-        await assembler.ingestLocations(drive, source: .routeTracking)
-        await assembler.ingestLocations([trailingFix], source: .significantChange)
+        assembler.ingestLocations(drive, source: .routeTracking)
+        assembler.ingestLocations([trailingFix], source: .significantChange)
 
         let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
         let windows = JourneyEvidenceSegmentation.windows(samples: evidence.samples.map(TimelineSampleSnapshot.init))
@@ -1242,8 +1242,9 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertGreaterThan(trailingFix.timestamp, window.endDate)
         let originals = Dictionary(uniqueKeysWithValues: evidence.samples.map { ($0.dedupeKey, $0.timestamp) })
 
-        let firstPass = await assembler.fillVisitGaps(onDayWithKey: dayKey)
-        XCTAssertEqual(firstPass, 1)
+        try await waitUntil("the automatic reconstruction saves the drive") {
+            try context.fetchCount(FetchDescriptor<MoveSegment>()) == 1
+        }
         let originalMove = try XCTUnwrap(context.fetch(FetchDescriptor<MoveSegment>()).first)
         let secondPass = await assembler.fillVisitGaps(onDayWithKey: dayKey)
         XCTAssertEqual(secondPass, 0)
@@ -1257,6 +1258,84 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(saved.count, drive.count + 1)
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: saved.map { ($0.dedupeKey, $0.timestamp) }), originals)
         XCTAssertTrue(saved.allSatisfy { $0.dayTimeline?.dayKey == dayKey && $0.moveSegment?.id == originalMove.id })
+    }
+
+    func testRouteOnlyBatchesAutomaticallyCreateAndExtendOneDrive() async throws {
+        let container = try makeInMemoryContainer()
+        let assembler = DefaultTimelineAssembler(
+            repository: SwiftDataTimelineRepository(modelContainer: container),
+            motionClassifier: StubMotionClassifier(), placeNameResolver: StubPlaceNameResolver(),
+            routeReconciliationInterval: .milliseconds(100), automaticallyFillsVisitGaps: { true }
+        )
+        let start = Calendar.current.startOfDay(for: .now).addingTimeInterval(3_600)
+        func moves() throws -> [MoveSegment] { try ModelContext(container).fetch(FetchDescriptor<MoveSegment>()) }
+        for batch in [0...120, 130...300] {
+            assembler.ingestLocations(recordedDrive(from: start, seconds: batch), source: .routeTracking)
+            assembler.flushPendingChanges()
+        }
+        XCTAssertTrue(try moves().isEmpty)
+        try await waitUntil("first automatic route refresh") {
+            try moves().first?.endDate == start.addingTimeInterval(300)
+        }
+        let first = try XCTUnwrap(moves().first)
+        assembler.ingestLocations(recordedDrive(from: start, seconds: 310...600), source: .routeTracking)
+        assembler.flushPendingChanges()
+        try await waitUntil("automatic route extension") {
+            try moves().first?.endDate == start.addingTimeInterval(600)
+        }
+        XCTAssertEqual(try moves().map(\.id), [first.id])
+    }
+
+    func testFinalRouteRefreshFollowsInFlightReplayAndIncludesBothDays() async throws {
+        let container = try makeInMemoryContainer()
+        let motion = PausedRouteReplayClassifier()
+        let assembler = DefaultTimelineAssembler(
+            repository: SwiftDataTimelineRepository(modelContainer: container),
+            motionClassifier: motion, placeNameResolver: StubPlaceNameResolver(),
+            routeReconciliationInterval: .milliseconds(100), automaticallyFillsVisitGaps: { true }
+        )
+        let midnight = Calendar.current.startOfDay(for: .now)
+        let previous = midnight.addingTimeInterval(-600)
+        assembler.ingestLocations(recordedDrive(from: previous, seconds: 0...300), source: .routeTracking)
+        assembler.flushPendingChanges()
+        try await waitUntil("route refresh awaiting motion") { motion.isPaused }
+
+        assembler.ingestLocations(recordedDrive(from: previous, seconds: 310...900), source: .routeTracking)
+        let final = Task { await assembler.finishRouteTracking(from: previous, through: midnight.addingTimeInterval(300)) }
+        try await waitUntil("final fixes saved while motion is pending") {
+            try ModelContext(container).fetchCount(FetchDescriptor<LocationSample>()) == 91
+        }
+        motion.resume()
+        await final.value
+
+        let moves = try ModelContext(container).fetch(FetchDescriptor<MoveSegment>(sortBy: [SortDescriptor(\.startDate)]))
+        XCTAssertEqual(moves.map(\.endDate), [midnight.addingTimeInterval(-10), midnight.addingTimeInterval(300)])
+        XCTAssertEqual(moves.map { $0.dayTimeline?.dayKey }, [
+            DayTimeline.makeDayKey(for: previous), DayTimeline.makeDayKey(for: midnight),
+        ])
+    }
+
+    func testFinalRouteRefreshSavesFixesWithAutomaticGapFillingOff() async throws {
+        let container = try makeInMemoryContainer()
+        let assembler = DefaultTimelineAssembler(
+            repository: SwiftDataTimelineRepository(modelContainer: container),
+            motionClassifier: StubMotionClassifier(), placeNameResolver: StubPlaceNameResolver(),
+            automaticallyFillsVisitGaps: { false }
+        )
+        let start = Calendar.current.startOfDay(for: .now).addingTimeInterval(3_600)
+        let fixes = recordedDrive(from: start, seconds: 0...300)
+        assembler.ingestLocations(fixes, source: .routeTracking)
+        await assembler.finishRouteTracking(from: start, through: start.addingTimeInterval(300))
+        let context = ModelContext(container)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<LocationSample>()), fixes.count)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
+    }
+
+    private func recordedDrive(from start: Date, seconds: ClosedRange<Int>) -> [CLLocation] {
+        stride(from: seconds.lowerBound, through: seconds.upperBound, by: 10).map { second in
+            makeLocation(latitude: 52.5 + Double(second) * 20 / 111_195, longitude: 13.4, speed: 20,
+                         timestamp: start.addingTimeInterval(Double(second)))
+        }
     }
 
     func testDenseFixesWithoutMotionHistoryFormTwoDrivesAroundOneStop() throws {
@@ -4923,6 +5002,29 @@ final class TimelineAssemblerTests: XCTestCase {
 
         XCTFail("Timed out waiting for \(description).")
     }
+}
+
+@MainActor
+private final class PausedRouteReplayClassifier: MotionClassifier {
+    private var didPause = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    var isPaused: Bool { continuation != nil }
+
+    func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval] {
+        if !didPause {
+            didPause = true
+            await withCheckedContinuation { continuation = $0 }
+        }
+        return []
+    }
+
+    func resume() {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func classifyTransport(start: Date, end: Date, locations: [CLLocation]) async -> TransportMode { .automotive }
+    func stepCount(start: Date, end: Date) async -> Int? { nil }
 }
 
 private struct StubMotionClassifier: MotionClassifier {

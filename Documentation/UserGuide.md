@@ -107,6 +107,12 @@ waits 30 minutes before it starts another one by itself. The battery and Low
 Power Mode safeguards still apply. Turn the option off to start route tracking
 only by hand.
 
+With automatic gap filling enabled, the timeline can update about every two
+minutes as iPhone route fixes are saved. When you stop or the session expires,
+Moves refreshes the days recorded with the final saved fixes, including both
+days if recording crossed midnight. iOS may defer these updates in the
+background.
+
 Toolbar > Show Raw Location Fixes (More menu on iPhone) draws each location fix
 iOS delivered as an unconnected dot on the map, which helps explain why a walk
 or stay looks the way it does. It mirrors Settings > Route display.
