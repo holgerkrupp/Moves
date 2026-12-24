@@ -515,14 +515,15 @@ struct MoveMapDetailView: View {
             }
             .joined(separator: ",")
 
-        return "\(segment.id.uuidString)|\(segment.transportMode.rawValue)|\(start)|\(end)|\(sampleKey)"
+        return "\(segment.id.uuidString)|\(segment.transportMode.rawValue)|\(start)|\(end)|\(segment.isMotionOnlyRoundTrip)|\(sampleKey)"
     }
 
     init(segment: MoveSegment) {
         self.segment = segment
         let all = MoveRouteGeometry.rawCoordinates(for: segment)
         let signature = MoveRouteGeometry.cacheSignature(for: segment, fallback: all)
-        let initialRoute = segment.manualRouteCoordinates ?? segment.cachedRouteCoordinates(for: signature) ?? all
+        let cached = segment.isMotionOnlyRoundTrip ? nil : segment.cachedRouteCoordinates(for: signature)
+        let initialRoute = segment.manualRouteCoordinates ?? cached ?? all
 
         _camera = State(initialValue: .region(MapRegionFactory.region(for: initialRoute)))
         _routeCoordinates = State(initialValue: initialRoute)
@@ -866,7 +867,11 @@ struct MoveMapDetailView: View {
                         .foregroundStyle(activeRenderedRoute.tint)
                 }
                 HStack(spacing: 10) {
-                    Text(verbatim: "\(DurationFormatter.text(for: segment.timelineDuration))   \(Measurement(value: max(routeDistance(for: routeCoordinates), 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))")
+                    let distance = segment.isMotionOnlyRoundTrip ? segment.distanceMeters : routeDistance(for: routeCoordinates)
+                    let duration = DurationFormatter.text(for: segment.timelineDuration)
+                    let distanceText = Measurement(value: max(distance, 0), unit: UnitLength.meters)
+                        .formatted(.measurement(width: .abbreviated, usage: .road))
+                    Text(verbatim: segment.isMotionOnlyRoundTrip && distance <= 0 ? duration : "\(duration)   \(distanceText)")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.primary.opacity(0.75))
 
@@ -1061,6 +1066,7 @@ struct MoveMapDetailView: View {
     }
 
     private var moveRouteTitle: String {
+        if segment.isMotionOnlyRoundTrip { return String(localized: "From motion data, no GPS route") }
         let start = segment.startPlace?.displayTitle ?? "Unknown start"
         let end = segment.endPlace?.displayTitle ?? "Unknown destination"
         return "\(start) to \(end)"
@@ -1325,7 +1331,9 @@ struct MoveMapDetailView: View {
         segment.clearCachedRouteCoordinates()
         segment.clearManualRouteCoordinates()
         routeCoordinates = MoveRouteGeometry.rawCoordinates(for: segment)
-        segment.distanceMeters = routeDistance(for: routeCoordinates)
+        if !segment.isMotionOnlyRoundTrip {
+            segment.distanceMeters = routeDistance(for: routeCoordinates)
+        }
         refreshMoveGPXShareFile()
         manualRouteWaypointCoordinates = isEditingManualRoute
             ? ManualRouteGeometry.waypoints(for: routeCoordinates, transportMode: newMode)
@@ -2100,7 +2108,8 @@ private struct MoveDetailsView: View {
     }
 
     private var averageSpeed: String? {
-        guard DurationFormatter.showsNonzeroMinutes(for: segment.timelineDuration) else {
+        guard DurationFormatter.showsNonzeroMinutes(for: segment.timelineDuration),
+              !segment.isMotionOnlyRoundTrip || segment.distanceMeters > 0 else {
             return nil
         }
         let kilometersPerHour = (segment.distanceMeters / segment.timelineDuration) * 3.6
@@ -2155,8 +2164,12 @@ private struct MoveDetailsView: View {
                         MoveDetailRow("Started", PlaceClock.text(segment.timelineStartDate, at: segment.startPlace ?? segment.endPlace, date: .complete, time: .complete))
                         MoveDetailRow("Finished", PlaceClock.text(segment.endDate, at: segment.endPlace ?? segment.startPlace, date: .complete, time: .complete))
                         MoveDetailRow("Duration", DurationFormatter.text(for: segment.timelineDuration))
-                        MoveDetailRow("Recorded distance", Measurement(value: max(segment.distanceMeters, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))
-                        MoveDetailRow("Displayed route", Measurement(value: max(renderedDistance, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))
+                        if !segment.isMotionOnlyRoundTrip || segment.distanceMeters > 0 {
+                            MoveDetailRow(segment.isMotionOnlyRoundTrip ? String(localized: "Pedometer distance") : "Recorded distance", Measurement(value: max(segment.distanceMeters, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))
+                        }
+                        if !segment.isMotionOnlyRoundTrip || !displayedRouteCoordinates.isEmpty {
+                            MoveDetailRow("Displayed route", Measurement(value: max(renderedDistance, 0), unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road)))
+                        }
                         if let averageSpeed {
                             MoveDetailRow("Average speed", averageSpeed)
                         }
@@ -2165,7 +2178,9 @@ private struct MoveDetailsView: View {
                     SettingsCard(title: "Capture") {
                         MoveDetailRow("Recorded samples", sortedSamples.count.formatted())
                         MoveDetailRow("Route coordinates", displayedRouteCoordinates.count.formatted())
-                        MoveDetailRow("Source", segment.usesHealthWorkoutRoute ? "Apple Health workout route" : segment.usesHighAccuracyRouteTracking ? "Route tracking" : "Location history")
+                        MoveDetailRow("Source", segment.isMotionOnlyRoundTrip ? String(localized: "From motion data, no GPS route")
+                            : segment.usesHealthWorkoutRoute ? "Apple Health workout route"
+                            : segment.usesHighAccuracyRouteTracking ? "Route tracking" : "Location history")
 
                         if !sourceSummary.isEmpty {
                             Divider()

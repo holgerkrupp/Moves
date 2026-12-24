@@ -3611,6 +3611,16 @@
         }
       }
     },
+    "From motion data, no GPS route" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus Bewegungsdaten, ohne GPS-Strecke"
+          }
+        }
+      }
+    },
     "Full Database" : {
       "localizations" : {
         "de" : {
@@ -6476,6 +6486,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Pause"
+          }
+        }
+      }
+    },
+    "Pedometer distance" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Distanz laut Schrittzähler"
           }
         }
       }

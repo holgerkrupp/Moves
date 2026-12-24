@@ -162,8 +162,9 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     /// Walking the phone's motion data saw but no location explains. Not a stored
     /// move, so it has no route and no details to open.
     var isMotionOnlyEpisode: Bool? = nil
+    var isMotionOnlyRoundTrip: Bool? = nil
 
-    var isMotionOnly: Bool { isMotionOnlyEpisode == true }
+    var isMotionOnly: Bool { isMotionOnlyEpisode == true || isMotionOnlyRoundTrip == true }
 
     var transportMode: TransportMode {
         TransportMode(rawValue: transportModeRawValue) ?? .unknown
@@ -232,6 +233,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         regularPlaceDefinitions: [RegularPlaceDefinitionDTO] = []
     ) {
         id = move.id
+        isMotionOnlyRoundTrip = move.isMotionOnlyRoundTrip ? true : nil
         deviceIdentifier = move.deviceIdentifier
         startDate = move.startDate
         endDate = move.endDate
@@ -265,7 +267,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         // manual route data must remain nil so map presentation can fall back to
         // cached or recorded geometry.
         manualRouteCoordinates = move.manualRouteCoordinates?.map(RouteCoordinateStoragePoint.init)
-        if includeRouteGeometry {
+        if includeRouteGeometry, !move.isMotionOnlyRoundTrip {
             let fallback = MoveRouteGeometry.rawCoordinates(
                 for: move,
                 samples: samples,
@@ -323,7 +325,9 @@ enum TimelineRouteGeometryPreparer {
         for input in inputs {
             try Task.checkCancellation()
             let coordinates: [CLLocationCoordinate2D]
-            if let imported = ImportedRoutePayloadCodec.decode(input.importedRouteData), imported.count > 1 {
+            if input.reconstructionAnchorsData == MoveSegment.motionOnlyReconstructionAnchors {
+                coordinates = []
+            } else if let imported = ImportedRoutePayloadCodec.decode(input.importedRouteData), imported.count > 1 {
                 coordinates = imported.map {
                     CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
                 }

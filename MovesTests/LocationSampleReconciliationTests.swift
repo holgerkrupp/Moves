@@ -764,6 +764,118 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(movements.last?.stepCount, 375)
     }
 
+    func testMotionOnlyWalkKeepsPedometerDistanceThroughMissingHistoryAndPresentation() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let repository = SwiftDataTimelineRepository(modelContext: context)
+        let device = DeviceIdentityStore.currentIdentifier
+        let dayStart = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_800_057_000))
+        let start = dayStart.addingTimeInterval(12 * 60 * 60)
+        let dayKey = DayTimeline.makeDayKey(for: start)
+        let end = start.addingTimeInterval(7_200)
+        let walkStart = start.addingTimeInterval(1_200)
+        let walkEnd = walkStart.addingTimeInterval(300)
+        let samples = try repository.appendSamples(from: [
+            OutAndBackFixture.location(meters: 0, speed: 0, at: start),
+            OutAndBackFixture.location(meters: 8, speed: 0, at: end)
+        ], source: .significantChange)
+        let service = LocationSampleReconciliation()
+        let motion = [
+            MotionActivityInterval(startDate: start, endDate: walkStart, mode: .stationary, confidence: 3),
+            MotionActivityInterval(startDate: walkStart, endDate: walkEnd, mode: .walking, confidence: 3),
+            MotionActivityInterval(startDate: walkEnd, endDate: end, mode: .stationary, confidence: 3)
+        ]
+        func windows(motion: [MotionActivityInterval], distance: Double?, localDevice: String = DeviceIdentityStore.currentIdentifier) async
+            -> [ReconstructedJourneyWindow] {
+            await service.reconstruct(
+                samples: samples, visits: [], motionClassifier: MotionOnlyRoundTripClassifier(motion: motion, distance: distance),
+                allowsRouteCorroboration: false,
+                motionArchive: { history, _, _ in
+                    MotionEvidence(byDevice: [device: history], localDeviceIdentifier: localDevice)
+                }
+            )
+        }
+        let unavailable = await windows(motion: motion, distance: nil)
+        let initial = try repository.reconcileJourney(windows: unavailable, onDayWithKey: dayKey, replacingExisting: false)
+        let move = try XCTUnwrap(initial.first)
+        XCTAssertTrue(move.isMotionOnlyRoundTrip)
+        XCTAssertEqual(move.startDate, walkStart)
+        XCTAssertEqual(move.endDate, walkEnd)
+        XCTAssertEqual(move.stepCount, 500)
+        XCTAssertEqual(move.distanceMeters, 0)
+
+        let worker = TimelineDayPresentationWorker(modelContainer: container)
+        let withoutDistance = try await worker.snapshot(dayStart: dayStart, dayKey: dayKey)
+        let noDistanceEntry = TimelineEntry.move(try XCTUnwrap(withoutDistance.moves.first))
+        XCTAssertTrue(noDistanceEntry.isDeletable)
+        XCTAssertEqual(noDistanceEntry.tertiaryText,
+                       "500 steps   \(String(localized: "From motion data, no GPS route"))")
+        XCTAssertFalse(noDistanceEntry.subtitleText.contains(MovesMeasurementFormatter.distance(meters: 0)))
+
+        let remote = await windows(motion: motion, distance: 350, localDevice: "different-device")
+        XCTAssertNil(remote.first(where: \.isMotionOnlyRoundTrip)?.pedometerDistanceMeters)
+        let measured = await windows(motion: motion, distance: 350)
+        let updated = try repository.reconcileJourney(windows: measured, onDayWithKey: dayKey, replacingExisting: false)
+        XCTAssertEqual(updated.map(\.id), [move.id], "A distance-only change must be saved")
+        XCTAssertEqual(move.distanceMeters, 350)
+
+        let noNewDistance = try repository.reconcileJourney(windows: unavailable, onDayWithKey: dayKey, replacingExisting: false)
+        XCTAssertTrue(noNewDistance.isEmpty)
+        let expired = await windows(motion: [], distance: nil)
+        _ = try repository.reconcileJourney(windows: expired, onDayWithKey: dayKey, replacingExisting: true)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<MoveSegment>()).map(\.id), [move.id])
+        XCTAssertEqual(move.distanceMeters, 350)
+        XCTAssertEqual(move.stepCount, 500)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<LocationSample>()), 2)
+        XCTAssertEqual(samples.map { $0.dayTimeline?.dayKey }, [dayKey, dayKey])
+        XCTAssertFalse(move.allowsRouteMatching)
+        let route = await RoadRouteMatcher.matchedCoordinates(for: move)
+        XCTAssertTrue(route.isEmpty)
+        XCTAssertEqual(move.distanceMeters, 350, "Opening the move must not recalculate its distance from GPS")
+        XCTAssertNil(TimelineExporter.makePayload(move: move, format: .gpx, fileStem: "motion-only"))
+        XCTAssertNil(TimelineExporter.makePayload(move: move, format: .geoJSON, fileStem: "motion-only"))
+        XCTAssertNotNil(TimelineExporter.makePayload(move: move, format: .rawFixesCSV, fileStem: "motion-only"))
+
+        let presented = try await worker.snapshot(dayStart: dayStart, dayKey: dayKey)
+        let stored = try XCTUnwrap(presented.moves.first)
+        XCTAssertEqual(presented.moves.count, 1)
+        XCTAssertEqual(stored.distanceMeters, 350)
+        XCTAssertTrue(stored.isMotionOnly)
+        XCTAssertNotEqual(stored.isMotionOnlyEpisode, true)
+        XCTAssertTrue(stored.displayedRouteCoordinates.isEmpty)
+        XCTAssertTrue(MotionOnlyWalks.candidates(
+            from: motion, excluding: [DateInterval(start: stored.startDate, end: stored.endDate)]
+        ).isEmpty)
+        let prepared = try await TimelineRouteGeometryPreparer.prepare(presented.routeGeometryInputs)
+        XCTAssertEqual(prepared.first?.rawCoordinates, [])
+    }
+
+    func testRecordedRoundTripKeepsIntermediateGPSCoordinatesAndDistance() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let repository = SwiftDataTimelineRepository(modelContext: context)
+        let start = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_800_057_000))
+            .addingTimeInterval(12 * 60 * 60)
+        let dayKey = DayTimeline.makeDayKey(for: start)
+        let samples = try repository.appendSamples(from: [0.0, 75, 150, 75, 0].enumerated().map {
+            OutAndBackFixture.location(meters: $0.element, speed: 1.3,
+                                       at: start.addingTimeInterval(Double($0.offset) * 60))
+        }, source: .routeTracking)
+        let motion = [MotionActivityInterval(startDate: start, endDate: start.addingTimeInterval(240),
+                                            mode: .walking, confidence: 3)]
+        let windows = await LocationSampleReconciliation().reconstruct(
+            samples: samples, visits: [], motionClassifier: MotionOnlyRoundTripClassifier(motion: motion, distance: 0),
+            allowsRouteCorroboration: false
+        )
+        let moves = try repository.reconcileJourney(windows: windows, onDayWithKey: dayKey, replacingExisting: false)
+        let move = try XCTUnwrap(moves.first)
+        XCTAssertEqual(moves.count, 1)
+        XCTAssertFalse(move.isMotionOnlyRoundTrip)
+        XCTAssertEqual(move.distanceMeters, 300, accuracy: 5)
+        XCTAssertEqual(MoveRouteGeometry.rawCoordinates(for: move).count, 5)
+        XCTAssertNotNil(TimelineExporter.makePayload(move: move, format: .gpx, fileStem: "recorded-loop"))
+    }
+
     private func resolveEvidence(
         _ intervals: [(TransportMode, TimeInterval, TimeInterval)], speed: Double, duration: TimeInterval
     ) -> TransportEvidenceResolver.Decision {
@@ -841,6 +953,21 @@ private struct SampleWalkingClassifier: MotionClassifier {
 
     func stepCount(start: Date, end: Date) async -> Int? {
         nil
+    }
+}
+
+private struct MotionOnlyRoundTripClassifier: MotionClassifier {
+    let motion: [MotionActivityInterval]
+    let distance: Double?
+
+    func classifyTransport(start: Date, end: Date, locations: [CLLocation]) async -> TransportMode { .walking }
+    func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval] { motion }
+    func stepCount(start: Date, end: Date) async -> Int? { 500 }
+
+    func pedometerStats(start: Date, end: Date) async -> (steps: Int?, distanceMeters: Double?) {
+        guard motion.contains(where: { $0.mode == .walking && $0.startDate == start && $0.endDate == end })
+        else { return (nil, nil) }
+        return (500, distance)
     }
 }
 

@@ -481,6 +481,8 @@ actor ExplorationPreparationSourceWorker {
             let end = min(route.count, offset + limit)
             points = route[min(offset, end)..<end].map(ExplorationCoordinate.init)
             next = end; complete = end == route.count
+        } else if move.isMotionOnlyRoundTrip {
+            points = []; next = 0; complete = true
         } else if let reader = importedReader, reader.count > 1 {
             let end = min(reader.count, offset + limit)
             points = try (offset..<end).map { try reader.coordinate(at: $0) }

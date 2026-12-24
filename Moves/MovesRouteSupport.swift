@@ -707,6 +707,7 @@ enum MoveRouteGeometry {
     private static let routeMatchingVersion = "route-v11-train-transit-only"
 
     static func rawCoordinates(for move: MoveSegment) -> [CLLocationCoordinate2D] {
+        guard !move.isMotionOnlyRoundTrip else { return [] }
         if let importedCoordinates = move.importedRouteCoordinates,
            importedCoordinates.count > 1 {
             return RouteCoordinateOps.dedupeSequentialCoordinates(
@@ -728,6 +729,7 @@ enum MoveRouteGeometry {
         samples: [LocationSample],
         usesHealthWorkoutRoute: Bool
     ) -> [CLLocationCoordinate2D] {
+        guard !move.isMotionOnlyRoundTrip else { return [] }
         // Dense imported tracks are stored as a compact payload on the move rather
         // than as LocationSample rows. Timeline snapshots use this overload to
         // avoid faulting the complete samples relationship, so keep that recorded
@@ -1965,6 +1967,7 @@ enum RoadRouteMatcher {
         for move: MoveSegment,
         persistResult: Bool = true
     ) async -> [CLLocationCoordinate2D] {
+        if move.isMotionOnlyRoundTrip { return move.manualRouteCoordinates ?? [] }
         let coordinates = await resolveDisplayedCoordinates(for: move, persistResult: persistResult)
         if persistResult {
             let displayedDistance = routeDistance(for: coordinates)

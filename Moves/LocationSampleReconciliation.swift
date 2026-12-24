@@ -23,6 +23,7 @@ struct ReconstructedJourneyWindow: Sendable {
     /// Travel that only Core Motion saw: both bracketing fixes are at the same
     /// place, so the window has no recorded geometry of its own.
     var isMotionOnlyRoundTrip = false
+    var pedometerDistanceMeters: Double? = nil
     /// How the mode was chosen. Diagnostics only; never persisted.
     var evidence: TransportEvidenceResolver.Decision? = nil
     /// The railway tracks were not compared with this leg, so an existing train
@@ -571,6 +572,17 @@ enum JourneyEvidenceSegmentation {
             }
             for (index, fixes) in added {
                 result[index].samples = (result[index].samples + fixes).sorted { $0.timestamp < $1.timestamp }
+                let window = result[index]
+                // A spaced-out observation can still show a real excursion.
+                if window.isMotionOnlyRoundTrip, let origin = window.routeSamples.first,
+                   fixes.contains(where: {
+                       $0.timestamp >= window.startDate && $0.timestamp <= window.endDate
+                           && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100
+                           && location(origin).distance(from: location($0))
+                               > max(25, origin.horizontalAccuracy + $0.horizontalAccuracy)
+                   }) {
+                    result[index].isMotionOnlyRoundTrip = false
+                }
             }
         }
         return result
@@ -1010,7 +1022,10 @@ enum JourneyEvidenceSegmentation {
                   let span = travelSpan(from: first.timestamp, to: last.timestamp, distance: 0, motion: motion),
                   span.start.timeIntervalSince(first.timestamp) >= minimumStayDuration,
                   last.timestamp.timeIntervalSince(span.end) >= minimumStayDuration else { return nil }
-            return (span.start, span.end, span.mode, true, false)
+            let running = span.mode == .walking
+                && activeTime(of: [.running], from: span.start, to: span.end, motion: motion)
+                    > activeTime(of: [.walking], from: span.start, to: span.end, motion: motion)
+            return (span.start, span.end, running ? .running : span.mode, true, false)
         }
         let departure = visits.compactMap { visit -> Date? in
             guard let departure = visit.departureDate,
@@ -1240,8 +1255,12 @@ final class LocationSampleReconciliation {
                 // The bracketing fixes are both at the origin; classifying them
                 // would only measure the stay. Core Motion already named the mode.
                 var roundTrip = window
-                if isLocal {
-                    roundTrip.stepCount = await motionClassifier.stepCount(start: window.startDate, end: window.endDate)
+                let isLocalRoundTrip = archived?.isLocal(device)
+                    ?? (device.isEmpty || device == DeviceIdentityStore.currentIdentifier)
+                if isLocalRoundTrip, window.transportMode == .walking || window.transportMode == .running {
+                    let stats = await motionClassifier.pedometerStats(start: window.startDate, end: window.endDate)
+                    roundTrip.stepCount = stats.steps
+                    roundTrip.pedometerDistanceMeters = stats.distanceMeters
                 }
                 result.append(roundTrip)
                 continue
@@ -1666,20 +1685,16 @@ enum MotionOnlyWalks {
               let window = snapshot.window else { return [] }
         let end = min(window.end, .now)
         guard end > window.start else { return [] }
-        let intervals = await CoreMotionTransportClassifier().activityIntervals(from: window.start, to: end)
+        let classifier = CoreMotionTransportClassifier()
+        let intervals = await classifier.activityIntervals(from: window.start, to: end)
         let covered = snapshot.moves.map { DateInterval(start: $0.startDate, end: max($0.endDate, $0.startDate)) }
             .map { DateInterval(start: $0.start.addingTimeInterval(-120), end: $0.end.addingTimeInterval(120)) }
-        let pedometer = CMPedometer()
         var result: [TimelineMoveSnapshot] = []
         for var episode in candidates(from: intervals, excluding: covered) {
-            if CMPedometer.isDistanceAvailable() {
-                let data: CMPedometerData? = await withCheckedContinuation { continuation in
-                    pedometer.queryPedometerData(from: episode.start, to: episode.end) { data, _ in
-                        continuation.resume(returning: data)
-                    }
-                }
-                episode.distanceMeters = data?.distance?.doubleValue
-                episode.stepCount = data?.numberOfSteps.intValue
+            if episode.mode == .walking || episode.mode == .running {
+                let stats = await classifier.pedometerStats(start: episode.start, end: episode.end)
+                episode.distanceMeters = stats.distanceMeters
+                episode.stepCount = stats.steps
             }
             guard isWorthShowing(episode) else { continue }
             result.append(TimelineMoveSnapshot(

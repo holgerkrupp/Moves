@@ -2339,6 +2339,7 @@ enum TimelineExporter {
         samples: [LocationSample],
         fileStem: String
     ) -> TimelineExportPayload? {
+        guard !move.isMotionOnlyRoundTrip else { return nil }
         let fixes = samples
             .filter { $0.source.isOSLocationFix && CLLocationCoordinate2DIsValid($0.coordinate) }
             .sorted {
@@ -2699,6 +2700,7 @@ enum TimelineExporter {
                 endDate: move.endDate
             )
         }
+        guard !move.isMotionOnlyRoundTrip else { return [] }
 
         if let importedPoints = ImportedRoutePayloadCodec.decode(move.importedRouteData),
            importedPoints.count > 1 {

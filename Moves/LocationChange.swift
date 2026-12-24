@@ -88,11 +88,16 @@ protocol MotionClassifier {
         timingConfidence: TransportTimingConfidence
     ) async -> MotionClassificationEvidence?
     func stepCount(start: Date, end: Date) async -> Int?
+    func pedometerStats(start: Date, end: Date) async -> (steps: Int?, distanceMeters: Double?)
     func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval]
 }
 
 extension MotionClassifier {
     func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval] { [] }
+
+    func pedometerStats(start: Date, end: Date) async -> (steps: Int?, distanceMeters: Double?) {
+        (await stepCount(start: start, end: end), nil)
+    }
 
     func classifyEvidence(
         start: Date,
@@ -632,17 +637,22 @@ final class CoreMotionTransportClassifier: MotionClassifier {
     }
 
     func stepCount(start: Date, end: Date) async -> Int? {
+        await pedometerStats(start: start, end: end).steps
+    }
+
+    func pedometerStats(start: Date, end: Date) async -> (steps: Int?, distanceMeters: Double?) {
         guard CMPedometer.isStepCountingAvailable(), end > start else {
-            return nil
+            return (nil, nil)
         }
 
         return await withCheckedContinuation { continuation in
             pedometer.queryPedometerData(from: start, to: end) { data, error in
-                guard error == nil else {
-                    continuation.resume(returning: nil)
+                guard error == nil, let data else {
+                    continuation.resume(returning: (nil, nil))
                     return
                 }
-                continuation.resume(returning: data?.numberOfSteps.intValue)
+                let distance = (data.distance?.doubleValue).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+                continuation.resume(returning: (data.numberOfSteps.intValue, distance))
             }
         }
     }

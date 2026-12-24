@@ -2496,6 +2496,9 @@ private struct MacDayWorkspace: View {
         duplicate.startPlace = move.startPlace
         duplicate.endPlace = move.endPlace
         duplicate.dayTimeline = day
+        if move.isMotionOnlyRoundTrip {
+            duplicate.reconstructionAnchorsData = MoveSegment.motionOnlyReconstructionAnchors
+        }
         let route = routeCoordinates(for: move)
         if route.count > 1 { duplicate.storeManualRouteCoordinates(route) }
         modelContext.insert(duplicate)
@@ -2534,7 +2537,12 @@ private struct MacDayWorkspace: View {
             return MacActivityRow(startTime: Self.localTime(place.arrivalDate, place), title: place.displayTitle, icon: place.photoAssetIDs.isEmpty ? "mappin.and.ellipse" : "photo.on.rectangle.angled", details: place.departureDate.map { "Until \(Self.localTime($0, place))" } ?? "Still here", metadata: metadata, selection: .place(place.id), sortDate: place.arrivalDate)
         }
         let moves = day.moves.map { move in
-            MacActivityRow(startTime: Self.localTime(move.timelineStartDate, move.startPlace), title: move.isTransportModeGuess ? "\(move.transportMode.title)?" : move.transportMode.title, icon: move.transportMode.symbolName, details: "\(formatDistance(move.distanceMeters)) · \(formatDuration(move.timelineDuration))", metadata: move.comment ?? "\(move.samples.count) samples", selection: .move(move.id), sortDate: move.timelineStartDate)
+            let duration = formatDuration(move.timelineDuration)
+            let details = move.isMotionOnlyRoundTrip && move.distanceMeters <= 0
+                ? duration : "\(formatDistance(move.distanceMeters)) · \(duration)"
+            let source = move.isMotionOnlyRoundTrip
+                ? String(localized: "From motion data, no GPS route") : "\(move.samples.count) samples"
+            return MacActivityRow(startTime: Self.localTime(move.timelineStartDate, move.startPlace), title: move.isTransportModeGuess ? "\(move.transportMode.title)?" : move.transportMode.title, icon: move.transportMode.symbolName, details: details, metadata: move.comment ?? source, selection: .move(move.id), sortDate: move.timelineStartDate)
         }
         return places + moves
     }
@@ -2966,7 +2974,13 @@ private struct MacInspector: View {
                     }
                 }
                 LabeledContent("Duration", value: formatDuration(move.timelineDuration))
-                LabeledContent("Distance", value: formatDistance(move.distanceMeters))
+                if move.isMotionOnlyRoundTrip {
+                    if move.distanceMeters > 0 {
+                        LabeledContent("Pedometer distance", value: formatDistance(move.distanceMeters))
+                    }
+                } else {
+                    LabeledContent("Distance", value: formatDistance(move.distanceMeters))
+                }
             }
             MacMoveRouteMetadata(move: move)
             if let comment = move.comment, !comment.isEmpty { Section("Comment") { Text(comment) } }
@@ -3025,7 +3039,8 @@ private struct MacMoveRouteMetadata: View {
         }
         Section("Route") {
             LabeledContent("Samples", value: move.samples.count.formatted())
-            LabeledContent("Source", value: move.usesHealthWorkoutRoute ? "Health workout route"
+            LabeledContent("Source", value: move.isMotionOnlyRoundTrip ? String(localized: "From motion data, no GPS route")
+                : move.usesHealthWorkoutRoute ? "Health workout route"
                 : move.usesHighAccuracyRouteTracking ? "Route tracking" : "Location history")
             if let start { LabeledContent("From", value: start) }
             if let end { LabeledContent("To", value: end) }
@@ -3327,6 +3342,7 @@ private enum MacTimelineExporter {
     }
 
     private static func routePoints(for move: MoveSegment) -> [MacTimelineTrackPoint] {
+        guard !move.isMotionOnlyRoundTrip || move.hasManualRouteCoordinates else { return [] }
         if let importedPoints = ImportedRoutePayloadCodec.decode(move.importedRouteData),
            importedPoints.count > 1 {
             return importedPoints.map {
@@ -3339,7 +3355,7 @@ private enum MacTimelineExporter {
             }
         }
 
-        let samples = move.samples.sorted { $0.timestamp < $1.timestamp }
+        let samples = move.isMotionOnlyRoundTrip ? [] : move.samples.sorted { $0.timestamp < $1.timestamp }
         if samples.count > 1 {
             return samples.map {
                 MacTimelineTrackPoint(
@@ -3354,7 +3370,7 @@ private enum MacTimelineExporter {
         var coordinates = RouteCoordinateStorage.decode(
             move.manualRouteCoordinatesData ?? move.routeCacheCoordinatesData
         )
-        if coordinates.count < 2,
+        if coordinates.count < 2, !move.isMotionOnlyRoundTrip,
            let start = move.startPlace?.coordinate,
            let end = move.endPlace?.coordinate {
             coordinates = [start, end]

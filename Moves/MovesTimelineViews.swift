@@ -1032,7 +1032,7 @@ struct DayTimelinePageContent: View {
             }
             .buttonStyle(.plain)
 
-        case .move(let move) where move.isMotionOnly:
+        case .move(let move) where move.isMotionOnlyEpisode == true:
             EmptyView()
 
         case .move(let move):
@@ -1073,7 +1073,7 @@ struct DayTimelinePageContent: View {
             }
             .buttonStyle(.plain)
 
-        case .move(let segment) where segment.isMotionOnly:
+        case .move(let segment) where segment.isMotionOnlyEpisode == true:
             StorylineRow(presentation: row.presentation, isFirst: isFirst, isLast: isLast)
 
         case .move(let segment):
@@ -1551,6 +1551,9 @@ private struct TimelineEntryContextMenu: View {
         duplicate.startPlace = move.startPlace
         duplicate.endPlace = move.endPlace
         duplicate.dayTimeline = move.dayTimeline
+        if move.isMotionOnlyRoundTrip {
+            duplicate.reconstructionAnchorsData = MoveSegment.motionOnlyReconstructionAnchors
+        }
 
         let route = move.manualRouteCoordinates ?? MoveRouteGeometry.rawCoordinates(for: move)
         if route.count > 1 {
@@ -2514,9 +2517,13 @@ private struct LastKnownMove: Codable {
     var endRegularPlaceName: String? = nil
     let dayKey: String?
     var isTransportModeGuess: Bool? = nil
+    var isMotionOnlyEpisode: Bool? = nil
+    var isMotionOnlyRoundTrip: Bool? = nil
 
     init(_ move: TimelineMoveSnapshot) {
         isTransportModeGuess = move.isTransportModeGuess
+        isMotionOnlyEpisode = move.isMotionOnlyEpisode
+        isMotionOnlyRoundTrip = move.isMotionOnlyRoundTrip
         id = move.id
         deviceIdentifier = move.deviceIdentifier
         startDate = move.startDate
@@ -2563,6 +2570,8 @@ private extension TimelineMoveSnapshot {
         routeCacheSignature = "last-known-presentation"
         dayKey = move.dayKey
         isTransportModeGuess = move.isTransportModeGuess
+        isMotionOnlyEpisode = move.isMotionOnlyEpisode
+        isMotionOnlyRoundTrip = move.isMotionOnlyRoundTrip
     }
 }
 
@@ -4825,7 +4834,7 @@ struct TimelineRowPresentation: Identifiable, Equatable {
             if let stepCount = segment.stepCount, stepCount > 0 {
                 tertiaryDetails.append("\(stepCount.formatted(.number)) steps")
             }
-            if segment.isMotionOnly { tertiaryDetails.append("From motion data, no location recorded") }
+            if segment.isMotionOnly { tertiaryDetails.append(String(localized: "From motion data, no GPS route")) }
             if DurationFormatter.showsNonzeroMinutes(for: segment.timelineDuration),
                !segment.isMotionOnly || segment.distanceMeters > 0 {
                 let kilometersPerHour = max(segment.distanceMeters, 0) / segment.timelineDuration * 3.6
@@ -5003,7 +5012,7 @@ enum TimelineEntry: Identifiable {
 
     var isDeletable: Bool {
         switch self {
-        case .move(let move): !move.isMotionOnly
+        case .move(let move): move.isMotionOnlyEpisode != true
         case .place, .sample, .rawFix: true
         case .liveRoute, .start: false
         }
@@ -5122,6 +5131,7 @@ enum TimelineEntry: Identifiable {
         case .place(let place):
             return place.displayTitle
         case .move(let segment):
+            if segment.isMotionOnly { return "\(segment.transportMode.title), location unknown" }
             let start = segment.startEndpointTitle
             let end = segment.endEndpointTitle
             return "\(start) to \(end)"
@@ -5157,7 +5167,8 @@ enum TimelineEntry: Identifiable {
             let duration = DurationFormatter.text(for: segment.timelineDuration)
             let distance = Measurement(value: max(segment.distanceMeters, 0), unit: UnitLength.meters)
                 .formatted(.measurement(width: .abbreviated, usage: .road))
-            var details = [segment.transportMode.title, duration, distance]
+            var details = [segment.transportMode.title, duration]
+            if !segment.isMotionOnly || segment.distanceMeters > 0 { details.append(distance) }
             if segment.usesHealthWorkoutRoute {
                 details.append("Apple Health")
             }
@@ -5190,6 +5201,7 @@ enum TimelineEntry: Identifiable {
             if let stepCount = segment.stepCount, stepCount > 0 {
                 details.append("\(stepCount.formatted(.number)) steps")
             }
+            if segment.isMotionOnly { details.append(String(localized: "From motion data, no GPS route")) }
 
             if let averageSpeed = Self.averageSpeedText(for: segment) {
                 details.append(averageSpeed)
@@ -5214,7 +5226,8 @@ enum TimelineEntry: Identifiable {
     }
 
     private static func averageSpeedText(for segment: TimelineMoveSnapshot) -> String? {
-        guard DurationFormatter.showsNonzeroMinutes(for: segment.timelineDuration) else {
+        guard DurationFormatter.showsNonzeroMinutes(for: segment.timelineDuration),
+              !segment.isMotionOnly || segment.distanceMeters > 0 else {
             return nil
         }
 

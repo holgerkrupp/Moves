@@ -191,11 +191,17 @@ kept, and already discarded history cannot be recovered.
 
 ### Walks without a location
 
-When iOS delivers no location fix during a walk, run or bike ride, the timeline
-still shows it if motion history and the pedometer recorded at least about
-200 m: a trip marked "location unknown" with its time, distance and steps. It
-has no route and cannot be opened, edited or deleted, because it is only read
-from the live motion history (about seven days) and nothing is stored.
+When motion history shows a walk, run or ride returning to the same place
+between resting fixes, Moves can save it as a motion-only trip. Walks and runs
+show pedometer distance and steps when available. Without distance, the trip
+shows its time and any available steps. Opening the saved trip shows its
+details without drawing a route between resting fixes. A loop with a recorded
+GPS path keeps that path and its measured distance.
+
+Recent live motion history can also show a temporary "location unknown" entry
+for an otherwise unrecorded trip of about 200 m or more. These entries have no
+route and cannot be opened, edited or deleted. iOS keeps live motion history
+for about seven days.
 
 ## Raw location fix export
 

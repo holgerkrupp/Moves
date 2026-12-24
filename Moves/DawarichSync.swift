@@ -1041,7 +1041,8 @@ final class LocationServiceSyncManager: ObservableObject {
                     return lhs.id.uuidString < rhs.id.uuidString
                 }
 
-            return moves.map { move in
+            return moves.compactMap { move in
+                guard !move.isMotionOnlyRoundTrip || move.hasManualRouteCoordinates else { return nil }
                 let fallback = MoveRouteGeometry.rawCoordinates(for: move)
                 let cacheSignature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
                 let preferredCoordinates: [CLLocationCoordinate2D]?
@@ -1064,7 +1065,7 @@ final class LocationServiceSyncManager: ObservableObject {
                     transportMode: move.transportMode,
                     fallbackCoordinates: fallback,
                     preferredCoordinates: preferredCoordinates,
-                    samples: move.samples
+                    samples: (move.isMotionOnlyRoundTrip ? [] : move.samples)
                         .sorted(by: { $0.timestamp < $1.timestamp })
                         .map(LocationExportSample.init)
                 )

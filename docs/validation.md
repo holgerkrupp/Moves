@@ -16,4 +16,5 @@ For app or host changes, record the commit, toolchain, scheme/configuration, OS/
 
 - With Always location access, compare a short locked-screen walk after a long stationary period with automatic route tracking on and off. Compare idle battery and passive callback counts. The tracking diagnostics report standard-update state and pause/restart counts.
 - During an active drive, confirm the timeline updates as fixes arrive. Check manual stop and scheduled expiry, including an overnight session and a run with automatic gap filling off.
+- Compare a known motion-only out-and-back with a GPS-recorded loop. Check the pedometer distance and steps where available, and inspect the map and the recorded-track export.
 - Record signed-device results in [#199](https://github.com/holgerkrupp/Moves/issues/199).
