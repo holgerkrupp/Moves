@@ -98,18 +98,15 @@ instead of its coordinates.
 ## Automatic route tracking
 
 Settings > Tracking > Route Tracking > Start when I start moving (on by
-default) starts a 30-minute Real Route Tracking session after about 30 seconds
-of walking, running, cycling or driving, or as soon as a location update shows
-that you are driving. The session continues while the trip lasts. It is best
-effort: iOS decides when Moves may run, so the first minutes of a trip can be
-missing, and the session uses more battery. If you turn a session off, Moves
-waits 30 minutes before it starts another one by itself. The battery and Low
-Power Mode safeguards still apply. Turn the option off to start route tracking
-only by hand.
-
-With Always location access and this setting enabled, Moves keeps a
-lower-accuracy listener available after long stops to help detect short
-departures.
+default) starts a 30-minute Real Route Tracking session when motion activity
+shows about 30 seconds of walking, running, cycling or driving. Reliable
+location fixes can also start a session when they show sustained walking or
+driving speed. With Always location access and this setting enabled, Moves
+keeps a lower-accuracy listener available after long stops to help detect
+short departures. Detailed recording uses more battery and can continue while
+the trip lasts. iOS controls background delivery, so the start of a trip can
+be missing. If you turn a session off, Moves waits 30 minutes before starting
+another by itself. Battery and Low Power Mode safeguards still apply.
 
 With automatic gap filling enabled, the timeline can update about every two
 minutes as iPhone route fixes are saved. When you stop or the session expires,

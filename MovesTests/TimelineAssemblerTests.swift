@@ -1475,6 +1475,48 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(RouteTrackingFixRules.thinned([steps[0]], after: fix(speed: 0, age: 90)).count, 1)
     }
 
+    func testPedestrianFixesNeedSustainedDisplacementAndReliableSpeed() {
+        let start = Date(timeIntervalSince1970: 1_710_000_000)
+        let now = start.addingTimeInterval(60)
+        func fix(
+            seconds: TimeInterval,
+            latitude: Double = 52.5007,
+            horizontalAccuracy: Double = 8,
+            speed: Double = 1.3,
+            speedAccuracy: Double = 0.5
+        ) -> CLLocation {
+            CLLocation(
+                coordinate: .init(latitude: latitude, longitude: 13.4), altitude: 0,
+                horizontalAccuracy: horizontalAccuracy, verticalAccuracy: 5, course: 0, courseAccuracy: 1,
+                speed: speed, speedAccuracy: speedAccuracy, timestamp: start.addingTimeInterval(seconds)
+            )
+        }
+
+        let first = fix(seconds: 0, latitude: 52.5)
+        let second = fix(seconds: 60)
+        XCTAssertTrue(RouteTrackingFixRules.isWalkingCandidate(first, now: start))
+        XCTAssertTrue(RouteTrackingFixRules.confirmsWalking(from: first, to: second, now: now))
+        XCTAssertFalse(RouteTrackingFixRules.confirmsWalking(from: first, to: first, now: start))
+        XCTAssertFalse(RouteTrackingFixRules.confirmsWalking(from: second, to: first, now: now))
+        XCTAssertFalse(RouteTrackingFixRules.confirmsWalking(from: first, to: fix(seconds: 20), now: start.addingTimeInterval(20)))
+        XCTAssertFalse(RouteTrackingFixRules.confirmsWalking(from: first, to: fix(seconds: 60, latitude: 52.5001), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.confirmsWalking(from: first, to: fix(seconds: 60, latitude: 52.503), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.confirmsWalking(from: first, to: fix(seconds: 60, horizontalAccuracy: 45), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.confirmsWalking(from: first, to: second, now: now.addingTimeInterval(31)))
+        XCTAssertFalse(RouteTrackingFixRules.isWalkingCandidate(fix(seconds: 61), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.isWalkingCandidate(fix(seconds: 60, speed: -1), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.isWalkingCandidate(fix(seconds: 60, speedAccuracy: -1), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.isWalkingCandidate(fix(seconds: 60, speedAccuracy: 1.2), now: now))
+        XCTAssertFalse(RouteTrackingFixRules.isWalkingCandidate(fix(seconds: 60, speed: 12), now: now))
+    }
+
+    func testMotionConfirmationUsesTheCurrentActivityStartDate() {
+        let now = Date(timeIntervalSince1970: 1_710_000_000)
+        XCTAssertEqual(MotionMovementWatcher.remainingConfirmationDelay(startDate: now.addingTimeInterval(-10), now: now), 20)
+        XCTAssertEqual(MotionMovementWatcher.remainingConfirmationDelay(startDate: now.addingTimeInterval(-45), now: now), 0)
+        XCTAssertEqual(MotionMovementWatcher.remainingConfirmationDelay(startDate: now.addingTimeInterval(10), now: now), 30)
+    }
+
     func testPassiveDepartureSignalRespectsMovementOptOutPermissionAndDeviceRole() throws {
         let suiteName = "TimelineAssemblerTests.PassiveDepartureSignal.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

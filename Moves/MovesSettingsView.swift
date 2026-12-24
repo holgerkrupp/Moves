@@ -892,7 +892,7 @@ private struct SettingsTrackingDetailView: View {
                         .onChange(of: startsRouteTrackingOnMovement) {
                             captureManager.updateMovementWatcher()
                         }
-                    Text("When iOS reports walking, running, cycling or driving for about 30 seconds, or a location update shows that you are driving, Moves starts a 30-minute Real Route Tracking session and continues it while the trip lasts. It uses more battery, and the first minutes can be missing because iOS decides when Moves may run. The battery and Low Power Mode safeguards below still apply.")
+                    Text("Moves can start a 30-minute Real Route Tracking session from sustained motion activity, GPS fixes that confirm a walk, or a location update that shows you are driving. It can continue the session while you keep moving. Detailed recording uses more battery, and the first part of a trip may be missing because iOS decides when to deliver updates. The battery and Low Power Mode safeguards still apply.")
                         .settingsHelpText()
                     NavigationLink {
                         RouteTrackingSettingsSheet(captureManager: captureManager)
