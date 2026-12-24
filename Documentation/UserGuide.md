@@ -107,6 +107,10 @@ waits 30 minutes before it starts another one by itself. The battery and Low
 Power Mode safeguards still apply. Turn the option off to start route tracking
 only by hand.
 
+With Always location access and this setting enabled, Moves keeps a
+lower-accuracy listener available after long stops to help detect short
+departures.
+
 With automatic gap filling enabled, the timeline can update about every two
 minutes as iPhone route fixes are saved. When you stop or the session expires,
 Moves refreshes the days recorded with the final saved fixes, including both

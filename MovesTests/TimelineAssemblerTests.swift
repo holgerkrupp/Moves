@@ -1475,6 +1475,28 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(RouteTrackingFixRules.thinned([steps[0]], after: fix(speed: 0, age: 90)).count, 1)
     }
 
+    func testPassiveDepartureSignalRespectsMovementOptOutPermissionAndDeviceRole() throws {
+        let suiteName = "TimelineAssemblerTests.PassiveDepartureSignal.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        func keepsPassiveUpdatesAvailable(_ authorization: CLAuthorizationStatus, listening: Bool = true) -> Bool {
+            MotionRouteTrackingSettings.keepsPassiveUpdatesAvailable(
+                backgroundListeningEnabled: listening, authorizationStatus: authorization, userDefaults: defaults
+            )
+        }
+
+        XCTAssertTrue(keepsPassiveUpdatesAvailable(.authorizedAlways))
+        XCTAssertFalse(keepsPassiveUpdatesAvailable(.authorizedWhenInUse))
+        XCTAssertFalse(keepsPassiveUpdatesAvailable(.denied))
+        XCTAssertFalse(keepsPassiveUpdatesAvailable(.authorizedAlways, listening: false))
+        defaults.set(false, forKey: MotionRouteTrackingSettings.isEnabledKey)
+        XCTAssertFalse(keepsPassiveUpdatesAvailable(.authorizedAlways))
+        XCTAssertFalse(MotionRouteTrackingSettings.canObserveMovement(
+            backgroundListeningEnabled: true, authorizationStatus: .authorizedAlways, userDefaults: defaults
+        ))
+    }
+
     func testMoveSegmentFlagsHighAccuracyRoutesWhenRouteTrackingSamplesArePresent() {
         let startDate = Date(timeIntervalSince1970: 1_710_000_000)
         let endDate = startDate.addingTimeInterval(900)

@@ -14,5 +14,6 @@ For app or host changes, record the commit, toolchain, scheme/configuration, OS/
 
 ## Background recording on iPhone
 
+- With Always location access, compare a short locked-screen walk after a long stationary period with automatic route tracking on and off. Compare idle battery and passive callback counts. The tracking diagnostics report standard-update state and pause/restart counts.
 - During an active drive, confirm the timeline updates as fixes arrive. Check manual stop and scheduled expiry, including an overnight session and a run with automatic gap filling off.
 - Record signed-device results in [#199](https://github.com/holgerkrupp/Moves/issues/199).

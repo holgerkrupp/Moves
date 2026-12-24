@@ -137,7 +137,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
         case .tracking:
             [
                 .init("Background place recording", paragraphs: [
-                    "Moves listens for the location changes provided by iOS, including significant-location changes and visits. This is designed for lower energy use than continuous GPS, but observations can be sparse or delayed.",
+                    "Moves listens for location changes and visits provided by iOS. With Always location access and automatic route tracking enabled, Moves keeps a lower-accuracy listener available after long stops so iOS can report shorter departures.",
                     "Allow the location permissions requested by iOS and keep Location Services enabled. iOS controls when background updates are delivered; Moves cannot guarantee a point at every moment."
                 ]),
                 .init("Real Route Tracking", bullets: [
