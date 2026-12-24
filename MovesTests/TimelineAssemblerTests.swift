@@ -1214,6 +1214,51 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertFalse(move.allowsRouteMatching)
     }
 
+    func testAutomaticJourneyReplayKeepsTrailingFixBeyondDriveEnd() async throws {
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
+        let assembler = DefaultTimelineAssembler(
+            repository: repository, motionClassifier: StubMotionClassifier(),
+            placeNameResolver: StubPlaceNameResolver(),
+            automaticallyFillsVisitGaps: { true }
+        )
+        let start = Date(timeIntervalSince1970: 1_710_072_000)
+        let end = start.addingTimeInterval(90)
+        let dayKey = DayTimeline.makeDayKey(for: start)
+        let drive = stride(from: 0.0, through: 90, by: 10).map { seconds in
+            makeLocation(latitude: 52.5 + seconds * 20 / 111_195, longitude: 13.4,
+                         speed: 20, timestamp: start.addingTimeInterval(seconds))
+        }
+        let trailingFix = makeLocation(latitude: 52.5 + 1_805 / 111_195, longitude: 13.4,
+                                       speed: 0, timestamp: end.addingTimeInterval(120))
+        await assembler.ingestLocations(drive, source: .routeTracking)
+        await assembler.ingestLocations([trailingFix], source: .significantChange)
+
+        let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
+        let windows = JourneyEvidenceSegmentation.windows(samples: evidence.samples.map(TimelineSampleSnapshot.init))
+        let window = try XCTUnwrap(windows.last)
+        XCTAssertEqual(window.endDate, end)
+        XCTAssertEqual(window.samples.last?.timestamp, trailingFix.timestamp)
+        XCTAssertGreaterThan(trailingFix.timestamp, window.endDate)
+        let originals = Dictionary(uniqueKeysWithValues: evidence.samples.map { ($0.dedupeKey, $0.timestamp) })
+
+        let firstPass = await assembler.fillVisitGaps(onDayWithKey: dayKey)
+        XCTAssertEqual(firstPass, 1)
+        let originalMove = try XCTUnwrap(context.fetch(FetchDescriptor<MoveSegment>()).first)
+        let secondPass = await assembler.fillVisitGaps(onDayWithKey: dayKey)
+        XCTAssertEqual(secondPass, 0)
+        _ = try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: true)
+
+        let moves = try context.fetch(FetchDescriptor<MoveSegment>())
+        XCTAssertEqual(moves.map(\.id), [originalMove.id])
+        XCTAssertEqual(moves.first?.startDate, start)
+        XCTAssertEqual(moves.first?.endDate, end)
+        let saved = try context.fetch(FetchDescriptor<LocationSample>())
+        XCTAssertEqual(saved.count, drive.count + 1)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: saved.map { ($0.dedupeKey, $0.timestamp) }), originals)
+        XCTAssertTrue(saved.allSatisfy { $0.dayTimeline?.dayKey == dayKey && $0.moveSegment?.id == originalMove.id })
+    }
+
     func testDenseFixesWithoutMotionHistoryFormTwoDrivesAroundOneStop() throws {
         let start = Date(timeIntervalSince1970: 1_710_072_000)
         var north = 0.0
@@ -4126,9 +4171,48 @@ final class TimelineAssemblerTests: XCTestCase {
         let windows = MultimodalJourneyFixture.windows(samples: fixture.samples)
         fixture.samples[0].longitude += 0.001
         try fixture.context.save()
-        XCTAssertThrowsError(try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true))
+        XCTAssertThrowsError(try fixture.repository.reconcileJourney(windows: windows, onDayWithKey: fixture.day.dayKey, replacingExisting: true)) {
+            guard case JourneyReconstructionError.staleEvidence = $0 else {
+                return XCTFail("Expected staleEvidence, received \($0)")
+            }
+        }
         XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
         XCTAssertTrue(fixture.samples.allSatisfy { $0.moveSegment?.id == fixture.loop.id })
+    }
+
+    func testJourneyReplayValidatesLeadingEvidenceAndRejectsItsRemoval() throws {
+        let fixture = try makeLocalJourneyPersistenceFixture(
+            offsetsMeters: [0, 200, 400], duration: 180, existingNoise: false
+        )
+        let originals = fixture.samples.map(TimelineSampleSnapshot.init)
+        let start = fixture.window.startDate.addingTimeInterval(30)
+        let end = fixture.window.endDate
+        let window = ReconstructedJourneyWindow(
+            kind: .movement, samples: originals, startDate: start, endDate: end,
+            transportMode: .walking, confidence: .supported
+        )
+        let originalMove = try XCTUnwrap(fixture.repository.reconcileJourney(
+            windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true
+        ).first)
+        XCTAssertEqual(originalMove.startDate, start)
+        XCTAssertEqual(originalMove.endDate, end)
+        XCTAssertEqual(Set(originalMove.samples.map(\.dedupeKey)), Set(originals.map(\.dedupeKey)))
+        XCTAssertTrue(fixture.samples.allSatisfy { $0.dayTimeline?.dayKey == fixture.day.dayKey })
+
+        fixture.context.delete(fixture.samples[0])
+        try fixture.context.save()
+        XCTAssertThrowsError(try fixture.repository.reconcileJourney(
+            windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true
+        )) {
+            guard case JourneyReconstructionError.staleEvidence = $0 else {
+                return XCTFail("Expected staleEvidence, received \($0)")
+            }
+        }
+        let moves = try fixture.context.fetch(FetchDescriptor<MoveSegment>())
+        XCTAssertEqual(moves.map(\.id), [originalMove.id])
+        XCTAssertEqual(moves.first?.startDate, start)
+        XCTAssertEqual(moves.first?.endDate, end)
+        XCTAssertTrue(fixture.samples.dropFirst().allSatisfy { $0.moveSegment?.id == originalMove.id })
     }
 
     func testRepairRecognizesExistingInferredStayAndLateVisitWithoutChangingEvidence() throws {

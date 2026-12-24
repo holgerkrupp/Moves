@@ -3473,8 +3473,20 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             .sorted { $0.startDate < $1.startDate }
         guard let lower = ordered.map(\.startDate).min(),
               let upper = ordered.map(\.endDate).max() else { return [] }
+        // Inferred journey times can fall inside the original observations
+        // attached to a window. Validate all of the evidence at its actual time.
+        var firstSampleDate = lower
+        var lastSampleDate = upper
+        for window in ordered {
+            for sample in window.samples {
+                firstSampleDate = min(firstSampleDate, sample.timestamp)
+                lastSampleDate = max(lastSampleDate, sample.timestamp)
+            }
+        }
+        let sampleStart = firstSampleDate
+        let sampleEnd = lastSampleDate
         let sampleQuery = FetchDescriptor<LocationSample>(
-            predicate: #Predicate { $0.timestamp >= lower && $0.timestamp <= upper },
+            predicate: #Predicate { $0.timestamp >= sampleStart && $0.timestamp <= sampleEnd },
             sortBy: [SortDescriptor(\.timestamp)]
         )
         let originalSamples = try journeyRecords(sampleQuery)
