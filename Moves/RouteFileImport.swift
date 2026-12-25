@@ -2837,6 +2837,7 @@ final class RouteWatchFolderManager: ObservableObject {
             lastErrorMessage = "The watch folder is no longer available. Choose it again in Settings."
             return
         }
+        let bookmark = RouteWatchFolderStore.bookmarkData
 
         let didAccess = folder.startAccessingSecurityScopedResource()
         defer {
@@ -2844,15 +2845,18 @@ final class RouteWatchFolderManager: ObservableObject {
         }
 
         do {
-            let discoveredFiles = try discoverFiles(in: folder)
-            let processed = RouteWatchFolderStore.processedFiles
-            let newFiles = discoveredFiles.filter { processed[$0.relativePath] != $0.signature }
+            let (discoveredFiles, processed, newFiles) = try await inBackground(priority: .utility) {
+                let discovered = try Self.discoverFiles(in: folder)
+                let processed = RouteWatchFolderStore.processedFiles
+                return (discovered, processed, discovered.filter { processed[$0.relativePath] != $0.signature })
+            }
+            try Task.checkCancellation()
+            guard RouteWatchFolderStore.isEnabled, bookmark == RouteWatchFolderStore.bookmarkData else { return }
             guard !newFiles.isEmpty else {
                 lastImportedFileCount = 0
                 return
             }
 
-            try Task.checkCancellation()
             let urls = newFiles.map(\.url)
             guard importer.start(urls: urls, configuration: RouteFileImportConfiguration()) else {
                 lastErrorMessage = importer.lastErrorMessage ?? "The route files could not be added to the import queue."
@@ -2860,6 +2864,8 @@ final class RouteWatchFolderManager: ObservableObject {
             }
             await importer.resumeAndWait()
 
+            try Task.checkCancellation()
+            guard bookmark == RouteWatchFolderStore.bookmarkData else { return }
             guard importer.state == .completed else {
                 lastErrorMessage = importer.lastErrorMessage ?? "The watch-folder import did not complete."
                 return
@@ -2879,7 +2885,7 @@ final class RouteWatchFolderManager: ObservableObject {
         }
     }
 
-    private struct DiscoveredFile {
+    private struct DiscoveredFile: Sendable {
         let url: URL
         let relativePath: String
         let signature: String
@@ -2914,7 +2920,7 @@ final class RouteWatchFolderManager: ObservableObject {
         ))
     }
 
-    private func discoverFiles(in folder: URL) throws -> [DiscoveredFile] {
+    private nonisolated static func discoverFiles(in folder: URL) throws -> [DiscoveredFile] {
         let fileManager = FileManager.default
         guard let enumerator = fileManager.enumerator(
             at: folder,
@@ -2930,6 +2936,7 @@ final class RouteWatchFolderManager: ObservableObject {
         }
 
         return try enumerator.compactMap { item -> DiscoveredFile? in
+            try Task.checkCancellation()
             guard let url = item as? URL,
                   supportedRouteFile(url) else { return nil }
 
@@ -2953,7 +2960,7 @@ final class RouteWatchFolderManager: ObservableObject {
         .sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
     }
 
-    private func supportedRouteFile(_ url: URL) -> Bool {
+    private nonisolated static func supportedRouteFile(_ url: URL) -> Bool {
         ["gpx", "tcx", "kml", "geojson", "json", "zip"].contains(url.pathExtension.lowercased())
     }
 }
