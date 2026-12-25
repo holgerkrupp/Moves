@@ -7,9 +7,9 @@ day-map, and History Map performance work tracked by #176–#180.
 
 Source-level and automated validation can run in CI and on a developer Mac.
 Cold/warm launch latency, frame hitches, MapKit tile contention, and peak memory
-need a physical iPhone with a representative local store. No device traces or
-before/after measurements are checked into this change unless they were captured
-on hardware; do not infer performance numbers from simulator runs.
+need a physical iPhone with a representative local store. Simulator timings
+can compare individual operations on the same host and runtime. Use device
+traces for frame rate, battery and thermal measurements.
 
 On 2026-10-20, the focused iOS Simulator run on iPhone 18 Pro (iOS 27.0)
 passed 14 tests across `DayMapSnapshotCacheTests`,
@@ -65,6 +65,18 @@ and foreground transitions, full-screen map dismissal, and repeated History Map
 period changes. Verify that cancelled requests do not publish stale content.
 
 ## Fixture scale
+
+For manual iOS Simulator checks, use a dedicated simulator and launch a Debug
+build with one of the following profiles. Each launch creates a new in-memory
+store with six days, including an empty day immediately before Today.
+
+```sh
+SIMCTL_CHILD_MOVES_UI_FIXTURE=ordinary xcrun simctl launch booted de.holgerkrupp.Moves
+```
+
+Choose `ordinary` for 12 moves and 500 fixes today, `dense` for 120 moves
+and 5,000 fixes, or `very-dense` for 120 moves and 20,000 fixes. Quit Moves
+between launches to switch profiles. No iCloud store is opened for these fixtures.
 
 Automated tests should use deterministic in-memory SwiftData fixtures with a
 small empty case, sparse multi-year case, dense day, and large case representing

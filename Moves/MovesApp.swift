@@ -7,6 +7,7 @@
 
 import SwiftUI
 import SwiftData
+import CoreLocation
 import AppIntents
 import CloudKitSyncMonitor
 #if canImport(UIKit)
@@ -214,6 +215,11 @@ struct MovesApp: App {
             return try MovesTimelineStore.makeApplicationContainer(isStoredInMemoryOnly: true)
         } else {
             #if targetEnvironment(simulator)
+            #if DEBUG
+            if let fixture = TimelineSimulatorFixture.requested {
+                return try fixture.makeContainer()
+            }
+            #endif
             return try MovesTimelineStore.makeApplicationContainer(isStoredInMemoryOnly: true)
             #else
             return try MovesTimelineStore.makeApplicationContainer()
@@ -348,6 +354,9 @@ struct MovesApp: App {
     }
 
     private func startActiveServices() {
+        #if DEBUG && targetEnvironment(simulator)
+        guard TimelineSimulatorFixture.requested == nil else { return }
+        #endif
         guard scenePhase == .active, runtime.isReady else { return }
         runtime.configureIntentRuntime()
         guard !runtime.didStartActiveServices else { return }
@@ -367,6 +376,9 @@ struct MovesApp: App {
     }
 
     private func startDeferredServices() {
+        #if DEBUG && targetEnvironment(simulator)
+        guard TimelineSimulatorFixture.requested == nil else { return }
+        #endif
         guard scenePhase == .active,
               !MovesStartupMilestone.deferredMaintenanceComplete,
               !runtime.didStartDeferredServices,
@@ -728,10 +740,6 @@ final class MovesAppRuntime: ObservableObject {
                     }.value
                     #endif
 
-                    #if targetEnvironment(simulator) && DEBUG
-                    DemoDataSeeder.seedIfNeeded(in: container)
-                    #endif
-
                     let captureManager = MovesStartupInstrumentation.measureConstruction("captureManagerConstruction") {
                         MovesLocationCaptureManager(modelContainer: container)
                     }
@@ -826,3 +834,75 @@ final class MovesAppRuntime: ObservableObject {
         isReady = false
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// Synthetic data for simulator launches only. Build the in-memory store before
+/// publishing it, with no file, network or system location dependencies.
+enum TimelineSimulatorFixture: String, Sendable {
+    case ordinary
+    case dense
+    case veryDense = "very-dense"
+
+    static var requested: Self? {
+        guard let selection = ProcessInfo.processInfo.environment["MOVES_UI_FIXTURE"] else { return nil }
+        return Self(rawValue: selection)
+    }
+
+    func makeContainer(today: Date = .now, calendar: Calendar = .current) throws -> ModelContainer {
+        let container = try MovesTimelineStore.makeApplicationContainer(isStoredInMemoryOnly: true)
+        let context = ModelContext(container)
+        let today = calendar.startOfDay(for: today)
+        let currentDay: (moves: Int, fixes: Int) = switch self {
+        case .ordinary: (12, 500)
+        case .dense: (120, 5_000)
+        case .veryDense: (120, 20_000)
+        }
+        let activity: [(moves: Int, fixes: Int)] = [currentDay, (0, 0), (5, 200), (12, 500), (3, 80), (8, 330)]
+        let titles = ["Harbor Steps", "Market Hall", "Waterfront Park", "Hilltop Library"]
+        for (offset, count) in activity.enumerated() {
+            try Task.checkCancellation()
+            guard let start = calendar.date(byAdding: .day, value: -offset, to: today) else { continue }
+            let day = DayTimeline(dayStart: start)
+            context.insert(day)
+            guard count.moves > 0 else { continue }
+
+            for index in 0..<count.moves {
+                let departure = start.addingTimeInterval(7_200 + Double(index) * 600)
+                let arrival = departure.addingTimeInterval(480)
+                let latitude = 37.795 + Double(index % 12) * 0.002
+                let longitude = -122.395 - Double(offset) * 0.002
+                let mode: TransportMode = index.isMultiple(of: 3) ? .cycling : .walking
+                let place = VisitPlace(arrivalDate: departure.addingTimeInterval(-120),
+                    departureDate: departure, latitude: latitude, longitude: longitude,
+                    horizontalAccuracy: 8, userLabel: titles[index % titles.count])
+                context.insert(place)
+                place.dayTimeline = day
+
+                let key = "simulator-fixture-\(offset)-\(index)"
+                let move = MoveSegment(dedupeKey: key, startDate: departure, endDate: arrival,
+                    transportMode: mode, distanceMeters: 720, stepCount: mode == .walking ? 900 : nil)
+                context.insert(move)
+                move.dayTimeline = day
+                move.startPlace = place
+                let fixCount = count.fixes / count.moves + (index < count.fixes % count.moves ? 1 : 0)
+                for fix in 0..<fixCount {
+                    let progress = Double(fix) / Double(max(1, fixCount - 1))
+                    let coordinate = CLLocationCoordinate2D(
+                        latitude: latitude + progress * 0.002,
+                        longitude: longitude + progress * 0.008
+                    )
+                    let location = CLLocation(coordinate: coordinate, altitude: 20, horizontalAccuracy: 8,
+                        verticalAccuracy: 10, course: 90, speed: 1.5,
+                        timestamp: departure.addingTimeInterval(progress * 480))
+                    let sample = LocationSample(location: location, source: .routeTracking, dedupeKey: "\(key)-\(fix)")
+                    context.insert(sample)
+                    sample.dayTimeline = day
+                    sample.moveSegment = move
+                }
+            }
+        }
+        try context.save()
+        return container
+    }
+}
+#endif

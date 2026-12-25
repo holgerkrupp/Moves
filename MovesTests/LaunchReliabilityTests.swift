@@ -36,6 +36,24 @@ final class LaunchReliabilityTests: XCTestCase {
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<ShareMapAggregate>()), 1)
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    func testSimulatorFixtureIncludesTodayAndAnEmptyNeighbour() throws {
+        let today = Date(timeIntervalSince1970: 1_790_000_000)
+        let container = try TimelineSimulatorFixture.ordinary.makeContainer(today: today)
+        XCTAssertTrue(container.configurations.allSatisfy(\.isStoredInMemoryOnly))
+        let context = ModelContext(container)
+        let days = try context.fetch(FetchDescriptor<DayTimeline>(
+            sortBy: [SortDescriptor(\.dayStart, order: .reverse)]
+        ))
+        XCTAssertEqual(days.count, 6)
+        XCTAssertEqual(days.first?.dayKey, DayTimeline.makeDayKey(for: today))
+        XCTAssertEqual(days.first?.moves.count, 12)
+        XCTAssertEqual(days.first?.samples.count, 500)
+        XCTAssertEqual(days.dropFirst().first?.moves.count, 0)
+        XCTAssertEqual(days.dropFirst().first?.samples.count, 0)
+    }
+    #endif
+
     func testCloudKitDisabledApplicationContainerOpens() throws {
         let container = try MovesTimelineStore.makeApplicationContainer(
             isStoredInMemoryOnly: true,
