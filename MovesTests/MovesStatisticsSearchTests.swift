@@ -275,7 +275,7 @@ final class MovesStatisticsSearchTests: XCTestCase {
         XCTAssertEqual(snapshot.locations.first?.id, home.id)
     }
 
-    func testVisitSearchMatchesLocationAndComment() {
+    func testVisitSearchMatchesLocationAndComment() throws {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         let hamburg = makePlace(
             title: "Hamburg",
@@ -287,9 +287,13 @@ final class MovesStatisticsSearchTests: XCTestCase {
         timeline.places = [hamburg]
         let snapshot = MovesStatisticsSnapshot(dayTimelines: [timeline])
 
-        XCTAssertEqual(snapshot.filteredVisits(matching: "Hamburg").map(\.id), [hamburg.id])
-        XCTAssertEqual(snapshot.filteredVisits(matching: "friends").map(\.id), [hamburg.id])
-        XCTAssertTrue(snapshot.filteredVisits(matching: "Bremen").isEmpty)
+        let index = try MovesVisitSearchIndex(snapshot: snapshot)
+
+        let byTitle = try index.results(matching: "Hamburg")
+        XCTAssertEqual(byTitle.visits.map(\.id), [hamburg.id])
+        XCTAssertEqual(byTitle.locations.map(\.id), snapshot.locations.map(\.id))
+        XCTAssertEqual(try index.results(matching: "friends").visits.map(\.id), [hamburg.id])
+        XCTAssertTrue(try index.results(matching: "Bremen").visits.isEmpty)
     }
 
     func testIndirectConnectionCombinesConsecutiveLegsAndStopTime() throws {

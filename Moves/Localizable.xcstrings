@@ -6241,6 +6241,16 @@
         }
       }
     },
+    "Open in Timeline" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "In Chronik öffnen"
+          }
+        }
+      }
+    },
     "Open Moves" : {
       "localizations" : {
         "de" : {
@@ -7541,18 +7551,18 @@
         }
       }
     },
-    "Search visits by place name, note, or date using the Search screen. Open a result to see its day and surrounding timeline context." : {
+    "Search visits by place name, note, or date using the Search screen. Open a result to see the visit, then choose Open in Timeline to go to its day. You can also touch and hold a visit in the results." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "machine_translated",
-            "value" : "Besuche auf dem Suchbildschirm nach Ortsnamen, Notiz oder Datum suchen. Öffne ein Ergebnis, um seinen Tag und den Kontext der umgebenden Zeitleiste anzuzeigen."
+            "value" : "Besuche auf dem Suchbildschirm nach Ortsnamen, Notiz oder Datum suchen. Öffne ein Ergebnis, um den Besuch anzuzeigen, und wähle dann „In Chronik öffnen“, um zu seinem Tag zu wechseln. Du kannst einen Besuch in den Ergebnissen auch gedrückt halten."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Search visits by place name, note, or date using the Search screen. Open a result to see its day and surrounding timeline context."
+            "value" : "Search visits by place name, note, or date using the Search screen. Open a result to see the visit, then choose Open in Timeline to go to its day. You can also touch and hold a visit in the results."
           }
         }
       }

@@ -1029,6 +1029,12 @@ extension ModelContext {
         return try? fetch(descriptor).first
     }
 
+    /// Prefers the copy that holds data while a day still exists twice.
+    func existingDay(key: String) -> DayTimeline? {
+        let days = (try? fetch(FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == key }))) ?? []
+        return days.first(where: \.hasRecordedActivity) ?? days.first
+    }
+
     func existingMove(id: UUID) -> MoveSegment? {
         var descriptor = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.id == id })
         descriptor.fetchLimit = 1

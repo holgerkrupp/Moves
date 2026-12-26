@@ -194,7 +194,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
         case .searchAndStatistics:
             [
                 .init("Search visits", paragraphs: [
-                    "Search visits by place name, note, or date using the Search screen. Open a result to see its day and surrounding timeline context."
+                    "Search visits by place name, note, or date using the Search screen. Open a result to see the visit, then choose Open in Timeline to go to its day. You can also touch and hold a visit in the results."
                 ]),
                 .init("Statistics and connections", paragraphs: [
                     "Statistics summarize the visits and moves currently in your timeline. Connections describe travel between places; direct connections and connections with intermediate stops are different results.",

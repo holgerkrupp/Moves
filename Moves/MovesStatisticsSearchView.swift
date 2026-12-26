@@ -1238,9 +1238,9 @@ private enum StatisticsRecordKind {
 }
 
 private struct StatisticsRecordDetailView: View {
+    @Environment(\.modelContext) private var modelContext
     let kind: StatisticsRecordKind
     let summary: TimelineDaySummary
-    let dayTimeline: DayTimeline?
     let onSelectDay: ((Date) -> Void)?
 
     var body: some View {
@@ -1249,14 +1249,14 @@ private struct StatisticsRecordDetailView: View {
             case .maximumElevation:
                 StatisticsElevationMapView(summary: summary)
             case .longestTravelDay:
-                if let dayTimeline {
+                if let dayTimeline = modelContext.existingDay(key: DayTimeline.makeDayKey(for: summary.dayStart)) {
                     DayMapStrip(dayTimeline: dayTimeline, isActive: true)
                         .padding(14)
                 } else {
                     recordUnavailable
                 }
             case .longestSingleStay:
-                if let place = dayTimeline?.places.first(where: { $0.id == summary.longestStayPlaceID }) {
+                if let place = summary.longestStayPlaceID.flatMap(modelContext.existingPlace(id:)) {
                     PlaceMapDetailView(place: place)
                 } else {
                     recordUnavailable
@@ -1411,10 +1411,18 @@ private struct LocationSummaryRow: View {
 private struct StatisticsPlaceDestination: View {
     @Environment(\.modelContext) private var modelContext
     let placeID: UUID
+    let openInTimeline: (UUID) -> Void
 
     var body: some View {
         if let place = modelContext.existingPlace(id: placeID) {
             PlaceMapDetailView(place: place)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Open in Timeline", systemImage: "calendar.badge.clock") {
+                            openInTimeline(placeID)
+                        }
+                    }
+                }
         } else {
             ContentUnavailableView("Visit Unavailable", systemImage: "mappin.slash")
         }
@@ -1436,6 +1444,8 @@ private struct StatisticsMoveDestination: View {
 
 private struct VisitSearchResultRow: View {
     let place: StatisticsVisit
+    let locale: Locale
+    let timeZone: TimeZone
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1446,7 +1456,7 @@ private struct VisitSearchResultRow: View {
                 Text(place.displayTitle)
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
-                Text(MovesStatisticsFormatting.visitInterval(place))
+                Text(MovesStatisticsFormatting.visitInterval(place, locale: locale, timeZone: timeZone))
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                 if let comment = place.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
@@ -1719,8 +1729,10 @@ enum MovesStatisticsFormatting {
             .formatted(.measurement(width: .abbreviated, usage: .road))
     }
 
-    static func visitInterval(_ place: StatisticsVisit) -> String {
-        let arrival = place.arrivalDate.formatted(date: .abbreviated, time: .shortened)
+    static func visitInterval(_ place: StatisticsVisit, locale: Locale, timeZone: TimeZone) -> String {
+        let arrival = place.arrivalDate.formatted(
+            Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale, timeZone: timeZone)
+        )
         guard let departure = place.departureDate else { return "Since \(arrival)" }
         return "\(arrival) · \(duration(departure.timeIntervalSince(place.arrivalDate)))"
     }

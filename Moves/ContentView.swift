@@ -749,6 +749,7 @@ struct ContentView: View {
     @State private var timelineWindow = TimelineDayWindowStore()
     @State private var isShowingSettings = false
     @State private var isShowingStatistics = false
+    @State private var visitSearchSession = MovesVisitSearchSession()
     @State private var isShowingRouteTrackingSettings = false
     @State private var isShowingDatePicker = false
     @State private var timelineColumnVisibility = NavigationSplitViewVisibility.all
@@ -1179,11 +1180,12 @@ struct ContentView: View {
                     // still hydrating, so its page identity survives that hand-off.
                     TabView(selection: pagerSelection) {
                         ForEach(visibleTimelinePages) { page in
+                            let focusedPlaceID: UUID? = page.day.dayKey == selectedDayKey ? timelineWindow.focusedPlaceID : nil
                             DayTimelinePage(
                                 dayTimeline: page.day,
                                 isActive: page.day.dayKey == selectedDay?.dayKey,
                                 mapSelection: $timelineMapSelection,
-                                focusedPlaceID: page.day.dayKey == selectedDayKey ? timelineWindow.focusedPlaceID : nil
+                                focusedPlaceID: focusedPlaceID
                             )
                             .tag(page.day.dayKey)
                         }
@@ -1251,10 +1253,14 @@ struct ContentView: View {
         }
         .navigationDestination(isPresented: $isShowingStatistics) {
             MovesStatisticsSearchView(
-                dayTimelines: recordedDayTimelines,
+                visitSearchSession: visitSearchSession,
                 initialDate: selectedDay?.dayStart ?? .now,
                 onSelectDay: { date in
                     jumpToDate(date)
+                    isShowingStatistics = false
+                },
+                onOpenVisitInTimeline: { placeID in
+                    openPlaceInTimeline(placeID)
                     isShowingStatistics = false
                 }
             )
