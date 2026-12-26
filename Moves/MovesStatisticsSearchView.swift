@@ -899,9 +899,10 @@ struct MovesStatisticsSearchView: View {
                 }
             }
             .scrollTargetLayout()
-            .padding(.horizontal, 14)
             .padding(.bottom, 18)
         }
+        // Padding here would let a restored scroll position shift the list sideways.
+        .contentMargins(.horizontal, 14, for: .scrollContent)
         .scrollPosition($visitScrollPosition, anchor: .top)
         .onChange(of: visitScrollPosition.viewID(type: MovesVisitSearchRowID.self)) { _, id in
             if let id, visitScrollPosition.isPositionedByUser, publishedSearchText == request.text {
