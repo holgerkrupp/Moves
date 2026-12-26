@@ -10,6 +10,7 @@ import CoreLocation
 import MapKit
 import SwiftData
 import SwiftUI
+import Observation
 
 /// Statistics hold plain values, never managed models: the history is read off the main
 /// thread and stays safe to display after a record is deleted. Screens that edit or map
@@ -202,21 +203,6 @@ struct MovesStatisticsSnapshot: Sendable {
         )
     }
 
-    func filteredLocations(matching query: String) -> [MovesLocationSummary] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return locations }
-        return locations.filter { location in
-            location.title.localizedCaseInsensitiveContains(query)
-                || location.visits.contains { Self.visit($0, matches: query) }
-        }
-    }
-
-    func filteredVisits(matching query: String) -> [StatisticsVisit] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return visits }
-        return visits.filter { Self.visit($0, matches: query) }
-    }
-
     func journeys(
         from originKey: String,
         to destinationKey: String,
@@ -300,15 +286,83 @@ struct MovesStatisticsSnapshot: Sendable {
         return trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
-    private static func visit(_ visit: StatisticsVisit, matches query: String) -> Bool {
-        if visit.displayTitle.localizedCaseInsensitiveContains(query) { return true }
-        if visit.comment?.localizedCaseInsensitiveContains(query) == true { return true }
+}
 
-        let dateText = visit.arrivalDate.formatted(date: .long, time: .shortened)
-        let numericDateText = visit.arrivalDate.formatted(date: .numeric, time: .shortened)
-        return dateText.localizedCaseInsensitiveContains(query)
-            || numericDateText.localizedCaseInsensitiveContains(query)
+struct MovesVisitSearchResults: Sendable {
+    let locations: [MovesLocationSummary]
+    let visits: [StatisticsVisit]
+
+    static let empty = Self(locations: [], visits: [])
+}
+
+/// Formats each date once per history, locale and display time zone. Queries
+/// visit each record once and derive the corresponding location groups as they go.
+struct MovesVisitSearchIndex: Sendable {
+    private struct Entry: Sendable {
+        let visit: StatisticsVisit
+        let group: Int?
+        let title: String
+        let note: String?
+        let date: String
+        let numericDate: String
     }
+
+    private let locale: Locale
+    private let locations: [MovesLocationSummary]
+    private let entries: [Entry]
+
+    init(snapshot: MovesStatisticsSnapshot, locale: Locale = .current, timeZone: TimeZone = .current) throws {
+        self.locale = locale
+        locations = snapshot.locations
+        var groupByVisit: [UUID: Int] = [:]
+        for (group, location) in locations.enumerated() {
+            try Task.checkCancellation()
+            for visit in location.visits { groupByVisit[visit.id] = group }
+        }
+        let date = Date.FormatStyle(date: .long, time: .shortened, locale: locale, timeZone: timeZone)
+        let numericDate = Date.FormatStyle(date: .numeric, time: .shortened, locale: locale, timeZone: timeZone)
+        entries = try snapshot.visits.map { visit in
+            try Task.checkCancellation()
+            return Entry(
+                visit: visit, group: groupByVisit[visit.id],
+                title: Self.folded(visit.displayTitle, locale: locale),
+                note: visit.comment.map { Self.folded($0, locale: locale) },
+                date: Self.folded(visit.arrivalDate.formatted(date), locale: locale),
+                numericDate: Self.folded(visit.arrivalDate.formatted(numericDate), locale: locale)
+            )
+        }
+    }
+
+    func results(matching query: String) throws -> MovesVisitSearchResults {
+        let term = Self.folded(query.trimmingCharacters(in: .whitespacesAndNewlines), locale: locale)
+        guard !term.isEmpty else { return .empty }
+        var matchedGroups = IndexSet()
+        var matches: [StatisticsVisit] = []
+        for (index, entry) in entries.enumerated() {
+            if index.isMultiple(of: 128) { try Task.checkCancellation() }
+            guard entry.title.contains(term) || entry.note?.contains(term) == true
+                    || entry.date.contains(term) || entry.numericDate.contains(term) else { continue }
+            matches.append(entry.visit)
+            if let group = entry.group { matchedGroups.insert(group) }
+        }
+        return MovesVisitSearchResults(locations: matchedGroups.map { locations[$0] }, visits: matches)
+    }
+
+    private static func folded(_ text: String, locale: Locale) -> String {
+        text.folding(options: .caseInsensitive, locale: locale)
+    }
+}
+
+enum MovesVisitSearchRowID: Hashable, Sendable {
+    case location(String)
+    case visit(UUID)
+}
+
+@MainActor
+@Observable
+final class MovesVisitSearchSession {
+    var text = ""
+    var visibleRow: MovesVisitSearchRowID?
 }
 
 /// Reads the whole history away from the UI. Create it with `makeBackgroundWorker`.
@@ -402,21 +456,38 @@ struct MovesStatisticsSearchView: View {
         var id: String { rawValue }
     }
 
+    private struct SearchFormat: Equatable, Sendable {
+        let revision: Int
+        let locale: Locale
+        let timeZone: TimeZone
+    }
+
+    private struct SearchRequest: Equatable, Sendable {
+        let text: String
+        let format: SearchFormat
+    }
+
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
     @Query(sort: \KnownLocation.name, order: .forward)
     private var knownLocations: [KnownLocation]
-    @Query(sort: \DayTimeline.dayStart, order: .forward)
-    private var queriedDayTimelines: [DayTimeline]
     @EnvironmentObject private var importedRouteDataSummary: ImportedRouteDataSummaryStore
 
-    private let initialDayTimelines: [DayTimeline]
+    @Bindable private var visitSearchSession: MovesVisitSearchSession
     private let initialDate: Date
     private let onSelectDay: ((Date) -> Void)?
-    @State private var snapshot: MovesStatisticsSnapshot
+    private let onOpenVisitInTimeline: (UUID) -> Void
+    @State private var snapshot = MovesStatisticsSnapshot.empty
     @State private var isLoadingSnapshot = true
     @State private var snapshotRevision = 0
+    @State private var loadedSnapshotRevision = 0
 
-    @State private var visitSearchText = ""
+    @State private var visitSearchIndex: MovesVisitSearchIndex?
+    @State private var indexedFormat: SearchFormat?
+    @State private var visitResults = MovesVisitSearchResults.empty
+    @State private var publishedSearchText: String?
+    @State private var visitScrollPosition = ScrollPosition(idType: MovesVisitSearchRowID.self)
     @State private var originKey: String?
     @State private var destinationKey: String?
     @State private var includesIndirectConnections = true
@@ -424,23 +495,23 @@ struct MovesStatisticsSearchView: View {
     @State private var endpointBeingSelected: ConnectionEndpoint?
 
     init(
-        dayTimelines: [DayTimeline],
+        visitSearchSession: MovesVisitSearchSession,
         initialDate: Date = .now,
-        onSelectDay: ((Date) -> Void)? = nil
+        onSelectDay: ((Date) -> Void)? = nil,
+        onOpenVisitInTimeline: @escaping (UUID) -> Void
     ) {
-        self.initialDayTimelines = dayTimelines
+        self.visitSearchSession = visitSearchSession
         self.initialDate = initialDate
         self.onSelectDay = onSelectDay
-        _snapshot = State(initialValue: .empty)
+        self.onOpenVisitInTimeline = onOpenVisitInTimeline
     }
 
-    private var dayTimelines: [DayTimeline] {
-        (queriedDayTimelines.isEmpty ? initialDayTimelines : queriedDayTimelines)
-            .filter { !$0.isDeleted && $0.modelContext != nil }
-    }
-
-    private var dayTimelineSignature: String {
-        "\(snapshotRevision)|" + dayTimelines.map(\.dayKey).joined(separator: "|")
+    private var visitSearchRequest: SearchRequest {
+        SearchRequest(
+            text: visitSearchSession.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            format: SearchFormat(revision: loadedSnapshotRevision, locale: locale,
+                                 timeZone: TimelineDisplayZone.fixed ?? timeZone)
+        )
     }
 
     var body: some View {
@@ -452,32 +523,26 @@ struct MovesStatisticsSearchView: View {
                 selection: endpoint == .origin ? $originKey : $destinationKey
             )
         }
-        .onReceive(NotificationCenter.default.publisher(for: .movesMoveDataDidChange)
-            .merge(with: NotificationCenter.default.publisher(for: .movesVisitedPlaceDidChange),
-                   NotificationCenter.default.publisher(for: .movesTimelineDidChange),
-                   NotificationCenter.default.publisher(for: .movesImportedRouteDataDidChange),
-                   // Edits made on the screens pushed from here.
-                   NotificationCenter.default.publisher(for: ModelContext.didSave, object: modelContext))
-            .receive(on: DispatchQueue.main)) { _ in
-            snapshotRevision &+= 1
+        .task {
+            for await change in TimelineNotificationCoalescer.presentationChanges() {
+                guard !Task.isCancelled else { return }
+                if !change.names.isDisjoint(with: [.movesMoveDataDidChange, .movesVisitedPlaceDidChange,
+                                                  .movesImportedRouteDataDidChange, .movesCloudKitImportObserved]) {
+                    snapshotRevision &+= 1
+                }
+            }
         }
         .onAppear(perform: selectCommuteDefaultsIfAvailable)
-        .task(id: dayTimelineSignature) {
-            guard !dayTimelines.isEmpty else {
-                snapshot = .empty
-                isLoadingSnapshot = false
-                return
-            }
-            // One edit or import batch posts several notifications.
-            if snapshotRevision > 0 {
-                try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled else { return }
-            }
+        .task(id: snapshotRevision) {
+            let revision = snapshotRevision
             let container = modelContext.container
             let worker = await makeBackgroundWorker { MovesStatisticsWorker(modelContainer: container) }
             let rebuilt = try? await inBackground { try await worker.snapshot() }
-            guard !Task.isCancelled else { return }
-            if let rebuilt { snapshot = rebuilt }
+            guard !Task.isCancelled, revision == snapshotRevision else { return }
+            if let rebuilt {
+                snapshot = rebuilt
+                loadedSnapshotRevision &+= 1
+            }
             isLoadingSnapshot = false
             selectCommuteDefaultsIfAvailable()
         }
@@ -722,7 +787,6 @@ struct MovesStatisticsSearchView: View {
                 StatisticsRecordDetailView(
                     kind: kind,
                     summary: summary,
-                    dayTimeline: dayTimeline(for: summary),
                     onSelectDay: onSelectDay
                 )
             } label: {
@@ -744,11 +808,6 @@ struct MovesStatisticsSearchView: View {
                 tint: tint
             )
         }
-    }
-
-    private func dayTimeline(for summary: TimelineDaySummary) -> DayTimeline? {
-        let key = DayTimeline.makeDayKey(for: summary.dayStart)
-        return dayTimelines.first { $0.dayKey == key }
     }
 
     private func createShareRow(
@@ -781,57 +840,123 @@ struct MovesStatisticsSearchView: View {
     }
 
     private var visitsView: some View {
-        let locations = snapshot.filteredLocations(matching: visitSearchText)
-        let visits = snapshot.filteredVisits(matching: visitSearchText)
-
+        let request = visitSearchRequest
         return ScrollView {
-            LazyVStack(spacing: 14) {
-                if visitSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if request.text.isEmpty {
                     SettingsCard(title: "Search Visits") {
                         Label("Search by place, note, or date", systemImage: "magnifyingglass")
                             .foregroundStyle(.secondary)
                         Text("Try a location such as Hamburg, a note, or a date from your history.")
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                } else if locations.isEmpty && visits.isEmpty {
-                    ContentUnavailableView.search(text: visitSearchText)
-                        .panelSurface()
+                } else if visitResults.locations.isEmpty && visitResults.visits.isEmpty {
+                    if publishedSearchText == request.text {
+                        ContentUnavailableView.search(text: request.text)
+                            .panelSurface()
+                    }
                 } else {
-                    if !locations.isEmpty {
-                        SettingsCard(title: "Locations") {
-                            ForEach(locations.prefix(20)) { location in
-                                NavigationLink {
-                                    KnownLocationEditorView(
-                                        knownLocation: knownLocation(for: location),
-                                        suggestedLocation: regularPlaceSummary(for: location)
-                                    )
-                                } label: {
-                                    LocationSummaryRow(location: location, rank: nil)
-                                }
-                                .buttonStyle(.plain)
+                    if !visitResults.locations.isEmpty {
+                        Text("Locations")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(visitResults.locations) { location in
+                            NavigationLink {
+                                KnownLocationEditorView(
+                                    knownLocation: knownLocation(for: location),
+                                    suggestedLocation: regularPlaceSummary(for: location)
+                                )
+                            } label: {
+                                LocationSummaryRow(location: location, rank: nil)
+                                    .panelSurface()
                             }
+                            .buttonStyle(.plain)
+                            .id(MovesVisitSearchRowID.location(location.id))
                         }
                     }
 
-                    if !visits.isEmpty {
-                        SettingsCard(title: "Visits") {
-                            ForEach(visits.prefix(250)) { visit in
-                                NavigationLink {
-                                    StatisticsPlaceDestination(placeID: visit.id)
-                                } label: {
-                                    VisitSearchResultRow(place: visit)
-                                }
-                                .buttonStyle(.plain)
+                    if !visitResults.visits.isEmpty {
+                        Text("Visits")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(visitResults.visits) { visit in
+                            NavigationLink {
+                                StatisticsPlaceDestination(placeID: visit.id, openInTimeline: onOpenVisitInTimeline)
+                            } label: {
+                                VisitSearchResultRow(place: visit, locale: locale, timeZone: request.format.timeZone)
+                                    .panelSurface()
                             }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Open in Timeline", systemImage: "calendar.badge.clock") {
+                                    onOpenVisitInTimeline(visit.id)
+                                }
+                            }
+                            .id(MovesVisitSearchRowID.visit(visit.id))
                         }
                     }
                 }
             }
+            .scrollTargetLayout()
             .padding(.horizontal, 14)
             .padding(.bottom, 18)
         }
-        .searchable(text: $visitSearchText, prompt: "Location, note, or date")
+        .scrollPosition($visitScrollPosition, anchor: .top)
+        .onChange(of: visitScrollPosition.viewID(type: MovesVisitSearchRowID.self)) { _, id in
+            if let id, visitScrollPosition.isPositionedByUser, publishedSearchText == request.text {
+                visitSearchSession.visibleRow = id
+            }
+        }
+        .searchable(text: $visitSearchSession.text, prompt: "Location, note, or date")
+        .onChange(of: visitSearchSession.text) { _, _ in
+            visitSearchSession.visibleRow = nil
+        }
+        .task(id: request) {
+            await runVisitSearch(request)
+        }
+    }
+
+    private func runVisitSearch(_ request: SearchRequest) async {
+        guard !request.text.isEmpty else {
+            visitResults = .empty
+            publishedSearchText = nil
+            return
+        }
+        guard !isLoadingSnapshot else { return }
+        do {
+            if publishedSearchText != request.text {
+                try await Task.sleep(for: .milliseconds(120))
+            }
+            let index: MovesVisitSearchIndex
+            if let visitSearchIndex, indexedFormat == request.format {
+                index = visitSearchIndex
+            } else {
+                let source = snapshot
+                let format = request.format
+                index = try await inBackground {
+                    try MovesVisitSearchIndex(snapshot: source, locale: format.locale, timeZone: format.timeZone)
+                }
+                guard !Task.isCancelled, request == visitSearchRequest else { return }
+                visitSearchIndex = index
+                indexedFormat = request.format
+            }
+            let text = request.text
+            let matches = try await inBackground { try index.results(matching: text) }
+            guard !Task.isCancelled, request == visitSearchRequest else { return }
+            let isNewQuery = publishedSearchText != text
+            visitResults = matches
+            publishedSearchText = text
+            if isNewQuery {
+                if let saved = visitSearchSession.visibleRow {
+                    visitScrollPosition.scrollTo(id: saved, anchor: .top)
+                } else {
+                    visitScrollPosition.scrollTo(edge: .top)
+                }
+            }
+        } catch {
+            // Replacing a query or leaving Search cancels pending indexing and filtering.
+        }
     }
 
     private var connectionsView: some View {

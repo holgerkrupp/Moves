@@ -1,6 +1,7 @@
 import CoreLocation
 import CoreTransferable
 import Foundation
+import Observation
 import OSLog
 import SwiftData
 import SwiftUI
@@ -355,8 +356,9 @@ private struct VisibleTimelinePage: Identifiable {
 /// Keeps the launch pager independent of the number of DayTimeline records in the store.
 /// SwiftData's unbounded @Query used to fetch every day before the first page could scroll.
 @MainActor
-final class TimelineDayWindowStore: ObservableObject {
-    static let pagerWindowSize = 5
+@Observable
+final class TimelineDayWindowStore {
+    nonisolated static let pagerWindowSize = 5
     nonisolated static let recentSidebarWindowSize = 60
 
     struct LaunchQueryCounts: Equatable {
@@ -365,38 +367,295 @@ final class TimelineDayWindowStore: ObservableObject {
         var loadedTodaySelections = 0
     }
 
-    @Published private(set) var pagerDays: [DayTimeline] = []
-    @Published private(set) var recentDays: [DayTimeline] = []
-    /// Hydrated independently of the bounded pager so Today can publish its first
-    /// row while navigation and sidebar metadata are still loading.
-    @Published private(set) var todayDay: DayTimeline?
-    @Published private(set) var hasOlderDays = false
-    @Published private(set) var hasNewerDays = false
+    enum Outcome: Equatable {
+        case loaded
+        case missing
+        case superseded
+        case readFailed
+    }
+
+    enum RequestKind: Equatable {
+        case selection, refresh, prefetch
+    }
+
+    private(set) var pagerDays: [DayTimeline] = []
+    private(set) var recentDays: [DayTimeline] = []
+    /// Hydrated independently so Today can show before the pager index is ready.
+    private(set) var todayDay: DayTimeline?
+    private(set) var selectedDayKey = ""
+    private(set) var focusedPlaceID: UUID?
+    private(set) var hasOlderDays = false
+    private(set) var hasNewerDays = false
     private(set) var launchQueryCounts = LaunchQueryCounts()
 
-    private var modelContext: ModelContext?
-    private var navigationWorker: TimelineDayNavigationWorker?
-    private let asyncRequestGate = TimelineDayNavigationRequestGate()
-    private var initialLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var modelContext: ModelContext?
+    @ObservationIgnored private var navigationWorker: TimelineDayNavigationWorker?
+    @ObservationIgnored private let requestGate = TimelineDayNavigationRequestGate()
+    @ObservationIgnored private var requestKind: RequestKind?
+    @ObservationIgnored private var activeRequest: Task<Outcome, Never>?
+    @ObservationIgnored private var refreshAfterSelection = false
+    @ObservationIgnored private var requiresHydration = false
+    @ObservationIgnored private var initialLoadTask: Task<Outcome, Never>?
+    @ObservationIgnored private var knownDayKeys = Set<String>()
+
+    // The hook lets tests suspend or fail a read after request ownership has been acquired.
+    private let beforeRead: (@MainActor (RequestKind) async throws -> Void)?
+
+    init(beforeRead: (@MainActor (RequestKind) async throws -> Void)? = nil) {
+        self.beforeRead = beforeRead
+    }
+
+    var isNavigating: Bool { requestKind == .selection }
+
+    func prepare(using modelContext: ModelContext) {
+        guard self.modelContext == nil else { return }
+        self.modelContext = modelContext
+        refreshToday()
+    }
 
     func loadInitial(using modelContext: ModelContext) async {
         MovesStartupInstrumentation.event("initialTimelineWindowLoadStart")
         let state = MovesStartupInstrumentation.signposter.beginInterval("initialTimelineWindowLoad")
-        self.modelContext = modelContext
-        // Today must not wait for anything asynchronous.
-        hydrateToday(using: modelContext)
+        defer { MovesStartupInstrumentation.signposter.endInterval("initialTimelineWindowLoad", state) }
+        prepare(using: modelContext)
         if pagerDays.isEmpty {
             if initialLoadTask == nil {
                 launchQueryCounts.initialRecentWindowFetches += 1
-                initialLoadTask = Task { @MainActor in
-                    defer { initialLoadTask = nil }
-                    await reloadLatestInBackground()
-                    MovesStartupInstrumentation.event("initialTimelineWindowLoadEnd")
+                initialLoadTask = reloadPreserving(dayKey: todayDay?.dayKey)
+            }
+            _ = await initialLoadTask?.value
+            initialLoadTask = nil
+        }
+    }
+
+    /// Selects a day already included in the bounded pager without issuing another query.
+    @discardableResult
+    func selectLoadedDay(dayKey: String) -> Bool {
+        guard pagerDays.contains(where: { $0.dayKey == dayKey }) else { return false }
+        requestGate.begin()
+        activeRequest?.cancel()
+        activeRequest = nil
+        requestKind = nil
+        if dayKey == todayDay?.dayKey {
+            launchQueryCounts.loadedTodaySelections += 1
+        }
+        setSelection(dayKey)
+        scheduleDeferredRefreshIfNeeded()
+        return true
+    }
+
+    @discardableResult
+    func navigate(toDayKey dayKey: String) -> Task<Outcome, Never>? {
+        if selectLoadedDay(dayKey: dayKey) { return nil }
+        let knownDay = recentDays.first(where: { $0.dayKey == dayKey }) ?? (todayDay?.dayKey == dayKey ? todayDay : nil)
+        return navigate(to: .dayKey(dayKey, knownDay.map(TimelineDayNavigationMetadata.init)))
+    }
+
+    @discardableResult
+    func navigate(to date: Date) -> Task<Outcome, Never>? {
+        let key = DayTimeline.makeDayKey(for: date)
+        if selectLoadedDay(dayKey: key) { return nil }
+        return navigate(to: .date(date))
+    }
+
+    @discardableResult
+    func navigate(toPlaceID placeID: UUID) -> Task<Outcome, Never>? {
+        navigate(to: .place(placeID))
+    }
+
+    @discardableResult
+    func selectAdjacent(older: Bool) -> Task<Outcome, Never>? {
+        guard let index = pagerDays.firstIndex(where: { $0.dayKey == selectedDayKey }) else { return nil }
+        let adjacent = index + (older ? -1 : 1)
+        if pagerDays.indices.contains(adjacent) {
+            selectLoadedDay(dayKey: pagerDays[adjacent].dayKey)
+            return nil
+        }
+        return requestAdjacent(older: older, preserving: selectedDayKey, selecting: true)
+    }
+
+    func refreshToday(force: Bool = false) {
+        guard let modelContext else { return }
+        let todayKey = DayTimeline.makeDayKey(for: .now)
+        guard force || todayDay?.dayKey != todayKey else { return }
+        let descriptor = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == todayKey })
+        if let models = try? modelContext.fetch(descriptor) {
+            todayDay = Self.preferredDay(among: models)
+        }
+        if todayDay != nil { MovesStartupInstrumentation.event("todayTimelineHydrated") }
+    }
+
+    /// Known-day edits only change the presentation. Imports, sync, and changes
+    /// mentioning new day keys may change the sidebar or the pager bounds.
+    func refreshIfDayIndexChanged(affectedDayKeys: Set<String>?) {
+        if let affectedDayKeys, affectedDayKeys.isSubset(of: knownDayKeys) { return }
+        reloadPreserving(dayKey: selectedDayKey)
+    }
+
+    @discardableResult
+    func reloadPreserving(dayKey: String?, rehydrate: Bool = false) -> Task<Outcome, Never>? {
+        requiresHydration = requiresHydration || rehydrate
+        guard requestKind != .selection else {
+            refreshAfterSelection = true
+            return nil
+        }
+        let key = dayKey.flatMap { $0.isEmpty ? nil : $0 }
+        return run(.refresh) { [self] worker, request in
+            let result = try await inBackground(priority: .utility) {
+                try await worker.preservingWindow(dayKey: key, limit: Self.pagerWindowSize, sidebarLimit: Self.recentSidebarWindowSize)
+            }
+            guard owns(request) else { return .superseded }
+            let preservesSelection = result.window.days.contains { $0.dayKey == key }
+            let replacementKey = preservesSelection ? key : result.window.days.last?.dayKey
+            try publish(
+                result.window, sidebar: result.recentDays, requiredKey: replacementKey,
+                forceHydration: requiresHydration
+            )
+            requiresHydration = false
+            // The worker queried by key. A missing key is the only condition that
+            // lets this refresh select a fallback. Errors retain visible content.
+            if selectedDayKey != replacementKey { setSelection(replacementKey ?? "") }
+            MovesStartupInstrumentation.event("initialTimelineWindowLoadEnd")
+            return .loaded
+        }
+    }
+
+    /// A queued prefetch can never supersede a selection or a refresh.
+    @discardableResult
+    func prefetch(around index: Int) -> Task<Outcome, Never>? {
+        guard requestKind == nil, pagerDays.indices.contains(index),
+              pagerDays[index].dayKey == selectedDayKey else { return nil }
+        if index <= 1, hasOlderDays {
+            return requestAdjacent(older: true, preserving: selectedDayKey, selecting: false)
+        }
+        if index >= pagerDays.count - 2, hasNewerDays {
+            return requestAdjacent(older: false, preserving: selectedDayKey, selecting: false)
+        }
+        return nil
+    }
+
+    // Used by the window tests to exercise sliding independently of selecting.
+    func loadAdjacentInBackground(older: Bool, preserving dayKey: String) async -> DayTimeline? {
+        guard let work = requestAdjacent(older: older, preserving: dayKey, selecting: false),
+              await work.value == .loaded else { return nil }
+        return older ? pagerDays.first : pagerDays.last
+    }
+
+    private enum Destination: Sendable {
+        case dayKey(String, TimelineDayNavigationMetadata?)
+        case date(Date)
+        case place(UUID)
+    }
+
+    private func navigate(to destination: Destination) -> Task<Outcome, Never>? {
+        run(.selection) { [self] worker, request in
+            launchQueryCounts.explicitWindowReloads += 1
+            MovesStartupInstrumentation.event("dayTimelineExplicitWindowReload")
+            let result = try await inBackground { [limit = Self.pagerWindowSize] in
+                switch destination {
+                case .dayKey(let key, let knownDay):
+                    try await worker.selection(dayKey: key, knownDay: knownDay, limit: limit)
+                case .date(let date):
+                    try await worker.selection(date: date, limit: limit)
+                case .place(let placeID):
+                    try await worker.selection(placeID: placeID, limit: limit)
                 }
             }
-            await initialLoadTask?.value
+            guard owns(request) else { return .superseded }
+            guard let result else { return .missing }
+            // A search hit in the existing pager still resolves its owning day
+            // in the store, and then reuses the same page identity.
+            try publish(result.window, requiredKey: result.selectedDayKey)
+            let placeID: UUID?
+            if case .place(let id) = destination { placeID = id } else { placeID = nil }
+            setSelection(result.selectedDayKey, focusedPlaceID: placeID)
+            return .loaded
         }
-        MovesStartupInstrumentation.signposter.endInterval("initialTimelineWindowLoad", state)
+    }
+
+    private func requestAdjacent(older: Bool, preserving key: String, selecting: Bool) -> Task<Outcome, Never>? {
+        guard let edge = older ? pagerDays.first : pagerDays.last else { return nil }
+        let edgeDate = edge.dayStart
+        return run(selecting ? .selection : .prefetch) { [self] worker, request in
+            let result = try await inBackground(priority: selecting ? .userInitiated : .utility) {
+                try await worker.adjacentPage(to: edgeDate, older: older)
+            }
+            guard owns(request) else { return .superseded }
+            guard let result else {
+                if older { hasOlderDays = false } else { hasNewerDays = false }
+                return .missing
+            }
+            guard let modelContext, let neighbor = try hydrate([result.day], in: modelContext).first else {
+                return .readFailed
+            }
+            var days = pagerDays
+            if older { days.insert(neighbor, at: 0) } else { days.append(neighbor) }
+            let evictsDay = days.count > Self.pagerWindowSize
+            if evictsDay {
+                if older { days.removeLast() } else { days.removeFirst() }
+            }
+            guard days.contains(where: { $0.dayKey == key }) else { return .superseded }
+            pagerDays = days
+            rememberLoadedDays(reset: false)
+            if older {
+                hasOlderDays = result.hasMore
+                hasNewerDays = hasNewerDays || evictsDay
+            } else {
+                hasOlderDays = hasOlderDays || evictsDay
+                hasNewerDays = result.hasMore
+            }
+            if selecting { setSelection(neighbor.dayKey) }
+            return .loaded
+        }
+    }
+
+    private func run(
+        _ kind: RequestKind,
+        operation: @escaping @MainActor (TimelineDayNavigationWorker, TimelineDayNavigationRequestGate.Token) async throws -> Outcome
+    ) -> Task<Outcome, Never>? {
+        guard kind != .prefetch || requestKind == nil else { return nil }
+        let request = requestGate.begin()
+        activeRequest?.cancel()
+        requestKind = kind
+        let task = Task<Outcome, Never> { @MainActor in
+            defer {
+                if requestGate.isCurrent(request) {
+                    activeRequest = nil
+                    requestKind = nil
+                    if kind == .selection {
+                        refreshAfterSelection = refreshAfterSelection || (recentDays.isEmpty && !pagerDays.isEmpty)
+                        scheduleDeferredRefreshIfNeeded()
+                    }
+                }
+            }
+            guard owns(request) else { return .superseded }
+            do {
+                try await beforeRead?(kind)
+                guard owns(request) else { return .superseded }
+                guard let worker = await backgroundNavigationWorker() else { return .readFailed }
+                guard owns(request) else { return .superseded }
+                return try await operation(worker, request)
+            } catch {
+                return owns(request) ? .readFailed : .superseded
+            }
+        }
+        activeRequest = task
+        return task
+    }
+
+    private func owns(_ request: TimelineDayNavigationRequestGate.Token) -> Bool {
+        !Task.isCancelled && requestGate.isCurrent(request)
+    }
+
+    private func scheduleDeferredRefreshIfNeeded() {
+        guard refreshAfterSelection else { return }
+        refreshAfterSelection = false
+        reloadPreserving(dayKey: selectedDayKey)
+    }
+
+    private func setSelection(_ dayKey: String, focusedPlaceID placeID: UUID? = nil) {
+        focusedPlaceID = placeID
+        selectedDayKey = dayKey
     }
 
     private func backgroundNavigationWorker() async -> TimelineDayNavigationWorker? {
@@ -407,152 +666,48 @@ final class TimelineDayWindowStore: ObservableObject {
         return navigationWorker
     }
 
-    private func hydrateToday(using modelContext: ModelContext) {
-        let todayStart = Calendar.current.startOfDay(for: .now)
-        let todayKey = DayTimeline.makeDayKey(for: todayStart)
-        let descriptor = FetchDescriptor<DayTimeline>(
-            predicate: #Predicate { $0.dayKey == todayKey }
-        )
-        todayDay = (try? modelContext.fetch(descriptor)).flatMap(Self.preferredDay)
-        if todayDay != nil {
-            MovesStartupInstrumentation.event("todayTimelineHydrated")
+    private func publish(
+        _ window: TimelineDayNavigationWindow,
+        sidebar: [TimelineDayNavigationMetadata]? = nil,
+        requiredKey: String? = nil,
+        forceHydration: Bool = false
+    ) throws {
+        guard let modelContext else { throw DayHydrationFailed() }
+        let pagerChanged = forceHydration || pagerDays.map(TimelineDayNavigationMetadata.init) != window.days
+        let sidebarChanged = sidebar.map { forceHydration || recentDays.map(TimelineDayNavigationMetadata.init) != $0 } ?? false
+        if pagerChanged || sidebarChanged {
+            let metadata = (pagerChanged ? window.days : []) + (sidebarChanged ? sidebar ?? [] : [])
+            let byKey = Dictionary(uniqueKeysWithValues: try hydrate(metadata, in: modelContext).map { ($0.dayKey, $0) })
+            let updated = pagerChanged ? window.days.compactMap { byKey[$0.dayKey] }.uniquedByDayKey : pagerDays
+            if let requiredKey, !updated.contains(where: { $0.dayKey == requiredKey }) {
+                throw DayHydrationFailed()
+            }
+            if pagerChanged { pagerDays = updated }
+            if sidebarChanged, let sidebar { recentDays = sidebar.compactMap { byKey[$0.dayKey] }.uniquedByDayKey }
+        } else if let requiredKey, !pagerDays.contains(where: { $0.dayKey == requiredKey }) {
+            throw DayHydrationFailed()
+        }
+        if hasOlderDays != window.hasOlderDays { hasOlderDays = window.hasOlderDays }
+        if hasNewerDays != window.hasNewerDays { hasNewerDays = window.hasNewerDays }
+        rememberLoadedDays(reset: sidebar != nil)
+    }
+
+    private func rememberLoadedDays(reset: Bool) {
+        if reset { knownDayKeys = Set(recentDays.map(\.dayKey)) }
+        knownDayKeys.formUnion(pagerDays.map(\.dayKey))
+        // Bound day metadata bookkeeping as the user browses a large history.
+        if knownDayKeys.count > Self.recentSidebarWindowSize * 2 {
+            knownDayKeys = Set((recentDays + pagerDays).map(\.dayKey))
         }
     }
 
-    /// Selects a day already included in the bounded pager without issuing another query.
-    @discardableResult
-    func selectLoadedDay(dayKey: String) -> Bool {
-        guard pagerDays.contains(where: { $0.dayKey == dayKey }) else { return false }
-        launchQueryCounts.loadedTodaySelections += 1
-        return true
-    }
-
-    /// Executes navigation reads on a dedicated SwiftData context. Only the compact
-    /// day index crosses the actor boundary; visible models are hydrated by stable key.
-    @MainActor
-    func reloadLatestInBackground() async {
-        guard let worker = await backgroundNavigationWorker(), let modelContext else { return }
-        let request = nextAsyncRequest()
-        do {
-            let result = try await inBackground { [limit = Self.pagerWindowSize, sidebarLimit = Self.recentSidebarWindowSize] in
-                try await worker.recentWindowAndDays(limit: limit, sidebarLimit: sidebarLimit)
-            }
-            guard asyncRequestGate.isCurrent(request) else { return }
-            let days = try hydrate(result.window.days, in: modelContext)
-            let recent = try hydrate(result.recentDays, in: modelContext)
-            guard asyncRequestGate.isCurrent(request) else { return }
-            pagerDays = days
-            recentDays = recent
-            hasOlderDays = result.window.hasOlderDays
-            hasNewerDays = result.window.hasNewerDays
-        } catch {
-            guard asyncRequestGate.isCurrent(request) else { return }
-            pagerDays = []
-            recentDays = []
-            hasOlderDays = false
-            hasNewerDays = false
-        }
-    }
-
-    @MainActor
-    func loadWindowInBackground(around date: Date, refreshRecentDays: Bool = false) async -> Bool {
-        await loadWindowInBackground(around: date, refreshRecentDays: refreshRecentDays, request: nextAsyncRequest())
-    }
-
-    @MainActor
-    private func loadWindowInBackground(
-        around date: Date,
-        refreshRecentDays: Bool,
-        request: TimelineDayNavigationRequestGate.Token
-    ) async -> Bool {
-        guard let worker = await backgroundNavigationWorker(), let modelContext else { return false }
-        launchQueryCounts.explicitWindowReloads += 1
-        MovesStartupInstrumentation.event("dayTimelineExplicitWindowReload")
-        do {
-            guard let center = try await inBackground({ try await worker.nearestDay(to: date) }) else { return false }
-            guard asyncRequestGate.isCurrent(request) else { return false }
-            let window = try await inBackground { [limit = Self.pagerWindowSize] in
-                try await worker.window(around: center.dayStart, limit: limit)
-            }
-            let sidebar = refreshRecentDays
-                ? try await inBackground { [limit = Self.recentSidebarWindowSize] in try await worker.newestDays(limit: limit) }
-                : nil
-            guard asyncRequestGate.isCurrent(request) else { return false }
-            let days = try hydrate(window.days, in: modelContext)
-            let recent = try sidebar.map { try hydrate($0, in: modelContext) }
-            guard asyncRequestGate.isCurrent(request) else { return false }
-            pagerDays = days
-            if let recent { recentDays = recent }
-            hasOlderDays = window.hasOlderDays
-            hasNewerDays = window.hasNewerDays
-            return !days.isEmpty
-        } catch { return false }
-    }
-
-    @MainActor
-    func loadDayKeyInBackground(_ dayKey: String) async -> Bool {
-        let request = nextAsyncRequest()
-        guard let worker = await backgroundNavigationWorker() else { return false }
-        guard let day = try? await inBackground({ try await worker.day(dayKey: dayKey) }), asyncRequestGate.isCurrent(request) else { return false }
-        return await loadWindowInBackground(around: day.dayStart, refreshRecentDays: false, request: request)
-    }
-
-    @MainActor
-    func loadPlaceDayInBackground(_ placeID: UUID) async -> String? {
-        let request = nextAsyncRequest()
-        guard let worker = await backgroundNavigationWorker() else { return nil }
-        guard let day = try? await inBackground({ try await worker.day(containingPlaceID: placeID) }),
-              asyncRequestGate.isCurrent(request),
-              await loadWindowInBackground(around: day.dayStart, refreshRecentDays: false, request: request) else { return nil }
-        return day.dayKey
-    }
-
-    @MainActor
-    func loadAdjacentInBackground(older: Bool, preserving dayKey: String) async -> DayTimeline? {
-        guard let worker = await backgroundNavigationWorker(), let modelContext,
-              let edge = older ? pagerDays.first : pagerDays.last else { return nil }
-        let request = nextAsyncRequest()
-        do {
-            // Fetch one neighbor with an edge-bounded query, then hydrate only that row.
-            let probe = try await inBackground { [limit = Self.pagerWindowSize + 2] in
-                try await worker.window(around: edge.dayStart, limit: limit)
-            }
-            let candidate = older
-                ? probe.days.last(where: { $0.dayStart < edge.dayStart })
-                : probe.days.first(where: { $0.dayStart > edge.dayStart })
-            guard let candidate, asyncRequestGate.isCurrent(request) else { return nil }
-            let neighbor = try hydrate([candidate], in: modelContext).first
-            guard let neighbor, asyncRequestGate.isCurrent(request) else { return nil }
-            if older {
-                pagerDays.insert(neighbor, at: 0)
-                if pagerDays.count > Self.pagerWindowSize { pagerDays.removeLast() }
-            } else {
-                pagerDays.append(neighbor)
-                if pagerDays.count > Self.pagerWindowSize { pagerDays.removeFirst() }
-            }
-            // The probe is centered on the old edge, so its flags describe the
-            // probe's outer bounds. Reconcile those bounds with the pager after
-            // insertion and eviction to avoid leaving a stale opposite-edge flag.
-            if let first = pagerDays.first, let last = pagerDays.last {
-                hasOlderDays = probe.hasOlderDays || (probe.days.first.map { $0.dayStart < first.dayStart } ?? false)
-                hasNewerDays = probe.hasNewerDays || (probe.days.last.map { $0.dayStart > last.dayStart } ?? false)
-            }
-            _ = dayKey // Selection stays key-based while the bounded window slides.
-            return neighbor
-        } catch { return nil }
-    }
-
-    private func nextAsyncRequest() -> TimelineDayNavigationRequestGate.Token {
-        asyncRequestGate.begin()
-    }
+    private struct DayHydrationFailed: Error {}
 
     private func hydrate(_ metadata: [TimelineDayNavigationMetadata], in context: ModelContext) throws -> [DayTimeline] {
         let keys = Set(metadata.map(\.dayKey))
         guard !keys.isEmpty else { return [] }
         let predicate = #Predicate<DayTimeline> { keys.contains($0.dayKey) }
         let models = try context.fetch(FetchDescriptor<DayTimeline>(predicate: predicate))
-        // Two devices can each create the same day before they sync, so keys may repeat
-        // until `mergeDuplicateDayTimelines` has run.
         let byKey = Dictionary(grouping: models, by: \.dayKey)
         var seen = Set<String>()
         return metadata.compactMap { day in
@@ -566,45 +721,13 @@ final class TimelineDayWindowStore: ObservableObject {
         guard days.count > 1 else { return days.first }
         return days.first(where: \.hasRecordedActivity) ?? days.first
     }
+}
 
-    func refreshToday() {
-        if let modelContext { hydrateToday(using: modelContext) }
+private extension Array where Element == DayTimeline {
+    var uniquedByDayKey: [Element] {
+        var seen = Set<String>()
+        return filter { seen.insert($0.dayKey).inserted }
     }
-
-    /// Replaces every held day after duplicates were merged, because merged copies are deleted.
-    func reloadAfterMerge(dayKey: String?) async {
-        refreshToday()
-        if let dayKey, await loadDayKeyInBackground(dayKey) { return }
-        await reloadLatestInBackground()
-    }
-
-    func reloadLatest() {
-        Task { @MainActor in await reloadLatestInBackground() }
-    }
-
-    func reloadPreserving(dayKey: String?) {
-        Task { @MainActor in
-            if let dayKey, await loadDayKeyInBackground(dayKey) { return }
-            await reloadLatestInBackground()
-        }
-    }
-
-    /// Prefetches beyond the selected page, keeping the selected day stable if the
-    /// bounded window has to slide.
-    func prefetch(around index: Int) -> Int? {
-        guard pagerDays.indices.contains(index) else { return nil }
-        let selectedKey = pagerDays[index].dayKey
-        Task { @MainActor in
-            if index <= 1, hasOlderDays { _ = await loadAdjacentInBackground(older: true, preserving: selectedKey) }
-            if let selectedIndex = pagerDays.firstIndex(where: { $0.dayKey == selectedKey }),
-               selectedIndex >= pagerDays.count - 2, hasNewerDays {
-                _ = await loadAdjacentInBackground(older: false, preserving: selectedKey)
-            }
-        }
-        return index
-    }
-
-
 }
 
 struct ContentView: View {
@@ -619,12 +742,11 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var locationServiceSyncManager: LocationServiceSyncManager
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var selectedDayKey = ""
-    @State private var selectedPageIndex = 0
-    @StateObject private var timelineWindow = TimelineDayWindowStore()
+    @State private var timelineWindow = TimelineDayWindowStore()
     @State private var isShowingSettings = false
     @State private var isShowingStatistics = false
     @State private var isShowingRouteTrackingSettings = false
@@ -649,7 +771,7 @@ struct ContentView: View {
     @State private var spotlightTask: Task<Void, Never>?
     @State private var widgetSnapshotTask: Task<Void, Never>?
     @State private var lastForegroundDayKey = ""
-    @State private var navigationIntentGeneration = 0
+    @State private var didRepairRecentMoveGaps = false
     /// Days whose gaps were already filled since their evidence last changed.
     /// Reconstruction runs on the main actor, so paging must not repeat it.
     @State private var gapFilledDayKeys: Set<String> = []
@@ -660,9 +782,7 @@ struct ContentView: View {
         timelineWindow.pagerDays
     }
 
-    private var recordedDaySignature: [String] {
-        recordedDayTimelines.map(\.dayKey)
-    }
+    private var selectedDayKey: String { timelineWindow.selectedDayKey }
 
     private var selectedDay: DayTimeline? {
         if !selectedDayKey.isEmpty {
@@ -694,8 +814,8 @@ struct ContentView: View {
         Binding(
             get: { selectedDayKey.isEmpty ? visibleTimelinePages.last?.day.dayKey ?? "" : selectedDayKey },
             set: { newKey in
-                guard !newKey.isEmpty else { return }
-                selectedDayKey = newKey
+                guard !newKey.isEmpty, newKey != selectedDayKey else { return }
+                timelineWindow.selectLoadedDay(dayKey: newKey)
             }
         )
     }
@@ -842,102 +962,41 @@ struct ContentView: View {
             Text(dayDeletionErrorMessage)
         }
         .task {
-            // Do not derive these maintenance triggers from the complete timeline. A bulk
-            // import can contain tens of thousands of related records, and evaluating a
-            // body-level signature would materialize and sort all of them on the main actor.
-            for await notification in TimelineNotificationCoalescer.events(
-                named: .movesLocationSamplesDidChange
-            ) {
+            for await change in TimelineNotificationCoalescer.presentationChanges() {
                 guard !Task.isCancelled else { return }
-                if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                    gapFilledDayKeys.subtract(affectedDayKeys)
-                    for dayKey in affectedDayKeys {
-                        TimelinePresentationCacheInvalidator.invalidate(dayKey: dayKey)
-                    }
-                    if affectedDayKeys.contains(selectedDayKey) {
-                        timelineWindow.reloadPreserving(dayKey: selectedDayKey)
+                if let affected = change.affectedDayKeys {
+                    for dayKey in affected { TimelinePresentationCacheInvalidator.invalidate(dayKey: dayKey) }
+                    if change.names.contains(.movesLocationSamplesDidChange) {
+                        gapFilledDayKeys.subtract(affected)
                     }
                 } else {
-                    gapFilledDayKeys.removeAll()
-                    TimelinePresentationCacheInvalidator.invalidateAll()
-                    timelineWindow.reloadPreserving(dayKey: selectedDayKey)
-                }
-                cloudDataPresencePublisher.publishSoon()
-            }
-        }
-        .task {
-            // Imported data is committed in batches. The importer emits this notification
-            // once the batch has reached its durable completion point, so the index is rebuilt
-            // once per import instead of once per SwiftData refresh.
-            for await _ in NotificationCenter.default.notifications(
-                named: .movesImportedRouteDataDidChange
-            ) {
-                guard !Task.isCancelled else { return }
-                TimelinePresentationCacheInvalidator.invalidateAll()
-                timelineWindow.reloadPreserving(dayKey: selectedDayKey)
-                cloudDataPresencePublisher.publishSoon()
-            }
-        }
-        .task {
-            // CloudKit imports can finish after the selected page has already loaded an
-            // empty local snapshot. Refresh only after the import transaction reports
-            // success so a cold launch cannot leave that temporary snapshot on screen.
-            for await _ in NotificationCenter.default.notifications(
-                named: .movesCloudKitImportObserved
-            ) {
-                guard !Task.isCancelled else { return }
-                gapFilledDayKeys.removeAll()
-                TimelinePresentationCacheInvalidator.invalidateAll()
-                timelineWindow.reloadPreserving(dayKey: selectedDayKey)
-                cloudDataPresencePublisher.publishSoon()
-            }
-        }
-        .task {
-            for await notification in TimelineNotificationCoalescer.events(
-                named: .movesVisitedPlaceDidChange
-            ) {
-                guard !Task.isCancelled else { return }
-                let objectIDs = notification.userInfo?["objectIDs"] as? [String] ?? []
-                VisitedPlaceSpotlightStateStore.enqueue(objectIDs.compactMap(UUID.init(uuidString:)))
-                if objectIDs.isEmpty, let id = notification.object as? UUID {
-                    VisitedPlaceSpotlightStateStore.enqueue([id])
-                }
-                if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                    for dayKey in affectedDayKeys {
-                        TimelinePresentationCacheInvalidator.invalidate(dayKey: dayKey)
+                    if !change.names.isDisjoint(with: [.movesImportedRouteDataDidChange, .movesCloudKitImportObserved]) {
+                        TimelinePresentationCacheInvalidator.removePersisted(dayKey: nil)
+                    } else {
+                        TimelinePresentationCacheInvalidator.invalidateAll()
                     }
-                    if affectedDayKeys.contains(selectedDayKey) {
-                        timelineWindow.reloadPreserving(dayKey: selectedDayKey)
+                    if !change.names.isDisjoint(with: [.movesLocationSamplesDidChange, .movesCloudKitImportObserved]) {
+                        gapFilledDayKeys.removeAll()
                     }
-                } else {
-                    TimelinePresentationCacheInvalidator.invalidateAll()
-                    timelineWindow.reloadPreserving(dayKey: selectedDayKey)
                 }
-                refreshSpotlightIndex()
-            }
-        }
-        .task {
-            for await notification in TimelineNotificationCoalescer.events(
-                named: .movesMoveDataDidChange
-            ) {
-                guard !Task.isCancelled else { return }
-                if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                    for dayKey in affectedDayKeys {
-                        TimelinePresentationCacheInvalidator.invalidate(dayKey: dayKey)
-                    }
-                    if affectedDayKeys.contains(selectedDayKey) {
-                        timelineWindow.reloadPreserving(dayKey: selectedDayKey)
-                    }
-                } else {
-                    TimelinePresentationCacheInvalidator.invalidateAll()
-                    timelineWindow.reloadPreserving(dayKey: selectedDayKey)
+
+                timelineWindow.refreshIfDayIndexChanged(affectedDayKeys: change.affectedDayKeys)
+                if change.names.contains(.movesVisitedPlaceDidChange) {
+                    VisitedPlaceSpotlightStateStore.enqueue(change.placeIDs)
+                    refreshSpotlightIndex()
                 }
-                cloudDataPresencePublisher.publishSoon()
+                if !change.names.isDisjoint(with: [
+                    .movesLocationSamplesDidChange, .movesMoveDataDidChange,
+                    .movesImportedRouteDataDidChange, .movesCloudKitImportObserved
+                ]) {
+                    cloudDataPresencePublisher.publishSoon()
+                }
             }
         }
         .onAppear {
             let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
             lastForegroundDayKey = todayKey
+            timelineWindow.prepare(using: modelContext)
             modelContext.undoManager = undoController.manager
         }
         .task {
@@ -946,6 +1005,9 @@ struct ContentView: View {
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             await MovesStartupMilestone.waitForFirstTimelineInteractive()
+            #if DEBUG && targetEnvironment(simulator)
+            guard TimelineSimulatorFixture.requested == nil else { return }
+            #endif
             await MovesStartupMilestone.waitForDeferredMaintenanceComplete()
             guard !Task.isCancelled, scenePhase == .active else { return }
             MovesStartupInstrumentation.event("deferredTimelineMaintenanceStart")
@@ -963,9 +1025,6 @@ struct ContentView: View {
             } catch {
                 print("Old raw data not deleted: \(error.localizedDescription)")
             }
-        }
-        .onChange(of: recordedDaySignature) { _, _ in
-            syncSelectedDayIfNeeded()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
@@ -999,8 +1058,12 @@ struct ContentView: View {
             await MovesStartupMilestone.waitForFirstTimelineInteractive()
             // Let paging settle: swiping past a day must not reconstruct it.
             try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
-            gapFilledDayKeys.insert(dayKey)
+            guard !Task.isCancelled, dayKey == selectedDayKey, !timelineWindow.isNavigating,
+                  !gapFilledDayKeys.contains(dayKey) else { return }
+            #if DEBUG && targetEnvironment(simulator)
+            guard TimelineSimulatorFixture.requested == nil else { return }
+            #endif
+            rememberGapRepair(dayKey)
             _ = await captureManager.fillVisitGaps(onDayWithKey: dayKey)
         }
         .onChange(of: selectedDayKey) { oldKey, newKey in
@@ -1074,7 +1137,7 @@ struct ContentView: View {
     private var daySidebarSelection: Binding<String?> {
         Binding(
             get: { selectedDayKey.isEmpty ? nil : selectedDayKey },
-            set: { selectedDayKey = $0 ?? selectedDayKey }
+            set: { if let key = $0, key != selectedDayKey { timelineWindow.navigate(toDayKey: key) } }
         )
     }
 
@@ -1119,7 +1182,8 @@ struct ContentView: View {
                             DayTimelinePage(
                                 dayTimeline: page.day,
                                 isActive: page.day.dayKey == selectedDay?.dayKey,
-                                mapSelection: $timelineMapSelection
+                                mapSelection: $timelineMapSelection,
+                                focusedPlaceID: page.day.dayKey == selectedDayKey ? timelineWindow.focusedPlaceID : nil
                             )
                             .tag(page.day.dayKey)
                         }
@@ -1373,33 +1437,48 @@ struct ContentView: View {
     }
 
     private var dayHeader: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 4) {
             Button {
                 selectOlderDay()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .frame(width: 30, height: 30)
+                    .frostedCircle(enabled: canGoOlder)
+                    .frame(width: 44, height: 44)
+                    .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .frostedCircle(enabled: canGoOlder)
             .hoverEffect(.highlight)
             .disabled(!canGoOlder)
+            .accessibilityLabel("Previous Day")
 
             VStack(spacing: 2) {
                 if let selectedDay {
+                    let date = selectedDay.displayDate
+                    let includesYear = !Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
                     Button {
                         isShowingDatePicker = true
                     } label: {
-                        HStack(spacing: 6) {
-                            Text(selectedDay.displayDate, format: .dateTime.weekday(.wide).day().month(.wide))
-                }
-                        .font(.system(size: 18, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.primary.opacity(0.92))
+                        Label {
+                            Text(date, format: includesYear ? .dateTime.day().month().year() : .dateTime.weekday(.abbreviated).day().month())
+                                .multilineTextAlignment(.center)
+                        } icon: {
+                            Image(systemName: "calendar")
+                        }
+                        .font(.headline.bold())
+                        .frame(minHeight: 44)
+                        .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
                     .hoverEffect(.highlight)
-
+                    .accessibilityHint("Opens the date picker")
+                    if selectedDay.dayKey != todayKey {
+                        Button("Today") { openCurrentDay() }
+                            .font(.subheadline)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 44)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -1408,13 +1487,16 @@ struct ContentView: View {
                 selectNewerDay()
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .frame(width: 30, height: 30)
+                    .frostedCircle(enabled: canGoNewer)
+                    .frame(width: 44, height: 44)
+                    .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .frostedCircle(enabled: canGoNewer)
             .hoverEffect(.highlight)
             .disabled(!canGoNewer)
+            .accessibilityLabel("Next Day")
         }
         .padding(.horizontal, 4)
     }
@@ -1426,10 +1508,10 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
 
             Text("No timeline yet")
-                .font(.system(size: 18, weight: .bold, design: .rounded))
+                .font(.headline.bold())
 
-            Text("Keep Moves running in the background. Visits and movement segments appear as iOS records them.")
-                .font(.system(size: 14, weight: .medium, design: .rounded))
+            Text("Recorded visits and moves appear here. You can also import a route file.")
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
@@ -1501,99 +1583,32 @@ struct ContentView: View {
 
     private func loadInitialTimeline() async {
         guard !ProcessInfo.processInfo.isRunningForPreviews else { return }
-        let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
-        let initialNavigationIntent = navigationIntentGeneration
         await timelineWindow.loadInitial(using: modelContext)
-        guard !Task.isCancelled else { return }
-        // An early deep link or explicit navigation may have started while the
-        // pager/sidebar window was loading. Preserve that newer intent.
-        guard initialNavigationIntent == navigationIntentGeneration else { return }
-        if timelineWindow.selectLoadedDay(dayKey: todayKey) {
-            selectDay(dayKey: todayKey)
-            MovesStartupInstrumentation.event("todaySelectedFromInitialWindow")
-        } else {
-            // Runtime preparation has already checked/created today's row. Only query
-            // again when the bounded initial window genuinely did not contain it.
-            openCurrentDay(checkTodayExists: false, recordsNavigationIntent: false)
-        }
     }
 
     private func handleSelectedDayChange(from oldKey: String, to newKey: String) {
         timelineMapSelection = nil
-        let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
         if scenePhase == .active, newKey == todayKey, oldKey != todayKey {
             captureManager.requestLocationFixForTodayTimeline()
         }
         if let index = recordedDayTimelines.firstIndex(where: { $0.dayKey == newKey }) {
-            selectedPageIndex = index
-            _ = timelineWindow.prefetch(around: index)
-            return
-        }
-
-        Task { @MainActor in
-            let loadedDay = await timelineWindow.loadDayKeyInBackground(newKey)
-            guard loadedDay,
-                  let index = recordedDayTimelines.firstIndex(where: { $0.dayKey == newKey }) else { return }
-            selectedPageIndex = index
+            timelineWindow.prefetch(around: index)
         }
     }
 
-    private func openCurrentDay(
-        checkTodayExists: Bool = true,
-        recordsNavigationIntent: Bool = true
-    ) {
+    private func openCurrentDay(checkTodayExists: Bool = true) {
         guard !ProcessInfo.processInfo.isRunningForPreviews else { return }
-
-        if recordsNavigationIntent {
-            navigationIntentGeneration &+= 1
-        }
-
-        let calendar = Calendar.current
-        let todayStart = calendar.startOfDay(for: .now)
-        let todayKey = DayTimeline.makeDayKey(for: todayStart)
-
+        timelineWindow.prepare(using: modelContext)
         if scenePhase == .active, selectedDayKey == todayKey {
             captureManager.requestLocationFixForTodayTimeline()
         }
-
         if timelineWindow.selectLoadedDay(dayKey: todayKey) {
-            selectDay(dayKey: todayKey)
             MovesStartupInstrumentation.event("todaySelectedFromLoadedWindow")
             return
         }
-
-        let lookupState = MovesStartupInstrumentation.signposter.beginInterval("currentDayFallbackLookup")
-        if checkTodayExists {
-            ensureCurrentDayExists()
-        }
-        Task { @MainActor in
-            _ = await timelineWindow.loadWindowInBackground(around: todayStart, refreshRecentDays: true)
-            MovesStartupInstrumentation.signposter.endInterval("currentDayFallbackLookup", lookupState)
-            #if targetEnvironment(macCatalyst)
-            // Catalyst is a review/import client. Never manufacture placeholder records while
-            // CloudKit is still populating a fresh local store.
-            if let todayIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == todayKey }) {
-                selectDay(dayKey: todayKey, index: todayIndex)
-            } else if let latestIndex = recordedDayTimelines.indices.last {
-                selectDay(dayKey: recordedDayTimelines[latestIndex].dayKey, index: latestIndex)
-            }
-            #else
-            if let todayIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == todayKey }) {
-                selectDay(dayKey: todayKey, index: todayIndex)
-            } else if let latestIndex = recordedDayTimelines.indices.last {
-                selectDay(dayKey: recordedDayTimelines[latestIndex].dayKey, index: latestIndex)
-            }
-            #endif
-        }
-    }
-
-    private func selectDay(dayKey: String, index: Int? = nil) {
-        selectedDayKey = dayKey
-        if let index {
-            selectedPageIndex = index
-        } else if let loadedIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == dayKey }) {
-            selectedPageIndex = loadedIndex
-        }
+        if checkTodayExists, timelineWindow.todayDay?.dayKey != todayKey { ensureCurrentDayExists() }
+        timelineWindow.refreshToday()
+        timelineWindow.navigate(toDayKey: todayKey)
     }
 
     /// Creates today's record when lifecycle services need it without changing the user's
@@ -1633,7 +1648,7 @@ struct ContentView: View {
         guard !lastForegroundDayKey.isEmpty, lastForegroundDayKey != todayKey else { return false }
         ensureCurrentDayExists()
         timelineWindow.refreshToday()
-        if selectedDayKey == lastForegroundDayKey {
+        if selectedDayKey == lastForegroundDayKey, !timelineWindow.isNavigating {
             openCurrentDay(checkTodayExists: false)
         } else {
             // The day being viewed stays open; today becomes reachable from it.
@@ -1645,19 +1660,29 @@ struct ContentView: View {
 
     private func repairDuplicateDayTimelinesIfNeeded() async {
         let container = modelContext.container
-        let hasDuplicates = await inBackground(priority: .utility) {
-            var descriptor = FetchDescriptor<DayTimeline>()
-            descriptor.propertiesToFetch = [\.dayKey]
-            guard let days = try? ModelContext(container).fetch(descriptor) else { return false }
-            return Set(days.map(\.dayKey)).count < days.count
-        }
-        guard hasDuplicates else { return }
-
         do {
+            let duplicateKeys = try await inBackground(priority: .utility) {
+                let context = ModelContext(container)
+                var descriptor = FetchDescriptor<DayTimeline>()
+                descriptor.propertiesToFetch = [\.dayKey, \.dayStart]
+                let days = try context.fetch(descriptor)
+                var seen = Set<String>()
+                var duplicates = Set<String>()
+                for day in days {
+                    let key = day.dayKey.isEmpty ? DayTimeline.makeDayKey(for: day.dayStart) : day.dayKey
+                    if !seen.insert(key).inserted { duplicates.insert(key) }
+                }
+                return duplicates
+            }
+            guard !duplicateKeys.isEmpty, !Task.isCancelled, !timelineWindow.isNavigating else { return }
+            // Keep reparenting and cascade deletion serialized with location capture.
             let repository = SwiftDataTimelineRepository(modelContext: modelContext)
-            guard try repository.mergeDuplicateDayTimelines() > 0 else { return }
+            guard try repository.mergeDuplicateDayTimelines(onlyDayKeys: duplicateKeys) > 0 else { return }
             TimelinePresentationCacheInvalidator.invalidateAll()
-            await timelineWindow.reloadAfterMerge(dayKey: selectedDayKey)
+            timelineWindow.refreshToday(force: true)
+            timelineWindow.reloadPreserving(dayKey: selectedDayKey, rehydrate: true)
+        } catch is CancellationError {
+            return
         } catch {
             print("Failed to merge duplicate day timelines: \(error.localizedDescription)")
         }
@@ -1788,16 +1813,25 @@ struct ContentView: View {
 
     @MainActor
     private func repairRecentMoveGapsIfNeeded() async {
-        guard VisitGapFillingSettings.isEnabled() else { return }
+        guard !didRepairRecentMoveGaps, VisitGapFillingSettings.isEnabled() else { return }
+        let visibleKey = selectedDayKey
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled, visibleKey == selectedDayKey, !timelineWindow.isNavigating else { return }
+        didRepairRecentMoveGaps = true
 
-        // Repair the window visible in the reported regression without turning launch into
-        // a full-history migration. Each repair is idempotent and future visits are handled
-        // immediately by DefaultTimelineAssembler.
-        let recentDayKeys = recordedDayTimelines.suffix(2).map(\.dayKey)
-        for dayKey in recentDayKeys where !hasDeletedRawData(dayKey: dayKey) {
-            guard !Task.isCancelled else { return }
+        let recentDayKeys = timelineWindow.recentDays.prefix(2).map(\.dayKey)
+        for dayKey in recentDayKeys where !gapFilledDayKeys.contains(dayKey) && !hasDeletedRawData(dayKey: dayKey) {
+            guard !Task.isCancelled, visibleKey == selectedDayKey, !timelineWindow.isNavigating else { return }
+            rememberGapRepair(dayKey)
             _ = await captureManager.fillVisitGaps(onDayWithKey: dayKey)
         }
+    }
+
+    private func rememberGapRepair(_ dayKey: String) {
+        if gapFilledDayKeys.count >= TimelineDayWindowStore.recentSidebarWindowSize * 2 {
+            gapFilledDayKeys.formIntersection((timelineWindow.recentDays + recordedDayTimelines).map(\.dayKey))
+        }
+        gapFilledDayKeys.insert(dayKey)
     }
 
     private func refreshSpotlightIndex() {
@@ -1871,13 +1905,7 @@ struct ContentView: View {
             guard let identifier = url.pathComponents.dropFirst().first,
                   let placeID = UUID(uuidString: identifier) else { return }
 
-            navigationIntentGeneration &+= 1
-            Task { @MainActor in
-                guard let dayKey = await timelineWindow.loadPlaceDayInBackground(placeID),
-                      let dayIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == dayKey }) else { return }
-                selectedPageIndex = dayIndex
-                selectedDayKey = dayKey
-            }
+            openPlaceInTimeline(placeID)
         default:
             break
         }
@@ -1898,88 +1926,26 @@ struct ContentView: View {
         }
     }
 
-    private func syncSelectedDayIfNeeded() {
-        guard !recordedDayTimelines.isEmpty else {
-            selectedPageIndex = 0
-            selectedDayKey = ""
-            return
-        }
-
-        if selectedDayKey.isEmpty {
-            selectedPageIndex = recordedDayTimelines.count - 1
-            selectedDayKey = recordedDayTimelines[selectedPageIndex].dayKey
-            return
-        }
-
-        if let selectedIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == selectedDayKey }) {
-            selectedPageIndex = selectedIndex
-            return
-        }
-
-        if recordedDayTimelines.indices.contains(selectedPageIndex) {
-            selectedDayKey = recordedDayTimelines[selectedPageIndex].dayKey
-            return
-        }
-
-        selectedPageIndex = recordedDayTimelines.count - 1
-        selectedDayKey = recordedDayTimelines[selectedPageIndex].dayKey
-    }
-
     private func selectOlderDay() {
-        let nextIndex = displayedPageIndex - 1
-        if recordedDayTimelines.indices.contains(nextIndex) {
-            withAnimation(.easeOut(duration: 0.22)) {
-                selectedDayKey = recordedDayTimelines[nextIndex].dayKey
-                selectedPageIndex = nextIndex
-            }
-            return
-        }
-
-        guard displayedPageIndex == 0, let selectedKey = selectedDay?.dayKey else { return }
-        Task { @MainActor in
-            guard let olderDay = await timelineWindow.loadAdjacentInBackground(older: true, preserving: selectedKey) else { return }
-            withAnimation(.easeOut(duration: 0.22)) {
-                selectedDayKey = olderDay.dayKey
-                selectedPageIndex = 0
-            }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+            _ = timelineWindow.selectAdjacent(older: true)
         }
     }
 
     private func selectNewerDay() {
-        let nextIndex = displayedPageIndex + 1
-        if recordedDayTimelines.indices.contains(nextIndex) {
-            withAnimation(.easeOut(duration: 0.22)) {
-                selectedDayKey = recordedDayTimelines[nextIndex].dayKey
-                selectedPageIndex = nextIndex
-            }
-            return
-        }
-
-        guard displayedPageIndex == recordedDayTimelines.count - 1, let selectedKey = selectedDay?.dayKey else { return }
-        Task { @MainActor in
-            guard let newerDay = await timelineWindow.loadAdjacentInBackground(older: false, preserving: selectedKey) else { return }
-            withAnimation(.easeOut(duration: 0.22)) {
-                selectedDayKey = newerDay.dayKey
-                selectedPageIndex = recordedDayTimelines.firstIndex(where: { $0.dayKey == newerDay.dayKey }) ?? 0
-            }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+            _ = timelineWindow.selectAdjacent(older: false)
         }
     }
 
     private func jumpToDate(_ date: Date) {
-        navigationIntentGeneration &+= 1
-        let calendar = Calendar.autoupdatingCurrent
-        let targetStart = calendar.startOfDay(for: date)
-        Task { @MainActor in
-            guard await timelineWindow.loadWindowInBackground(around: targetStart, refreshRecentDays: false) else { return }
-            let closest = recordedDayTimelines.enumerated().min { lhs, rhs in
-                let lhsStart = calendar.startOfDay(for: lhs.element.dayStart)
-                let rhsStart = calendar.startOfDay(for: rhs.element.dayStart)
-                return abs(lhsStart.timeIntervalSince(targetStart)) < abs(rhsStart.timeIntervalSince(targetStart))
-            }
-            guard let closest else { return }
-            selectedPageIndex = closest.offset
-            selectedDayKey = closest.element.dayKey
-        }
+        timelineWindow.prepare(using: modelContext)
+        timelineWindow.navigate(to: Calendar.autoupdatingCurrent.startOfDay(for: date))
+    }
+
+    private func openPlaceInTimeline(_ placeID: UUID) {
+        timelineWindow.prepare(using: modelContext)
+        timelineWindow.navigate(toPlaceID: placeID)
     }
 
     private var datePickerSheet: some View {
@@ -2012,10 +1978,7 @@ struct ContentView: View {
         guard let day = selectedDay else { return }
         do {
             try TimelineDeletion.delete(day: day, in: modelContext, undoManager: undoController.manager)
-            selectedPageIndex = min(selectedPageIndex, max(recordedDayTimelines.count - 1, 0))
-            selectedDayKey = recordedDayTimelines.indices.contains(selectedPageIndex)
-                ? recordedDayTimelines[selectedPageIndex].dayKey
-                : ""
+            timelineWindow.reloadPreserving(dayKey: selectedDayKey, rehydrate: true)
             timelineMapSelection = nil
         } catch {
             dayDeletionErrorMessage = error.localizedDescription

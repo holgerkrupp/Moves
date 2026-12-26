@@ -1,276 +1,6 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "Arrival airport" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Zielflughafen"
-          }
-        }
-      }
-    },
-    "Check and Save Key" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Schlüssel prüfen und sichern"
-          }
-        }
-      }
-    },
-    "Departed %@" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Abflug %@"
-          }
-        }
-      }
-    },
-    "Departure airport" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Abflughafen"
-          }
-        }
-      }
-    },
-    "Find Flights" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flüge suchen"
-          }
-        }
-      }
-    },
-    "Flight data by FlightAware" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flugdaten von FlightAware"
-          }
-        }
-      }
-    },
-    "Flight Path (FlightAware)" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flugweg (FlightAware)"
-          }
-        }
-      }
-    },
-    "Flight path from FlightAware" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flugweg von FlightAware"
-          }
-        }
-      }
-    },
-    "FlightAware could not answer (%lld)." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlightAware konnte nicht antworten (%lld)."
-          }
-        }
-      }
-    },
-    "FlightAware did not accept your key. Check it in Settings → Integrations." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlightAware hat deinen Schlüssel nicht akzeptiert. Prüfe ihn unter Einstellungen → Integrationen."
-          }
-        }
-      }
-    },
-    "FlightAware did not return this older flight. Flights more than 10 days old need a FlightAware Standard plan." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlightAware hat diesen älteren Flug nicht geliefert. Für Flüge, die mehr als 10 Tage zurückliegen, ist ein FlightAware-Standard-Tarif nötig."
-          }
-        }
-      }
-    },
-    "FlightAware has no recorded path for this flight." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlightAware hat für diesen Flug keinen aufgezeichneten Flugweg."
-          }
-        }
-      }
-    },
-    "FlightAware’s request limit is reached. Wait a minute and try again, or check your account’s usage." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Das Anfragelimit von FlightAware ist erreicht. Warte eine Minute und versuche es erneut, oder prüfe den Verbrauch in deinem Konto."
-          }
-        }
-      }
-    },
-    "Flights" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flüge"
-          }
-        }
-      }
-    },
-    "Load Real Flight Path…" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Echten Flugweg laden …"
-          }
-        }
-      }
-    },
-    "Load the path a plane really flew with your own FlightAware AeroAPI key, from a flight’s actions menu. A search sends the two airport codes and a time window to FlightAware. A Personal key reaches back 10 days and is for personal use; older flights need a Standard plan. FlightAware’s prices and terms apply." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Lade mit deinem eigenen FlightAware-AeroAPI-Schlüssel im Aktionsmenü eines Flugs den tatsächlich geflogenen Weg. Eine Suche sendet die beiden Flughafencodes und ein Zeitfenster an FlightAware. Ein Personal-Schlüssel reicht 10 Tage zurück und ist für den privaten Gebrauch; ältere Flüge erfordern einen Standard-Tarif. Es gelten die Preise und Bedingungen von FlightAware."
-          }
-        }
-      }
-    },
-    "No airport nearby" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kein Flughafen in der Nähe"
-          }
-        }
-      }
-    },
-    "No flight between these airports around this time." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kein Flug zwischen diesen Flughäfen um diese Zeit."
-          }
-        }
-      }
-    },
-    "On iPhone and iPad, a flight’s details can look up its flight number with your own AeroDataBox key, entered in Settings → Integrations. A search sends the approximate start and end of the flight and its departure time to AeroDataBox. Nothing is saved until you confirm a flight." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Auf iPhone und iPad lässt sich in den Details eines Flugs die Flugnummer mit deinem eigenen AeroDataBox-Schlüssel suchen, den du unter Einstellungen → Integrationen einträgst. Eine Suche sendet den ungefähren Start- und Zielort des Flugs und die Abflugzeit an AeroDataBox. Nichts wird gesichert, bis du einen Flug bestätigst."
-          }
-        }
-      }
-    },
-    "On iPhone and iPad, Load Real Flight Path… in a flight’s actions menu replaces the drawn arc with the path the plane flew. It appears once you add your own FlightAware AeroAPI key in Settings → Integrations. A search sends the two airport codes and a time window to FlightAware. A Personal key reaches back 10 days; older flights need a FlightAware Standard plan. Revert removes the path again." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Auf iPhone und iPad ersetzt „Echten Flugweg laden …“ im Aktionsmenü eines Flugs den gezeichneten Bogen durch den tatsächlich geflogenen Weg. Die Aktion erscheint, sobald du unter Einstellungen → Integrationen deinen eigenen FlightAware-AeroAPI-Schlüssel einträgst. Eine Suche sendet die beiden Flughafencodes und ein Zeitfenster an FlightAware. Ein Personal-Schlüssel reicht 10 Tage zurück; ältere Flüge erfordern einen FlightAware-Standard-Tarif. „Zurücksetzen“ entfernt den Weg wieder."
-          }
-        }
-      }
-    },
-    "Real Flight Path" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Echter Flugweg"
-          }
-        }
-      }
-    },
-    "Sends the two airport codes and a time window to FlightAware, using your key. Each search and each path counts against your FlightAware usage." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sendet mit deinem Schlüssel die beiden Flughafencodes und ein Zeitfenster an FlightAware. Jede Suche und jeder Flugweg zählt zu deinem FlightAware-Verbrauch."
-          }
-        }
-      }
-    },
-    "Time Zone" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Zeitzone"
-          }
-        }
-      }
-    },
-    "Show days in" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tage anzeigen in"
-          }
-        }
-      }
-    },
-    "Automatic" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Automatisch"
-          }
-        }
-      }
-    },
-    "Automatic shows each entry in the local time of where you were. A fixed time zone shows all times and day boundaries in that zone." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Automatisch zeigt jeden Eintrag in der Ortszeit deines Aufenthaltsorts. Eine feste Zeitzone zeigt alle Zeiten und Tagesgrenzen in dieser Zone."
-          }
-        }
-      }
-    },
-    "Settings > Appearance > Time Zone chooses how days are shown. Automatic uses the local time of where you were. A fixed time zone, including UTC, shows all timeline times and day boundaries in that zone." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Unter Einstellungen > Darstellung > Zeitzone legst du fest, wie Tage angezeigt werden. Automatisch verwendet die Ortszeit deines Aufenthaltsorts. Eine feste Zeitzone, auch UTC, zeigt alle Zeiten und Tagesgrenzen der Zeitleiste in dieser Zone."
-          }
-        }
-      }
-    },
     "" : {
       "localizations" : {
         "de" : {
@@ -744,16 +474,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ein Kalenderdatum bleibt ein Tag, egal wie lange er dauert. Nach einem Zeitzonenwechsel zeigt der Tag seine Länge und Strecke, zum Beispiel 33 Std. · München → San Diego, −9 Std. Ein an der Datumsgrenze ausgelassenes Datum wird als übersprungen gekennzeichnet. Statistiken, Suche und Exporte gruppieren weiterhin nach dem aufgezeichneten Tag."
-          }
-        }
-      }
-    },
-    "When iOS delivers no location at all during a walk, but motion history shows sustained walking, running or cycling (about 200 m or more), the timeline shows it as a trip marked “location unknown”, with the distance and steps from the pedometer. It has no route and cannot be opened or edited. iOS keeps motion history for about seven days." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Wenn iOS während eines Spaziergangs gar keinen Standort liefert, die Bewegungsdaten aber anhaltendes Gehen, Laufen oder Radfahren zeigen (ab etwa 200 m), zeigt die Zeitleiste es als Fahrt mit dem Vermerk „Standort unbekannt“, mit Distanz und Schritten vom Schrittzähler. Sie hat keine Route und lässt sich weder öffnen noch bearbeiten. iOS behält Bewegungsdaten etwa sieben Tage."
           }
         }
       }
@@ -1236,6 +956,16 @@
         }
       }
     },
+    "Arrival airport" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zielflughafen"
+          }
+        }
+      }
+    },
     "Arrived" : {
       "localizations" : {
         "de" : {
@@ -1296,6 +1026,16 @@
         }
       }
     },
+    "Automatic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch"
+          }
+        }
+      }
+    },
     "Automatic mapping infers a mode from route metadata and geometry; a dedicated mode applies your selection; Raw keeps the original points without route matching." : {
       "localizations" : {
         "de" : {
@@ -1318,6 +1058,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Automatischer Routenimport"
+          }
+        }
+      }
+    },
+    "Automatic shows each entry in the local time of where you were. A fixed time zone shows all times and day boundaries in that zone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch zeigt jeden Eintrag in der Ortszeit deines Aufenthaltsorts. Eine feste Zeitzone zeigt alle Zeiten und Tagesgrenzen in dieser Zone."
           }
         }
       }
@@ -1725,6 +1475,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Änderungen gelten für geöffnete Moves-Fenster und werden beim nächsten Start der App beibehalten."
+          }
+        }
+      }
+    },
+    "Check and Save Key" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel prüfen und sichern"
           }
         }
       }
@@ -2519,6 +2279,9 @@
         }
       }
     },
+    "Delete Automatically" : {
+
+    },
     "Delete Day" : {
       "localizations" : {
         "de" : {
@@ -2599,6 +2362,12 @@
         }
       }
     },
+    "Delete raw data after 30 days" : {
+
+    },
+    "Delete Raw Data After 30 Days?" : {
+
+    },
     "Delete Regular Place?" : {
       "localizations" : {
         "de" : {
@@ -2641,6 +2410,26 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Abgereist"
+          }
+        }
+      }
+    },
+    "Departed %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abflug %@"
+          }
+        }
+      }
+    },
+    "Departure airport" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abflughafen"
           }
         }
       }
@@ -2856,6 +2645,9 @@
           }
         }
       }
+    },
+    "Draw train trips along the tracks" : {
+
     },
     "Duplicate Activity" : {
       "localizations" : {
@@ -3381,6 +3173,16 @@
         }
       }
     },
+    "Find Flights" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flüge suchen"
+          }
+        }
+      }
+    },
     "Find the flight number of a recorded flight with your own AeroDataBox account. When you search, the approximate start and end of that flight and its departure time are sent to AeroDataBox through the service that issued your key. The provider’s plan, limits and terms apply; free plans are for non-commercial use." : {
       "localizations" : {
         "de" : {
@@ -3469,6 +3271,16 @@
         }
       }
     },
+    "Flight data by FlightAware" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugdaten von FlightAware"
+          }
+        }
+      }
+    },
     "Flight Details" : {
       "localizations" : {
         "de" : {
@@ -3495,6 +3307,86 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Flugsuche (AeroDataBox)"
+          }
+        }
+      }
+    },
+    "Flight Path (FlightAware)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugweg (FlightAware)"
+          }
+        }
+      }
+    },
+    "Flight path from FlightAware" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flugweg von FlightAware"
+          }
+        }
+      }
+    },
+    "FlightAware could not answer (%lld)." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware konnte nicht antworten (%lld)."
+          }
+        }
+      }
+    },
+    "FlightAware did not accept your key. Check it in Settings → Integrations." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware hat deinen Schlüssel nicht akzeptiert. Prüfe ihn unter Einstellungen → Integrationen."
+          }
+        }
+      }
+    },
+    "FlightAware did not return this older flight. Flights more than 10 days old need a FlightAware Standard plan." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware hat diesen älteren Flug nicht geliefert. Für Flüge, die mehr als 10 Tage zurückliegen, ist ein FlightAware-Standard-Tarif nötig."
+          }
+        }
+      }
+    },
+    "FlightAware has no recorded path for this flight." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlightAware hat für diesen Flug keinen aufgezeichneten Flugweg."
+          }
+        }
+      }
+    },
+    "FlightAware’s request limit is reached. Wait a minute and try again, or check your account’s usage." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Anfragelimit von FlightAware ist erreicht. Warte eine Minute und versuche es erneut, oder prüfe den Verbrauch in deinem Konto."
+          }
+        }
+      }
+    },
+    "Flights" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flüge"
           }
         }
       }
@@ -3768,6 +3660,7 @@
       }
     },
     "Grant location access above to start recording visits and movement." : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -4478,6 +4371,7 @@
       }
     },
     "Keep Moves running in the background. Visits and movement segments appear as iOS records them." : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -4522,6 +4416,9 @@
           }
         }
       }
+    },
+    "Keeps your places and trips, including the shape of recorded routes. Removes location points outside trips, surplus route tracking points and motion history. Older days can then no longer be rebuilt." : {
+
     },
     "Key from" : {
       "localizations" : {
@@ -4729,12 +4626,48 @@
         }
       }
     },
+    "Route tracking / import" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Routenaufzeichnung / -import"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Route tracking / import"
+          }
+        }
+      }
+    },
     "Load More Visits" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Weitere Besuche laden"
+          }
+        }
+      }
+    },
+    "Load Real Flight Path…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Echten Flugweg laden …"
+          }
+        }
+      }
+    },
+    "Load the path a plane really flew with your own FlightAware AeroAPI key, from a flight’s actions menu. A search sends the two airport codes and a time window to FlightAware. A Personal key reaches back 10 days and is for personal use; older flights need a Standard plan. FlightAware’s prices and terms apply." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lade mit deinem eigenen FlightAware-AeroAPI-Schlüssel im Aktionsmenü eines Flugs den tatsächlich geflogenen Weg. Eine Suche sendet die beiden Flughafencodes und ein Zeitfenster an FlightAware. Ein Personal-Schlüssel reicht 10 Tage zurück und ist für den privaten Gebrauch; ältere Flüge erfordern einen Standard-Tarif. Es gelten die Preise und Bedingungen von FlightAware."
           }
         }
       }
@@ -4923,6 +4856,9 @@
         }
       }
     },
+    "Locations" : {
+
+    },
     "Locations will appear here after Moves records visits." : {
       "localizations" : {
         "de" : {
@@ -5046,6 +4982,9 @@
           }
         }
       }
+    },
+    "Map display options" : {
+
     },
     "Map Style" : {
       "localizations" : {
@@ -5347,22 +5286,6 @@
         }
       }
     },
-    "Move detail" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Bewegungsdetail"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Move detail"
-          }
-        }
-      }
-    },
     "Move Details" : {
       "localizations" : {
         "de" : {
@@ -5497,6 +5420,9 @@
         }
       }
     },
+    "Moves can start a 30-minute Real Route Tracking session from sustained motion activity, GPS fixes that confirm a walk, or a location update that shows you are driving. It can continue the session while you keep moving. Detailed recording uses more battery, and the first part of a trip may be missing because iOS decides when to deliver updates. The battery and Low Power Mode safeguards still apply." : {
+
+    },
     "Moves can upload location data to configured services including Dawarich, Reitti, GeoPulse, OwnTracks Recorder, and Traccar. Availability and setup vary by service. Open Settings → Integrations to see current options and enable each destination." : {
       "localizations" : {
         "de" : {
@@ -5580,6 +5506,7 @@
       }
     },
     "Moves listens for the location changes provided by iOS, including significant-location changes and visits. This is designed for lower energy use than continuous GPS, but observations can be sparse or delayed." : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -5859,12 +5786,32 @@
         }
       }
     },
+    "No airport nearby" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Flughafen in der Nähe"
+          }
+        }
+      }
+    },
     "No Connections Found" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Keine Verbindungen gefunden"
+          }
+        }
+      }
+    },
+    "No flight between these airports around this time." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Flug zwischen diesen Flughäfen um diese Zeit."
           }
         }
       }
@@ -6218,6 +6165,26 @@
         }
       }
     },
+    "On iPhone and iPad, a flight’s details can look up its flight number with your own AeroDataBox key, entered in Settings → Integrations. A search sends the approximate start and end of the flight and its departure time to AeroDataBox. Nothing is saved until you confirm a flight." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf iPhone und iPad lässt sich in den Details eines Flugs die Flugnummer mit deinem eigenen AeroDataBox-Schlüssel suchen, den du unter Einstellungen → Integrationen einträgst. Eine Suche sendet den ungefähren Start- und Zielort des Flugs und die Abflugzeit an AeroDataBox. Nichts wird gesichert, bis du einen Flug bestätigst."
+          }
+        }
+      }
+    },
+    "On iPhone and iPad, Load Real Flight Path… in a flight’s actions menu replaces the drawn arc with the path the plane flew. It appears once you add your own FlightAware AeroAPI key in Settings → Integrations. A search sends the two airport codes and a time window to FlightAware. A Personal key reaches back 10 days; older flights need a FlightAware Standard plan. Revert removes the path again." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf iPhone und iPad ersetzt „Echten Flugweg laden …“ im Aktionsmenü eines Flugs den gezeichneten Bogen durch den tatsächlich geflogenen Weg. Die Aktion erscheint, sobald du unter Einstellungen → Integrationen deinen eigenen FlightAware-AeroAPI-Schlüssel einträgst. Eine Suche sendet die beiden Flughafencodes und ein Zeitfenster an FlightAware. Ein Personal-Schlüssel reicht 10 Tage zurück; ältere Flüge erfordern einen FlightAware-Standard-Tarif. „Zurücksetzen“ entfernt den Weg wieder."
+          }
+        }
+      }
+    },
     "On iPhone, allow the location access requested by Moves if you want background visit recording. Keep Background App Refresh and Location Services available to iOS." : {
       "localizations" : {
         "de" : {
@@ -6377,6 +6344,9 @@
           }
         }
       }
+    },
+    "Opens the date picker" : {
+
     },
     "Optionally searches historical flight data using this move's endpoints and timing" : {
       "localizations" : {
@@ -6801,6 +6771,16 @@
         }
       }
     },
+    "Real Flight Path" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Echter Flugweg"
+          }
+        }
+      }
+    },
     "Real Route Tracking" : {
       "localizations" : {
         "de" : {
@@ -6850,6 +6830,9 @@
           }
         }
       }
+    },
+    "Recenter Map" : {
+
     },
     "Reconstruct Day" : {
       "localizations" : {
@@ -6940,6 +6923,9 @@
           }
         }
       }
+    },
+    "Recorded visits and moves appear here. You can also import a route file." : {
+
     },
     "Recorded visits remain in your timeline. Only the saved name and proximity area are removed." : {
       "localizations" : {
@@ -7299,6 +7285,22 @@
         }
       }
     },
+    "Move detail" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Bewegungsdetail"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Move detail"
+          }
+        }
+      }
+    },
     "Route display" : {
       "localizations" : {
         "de" : {
@@ -7387,22 +7389,6 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Route sources"
-          }
-        }
-      }
-    },
-    "Route tracking / import" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Routenaufzeichnung / -import"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Route tracking / import"
           }
         }
       }
@@ -7673,6 +7659,16 @@
         }
       }
     },
+    "Sends the two airport codes and a time window to FlightAware, using your key. Each search and each path counts against your FlightAware usage." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sendet mit deinem Schlüssel die beiden Flughafencodes und ein Zeitfenster an FlightAware. Jede Suche und jeder Flugweg zählt zu deinem FlightAware-Verbrauch."
+          }
+        }
+      }
+    },
     "Server" : {
       "localizations" : {
         "de" : {
@@ -7725,6 +7721,16 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "Settings → Export & Backup controls the daily backup option, format, and folder organization. Verify that a backup file was created before relying on it."
+          }
+        }
+      }
+    },
+    "Settings > Appearance > Time Zone chooses how days are shown. Automatic uses the local time of where you were. A fixed time zone, including UTC, shows all timeline times and day boundaries in that zone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unter Einstellungen > Darstellung > Zeitzone legst du fest, wie Tage angezeigt werden. Automatisch verwendet die Ortszeit deines Aufenthaltsorts. Eine feste Zeitzone, auch UTC, zeigt alle Zeiten und Tagesgrenzen der Zeitleiste in dieser Zone."
           }
         }
       }
@@ -7943,6 +7949,16 @@
         }
       }
     },
+    "Show days in" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tage anzeigen in"
+          }
+        }
+      }
+    },
     "Show Import Queue" : {
       "localizations" : {
         "de" : {
@@ -8003,6 +8019,9 @@
         }
       }
     },
+    "Show Raw Location Fixes" : {
+
+    },
     "Show realistic map elevation" : {
       "localizations" : {
         "de" : {
@@ -8022,6 +8041,9 @@
           }
         }
       }
+    },
+    "Show the individual location fixes iOS delivered on the map" : {
+
     },
     "Showing the latest %lld loaded raw OS location fixes." : {
       "localizations" : {
@@ -8068,6 +8090,9 @@
           }
         }
       }
+    },
+    "Shows train trips along railway tracks from OpenStreetMap instead of straight lines. This sends areas covering the whole course of each train trip, including older ones, to overpass-api.de. Map data © OpenStreetMap contributors." : {
+
     },
     "Shrink map" : {
       "localizations" : {
@@ -8286,6 +8311,9 @@
           }
         }
       }
+    },
+    "Start when I start moving" : {
+
     },
     "Started" : {
       "localizations" : {
@@ -8831,6 +8859,9 @@
         }
       }
     },
+    "This also applies to your existing history, on all devices that sync with iCloud, and cannot be undone. It starts the next time you open Moves. To keep a copy, export the raw location fixes first." : {
+
+    },
     "This also removes unused generated endpoint places and empty imported days. Non-imported samples are preserved." : {
       "localizations" : {
         "de" : {
@@ -8977,6 +9008,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Zeit"
+          }
+        }
+      }
+    },
+    "Time Zone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeitzone"
           }
         }
       }
@@ -9707,6 +9748,9 @@
         }
       }
     },
+    "Visits" : {
+
+    },
     "Visits and moves" : {
       "localizations" : {
         "de" : {
@@ -9722,6 +9766,9 @@
           }
         }
       }
+    },
+    "Visits and moves appear here as they are recorded or imported." : {
+
     },
     "Welcome to Moves" : {
       "localizations" : {

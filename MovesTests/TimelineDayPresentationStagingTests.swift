@@ -47,6 +47,76 @@ final class TimelineDayPresentationStagingTests: XCTestCase {
         XCTAssertEqual(fullSnapshot.routeGeometryInputs.first?.moveID, move.id)
     }
 
+    func testRowsAndGeometryShareOneFetchedRevisionUntilInvalidated() async throws {
+        let schema = Schema([DayTimeline.self, VisitPlace.self, KnownLocation.self, MoveSegment.self, LocationSample.self])
+        let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        let start = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_790_000_000))
+        let dayKey = DayTimeline.makeDayKey(for: start)
+        let move = MoveSegment(dedupeKey: "shared-staged-route", startDate: start.addingTimeInterval(60),
+                               endDate: start.addingTimeInterval(600), transportMode: .train,
+                               distanceMeters: 1_800, stepCount: nil)
+        move.importedRouteData = ImportedRoutePayloadCodec.encode([
+            CLLocation(latitude: 52.5200, longitude: 13.4050),
+            CLLocation(latitude: 52.5300, longitude: 13.4150)
+        ])
+        container.mainContext.insert(move)
+        try container.mainContext.save()
+
+        func snapshot(geometry: Bool, generation: Int) async throws -> TimelineDaySnapshot {
+            try await DayPresentationValueSourceCache.snapshot(
+                modelContainer: container, dayStart: start, dayKey: dayKey, generation: generation,
+                includeExactCounts: false, includeRouteGeometry: geometry
+            )
+        }
+
+        let first = try await snapshot(geometry: false, generation: 0)
+        XCTAssertEqual(first.moves.map(\.id), [move.id])
+        XCTAssertTrue(first.moves[0].rawRouteCoordinates.isEmpty)
+        XCTAssertEqual(first.routeGeometryInputs.first?.moveID, move.id)
+
+        let later = MoveSegment(dedupeKey: "next-revision", startDate: start.addingTimeInterval(900),
+                                endDate: start.addingTimeInterval(1_200), transportMode: .walking,
+                                distanceMeters: 500, stepCount: nil)
+        container.mainContext.insert(later)
+        try container.mainContext.save()
+        let map = try await snapshot(geometry: true, generation: 1)
+        XCTAssertEqual(map.moves.map(\.id), [move.id])
+        XCTAssertEqual(map.moves.first?.rawRouteCoordinates.count, 2)
+
+        DayPresentationValueSourceCache.remove(dayKey: dayKey)
+        let refreshed = try await snapshot(geometry: false, generation: 2)
+        XCTAssertEqual(Set(refreshed.moves.map(\.id)), [move.id, later.id])
+    }
+
+    func testMixedPresentationChangesPreserveAllDayAndVisitIDs() throws {
+        let visit = UUID()
+        let additionalVisit = UUID()
+        let scoped = [
+            Notification(name: .movesVisitedPlaceDidChange, object: visit, userInfo: [
+                "dayKeys": ["2026-12-22", "2026-12-23"], "objectIDs": [additionalVisit.uuidString]
+            ]),
+            Notification(name: .movesLocationSamplesDidChange, userInfo: ["dayKeys": ["2026-12-24"]])
+        ]
+        let merged = try XCTUnwrap(TimelineNotificationCoalescer.presentationChange(from: scoped))
+        XCTAssertEqual(merged.affectedDayKeys, ["2026-12-22", "2026-12-23", "2026-12-24"])
+        XCTAssertEqual(merged.placeIDs, [visit, additionalVisit])
+
+        let unscoped = scoped + [Notification(name: .movesCloudKitImportObserved)]
+        XCTAssertNil(TimelineNotificationCoalescer.presentationChange(from: unscoped)?.affectedDayKeys)
+    }
+
+    func testRawRowIdentityIncludesDevice() {
+        func fix(device: String) -> TimelineSampleSnapshot {
+            TimelineSampleSnapshot(dedupeKey: "same-fix", deviceIdentifier: device, timestamp: .distantPast,
+                                   latitude: 52.51, longitude: 13.4, altitude: 0, horizontalAccuracy: 7,
+                                   speed: 0, sourceRawValue: LocationSampleSource.significantChange.rawValue,
+                                   moveID: nil)
+        }
+        XCTAssertNotEqual(TimelineEntry.rawFix(fix(device: "phone")).id,
+                          TimelineEntry.rawFix(fix(device: "other-phone")).id)
+    }
+
     func testDeferredImportedGeometryPreparationPreservesRecordedCoordinates() async throws {
         let imported = [
             CLLocation(latitude: 52.5200, longitude: 13.4050),
@@ -63,7 +133,7 @@ final class TimelineDayPresentationStagingTests: XCTestCase {
             usesHealthWorkoutRoute: false
         )
 
-        let preparedRoutes = try await TimelineRouteGeometryPreparer.prepare([input])
+        let preparedRoutes = try TimelineRouteGeometryPreparer.prepare([input])
         let prepared = try XCTUnwrap(preparedRoutes.first)
 
         XCTAssertEqual(prepared.moveID, moveID)
@@ -93,7 +163,7 @@ final class TimelineDayPresentationStagingTests: XCTestCase {
             samples: samples, usesHealthWorkoutRoute: false
         )
 
-        let preparedRoutes = try await TimelineRouteGeometryPreparer.prepare([input])
+        let preparedRoutes = try TimelineRouteGeometryPreparer.prepare([input])
         let prepared = try XCTUnwrap(preparedRoutes.first)
 
         XCTAssertEqual(prepared.rawCoordinates.count, 3)

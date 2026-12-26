@@ -1687,10 +1687,12 @@ enum MotionOnlyWalks {
         guard end > window.start else { return [] }
         let classifier = CoreMotionTransportClassifier()
         let intervals = await classifier.activityIntervals(from: window.start, to: end)
+        guard !Task.isCancelled else { return [] }
         let covered = snapshot.moves.map { DateInterval(start: $0.startDate, end: max($0.endDate, $0.startDate)) }
             .map { DateInterval(start: $0.start.addingTimeInterval(-120), end: $0.end.addingTimeInterval(120)) }
         var result: [TimelineMoveSnapshot] = []
         for var episode in candidates(from: intervals, excluding: covered) {
+            guard !Task.isCancelled else { return [] }
             if episode.mode == .walking || episode.mode == .running {
                 let stats = await classifier.pedometerStats(start: episode.start, end: episode.end)
                 episode.distanceMeters = stats.distanceMeters

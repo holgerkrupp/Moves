@@ -71,26 +71,27 @@ private actor HistoryMapPlaceLoader {
     }
 }
 
-private struct HistoryMapTrackDTO: Sendable {
-    let id: UUID
-    let transportModeRawValue: String
-    let coordinates: [HistoryMapCoordinateDTO]
-    let usesDetailedRoute: Bool
-}
-
-private struct HistoryMapCoordinateDTO: Sendable {
-    let latitude: Double
-    let longitude: Double
-}
-
 @ModelActor
 private actor HistoryMapTrackLoader {
+    func cachedTracks(period: MovesSharePeriod, periodStart: Date) -> [MovesHistoryMapView.Track]? {
+        guard !Task.isCancelled,
+              let cached = ShareMapAggregateStore.cachedTracks(for: period, periodStart: periodStart, in: modelContext)
+        else { return nil }
+        return ShareMapAggregateStore.boundedSampleIndices(total: cached.count, limit: 1_200).map { index in
+            let track = cached[index]
+            return MovesHistoryMapView.Track(
+                id: track.id, transportMode: track.transportMode,
+                coordinates: track.coordinates, usesDetailedRoute: track.usesDetailedRoute
+            )
+        }
+    }
+
     func load(
         period: MovesSharePeriod,
         periodStart: Date,
         maximumTracks: Int = 1_200,
-        onBatch: @escaping @Sendable ([HistoryMapTrackDTO], Double) -> Void
-    ) throws {
+        onBatch: @escaping @Sendable ([MovesHistoryMapView.Track], Double) async -> Void
+    ) async throws {
         let interval = period.dateInterval(containing: periodStart)
         let predicate: Predicate<MoveSegment>?
         if let interval {
@@ -101,7 +102,7 @@ private actor HistoryMapTrackLoader {
             predicate = nil
         }
         let count = try modelContext.fetchCount(FetchDescriptor<MoveSegment>(predicate: predicate))
-        guard count > 0 else { onBatch([], 1); return }
+        guard count > 0 else { return }
         let stride = max(1, Int(ceil(Double(count) / Double(maximumTracks))))
         var offset = 0
         let pageSize = 120
@@ -115,7 +116,7 @@ private actor HistoryMapTrackLoader {
             descriptor.fetchLimit = pageSize
             let page = try modelContext.fetch(descriptor)
             guard !page.isEmpty else { break }
-            var batch: [HistoryMapTrackDTO] = []
+            var batch: [MovesHistoryMapView.Track] = []
             for (pageIndex, move) in page.enumerated() where (offset + pageIndex) % stride == 0 {
                 try Task.checkCancellation()
                 let fallback = MoveRouteGeometry.rawCoordinates(for: move)
@@ -125,23 +126,19 @@ private actor HistoryMapTrackLoader {
                     ?? fallback
                 guard coordinates.count > 1 else { continue }
                 let maximumCoordinates = period == .forever ? 60 : 180
-                let sampled = Self.downsample(coordinates, maximumCount: maximumCoordinates).map {
-                    HistoryMapCoordinateDTO(latitude: $0.latitude, longitude: $0.longitude)
-                }
-                let track = HistoryMapTrackDTO(
+                let track = MovesHistoryMapView.Track(
                     id: move.id,
-                    transportModeRawValue: move.transportModeRawValue,
-                    coordinates: sampled,
+                    transportMode: move.transportMode,
+                    coordinates: Self.downsample(coordinates, maximumCount: maximumCoordinates),
                     usesDetailedRoute: move.usesHighAccuracyRouteTracking
                 )
                 batch.append(track)
             }
             offset += page.count
-            onBatch(batch, min(Double(offset) / Double(count), 0.95))
+            await onBatch(batch, min(Double(offset) / Double(count), 0.95))
             if page.count < pageSize { break }
         }
         try Task.checkCancellation()
-        onBatch([], 1)
     }
 
     private static func downsample(
@@ -203,7 +200,7 @@ struct MovesHistoryMapView: View {
         }
     }
 
-    fileprivate struct Track: Identifiable {
+    fileprivate struct Track: Identifiable, Sendable {
         let id: UUID
         let transportMode: TransportMode
         let coordinates: [CLLocationCoordinate2D]
@@ -219,7 +216,7 @@ struct MovesHistoryMapView: View {
         }
     }
 
-    fileprivate struct Place: Identifiable {
+    fileprivate struct Place: Identifiable, Sendable {
         let id: String
         let title: String
         let coordinate: CLLocationCoordinate2D
@@ -234,6 +231,9 @@ struct MovesHistoryMapView: View {
     @State private var display: Display = .standard
     @State private var baseMap: BaseMap = .standard
     @State private var tracks: [Track] = []
+    @State private var renderedPeriod: String?
+    @State private var loadingRequestID: UUID?
+    @State private var cameraInteractionRevision = 0
     @State private var dataRevision = 0
     @State private var isLoadingTracks = false
     @State private var cacheBuildProgress: Double?
@@ -264,22 +264,6 @@ struct MovesHistoryMapView: View {
 
     @State private var places: [Place] = []
 
-    private var allCoordinates: [CLLocationCoordinate2D] {
-        tracks.flatMap(\.coordinates) + places.map(\.coordinate)
-    }
-
-    private var planeEndpoints: [CLLocationCoordinate2D] {
-        tracks.flatMap { track -> [CLLocationCoordinate2D] in
-            guard track.transportMode == .plane,
-                  !track.usesDetailedRoute,
-                  let start = track.coordinates.first,
-                  let end = track.coordinates.last else {
-                return []
-            }
-            return [start, end]
-        }
-    }
-
     private var canMoveToNextPeriod: Bool {
         selectedPeriod != .forever && selectedPeriodStart < selectedPeriod.start(for: .now)
     }
@@ -302,6 +286,13 @@ struct MovesHistoryMapView: View {
                     } label: {
                         Label("Map Style", systemImage: "map.fill")
                     }
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Recenter Map", systemImage: "scope") {
+                        frameMap()
+                    }
+                    .disabled(tracks.isEmpty && places.isEmpty)
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -343,16 +334,27 @@ struct MovesHistoryMapView: View {
             .shareImageSheet($shareRequest)
     }
 
+    private var periodKey: String {
+        "\(selectedPeriod.rawValue)|\(selectedPeriodStart.timeIntervalSinceReferenceDate)"
+    }
+
     private var dataRefreshKey: String {
-        return "\(selectedPeriod.rawValue)|\(selectedPeriodStart.timeIntervalSinceReferenceDate)|\(dataRevision)"
+        "\(periodKey)|\(dataRevision)"
+    }
+
+    private var monitoredCamera: Binding<MapCameraPosition> {
+        Binding(get: { camera }, set: { next in
+            camera = next
+            if next.positionedByUser { cameraInteractionRevision &+= 1 }
+        })
     }
 
     private var map: some View {
-        Map(position: $camera, interactionModes: [.pan, .zoom, .rotate, .pitch]) {
+        Map(position: monitoredCamera, interactionModes: [.pan, .zoom, .rotate, .pitch]) {
             ForEach(tracks) { track in
                 let segments = track.transportMode == .plane && !track.usesDetailedRoute
                     ? [] : track.polylineSegments
-                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                ForEach(segments.enumerated(), id: \.offset) { _, segment in
                     if display == .fog {
                         MapPolyline(coordinates: segment)
                             .stroke(.white.opacity(0.62), style: .mapRoute(5))
@@ -370,13 +372,11 @@ struct MovesHistoryMapView: View {
                 }
             }
 
-            ForEach(Array(planeEndpoints.enumerated()), id: \.offset) { _, coordinate in
-                Annotation("", coordinate: coordinate) {
-                    Circle()
-                        .fill(display == .fog ? Color.yellow : MovesPalette.move)
-                        .overlay(Circle().stroke(.white.opacity(0.85), lineWidth: 1.5))
-                        .frame(width: display == .fog ? 8 : 10, height: display == .fog ? 8 : 10)
-                        .accessibilityLabel("Flight endpoint")
+            ForEach(tracks) { track in
+                if track.transportMode == .plane, !track.usesDetailedRoute,
+                   let start = track.coordinates.first, let end = track.coordinates.last {
+                    flightEndpoint(start)
+                    flightEndpoint(end)
                 }
             }
 
@@ -417,6 +417,16 @@ struct MovesHistoryMapView: View {
         }
         .onMapCameraChange(frequency: .onEnd) { context in
             visibleRegion = context.region
+        }
+    }
+
+    private func flightEndpoint(_ coordinate: CLLocationCoordinate2D) -> some MapContent {
+        Annotation("", coordinate: coordinate) {
+            Circle()
+                .fill(display == .fog ? Color.yellow : MovesPalette.move)
+                .overlay(Circle().stroke(.white.opacity(0.85), lineWidth: 1.5))
+                .frame(width: display == .fog ? 8 : 10, height: display == .fog ? 8 : 10)
+                .accessibilityLabel("Flight endpoint")
         }
     }
 
@@ -491,101 +501,107 @@ struct MovesHistoryMapView: View {
 
     @MainActor
     private func loadTracks() async {
+        let requestID = UUID()
+        let requestPeriod = periodKey
+        let requestKey = dataRefreshKey
+        let requestCameraRevision = cameraInteractionRevision
+        let changesPeriod = renderedPeriod != requestPeriod
+        loadingRequestID = requestID
         isLoadingTracks = true
         cacheBuildProgress = nil
         defer {
-            isLoadingTracks = false
-            cacheBuildProgress = nil
+            if loadingRequestID == requestID {
+                loadingRequestID = nil
+                isLoadingTracks = false
+                cacheBuildProgress = nil
+            }
         }
 
         let period = selectedPeriod
         let periodStart = selectedPeriodStart
         let container = modelContext.container
-
         let placeLoader = await makeBackgroundWorker { HistoryMapPlaceLoader(modelContainer: container) }
-        if let loadedPlaces = try? await inBackground({ try await placeLoader.load(period: period, periodStart: periodStart) }), !Task.isCancelled {
-            places = loadedPlaces.map {
-                Place(
-                    id: $0.id,
-                    title: $0.title,
-                    coordinate: CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude),
-                    visitCount: $0.visitCount
-                )
+        let trackLoader = await makeBackgroundWorker { HistoryMapTrackLoader(modelContainer: container) }
+        async let loadedPlaces = inBackground {
+            try await placeLoader.load(period: period, periodStart: periodStart).map {
+                Place(id: $0.id, title: $0.title,
+                      coordinate: CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude),
+                      visitCount: $0.visitCount)
             }
-            .sorted { $0.visitCount > $1.visitCount }
         }
-
-        func cachedTracks() -> [ShareMapAggregateTrack]? {
-            let cacheContext = ModelContext(container)
-            return ShareMapAggregateStore.cachedTracks(
-                for: period,
-                periodStart: periodStart,
-                in: cacheContext
-            )
-        }
-
-        var sourceTracks: [ShareMapAggregateTrack]?
+        let cached: [Track]?
         if ShareMapAggregateStore.supports(period) {
-            sourceTracks = cachedTracks()
-        }
-
-        guard !Task.isCancelled else { return }
-        if let sourceTracks {
-            let sampleIndices = ShareMapAggregateStore.boundedSampleIndices(
-                total: sourceTracks.count,
-                limit: 1_200
-            )
-            tracks = sampleIndices.map { index in
-                let source = sourceTracks[index]
-                return Track(
-                    id: source.id,
-                    transportMode: source.transportMode,
-                    coordinates: source.coordinates,
-                    usesDetailedRoute: source.usesDetailedRoute
-                )
-            }
+            cached = await inBackground { await trackLoader.cachedTracks(period: period, periodStart: periodStart) }
         } else {
-            tracks = []
+            cached = nil
+        }
+        let nextPlaces = try? await loadedPlaces
+        guard !Task.isCancelled, loadingRequestID == requestID, dataRefreshKey == requestKey else { return }
+        if let nextPlaces { places = nextPlaces }
+        else if changesPeriod { places = [] }
+
+        if let cached {
+            tracks = cached
+        } else {
             cacheBuildProgress = 0
-            let requestKey = dataRefreshKey
+            // Keep the previous map visible up to the first batch. All batch
+            // values and split polylines have already been prepared off the UI actor.
             do {
-                let trackLoader = await makeBackgroundWorker { HistoryMapTrackLoader(modelContainer: container) }
                 try await inBackground {
-                    try await trackLoader.load(
-                        period: period,
-                        periodStart: periodStart,
-                        onBatch: { batch, progress in
-                            Task { @MainActor in
-                                guard dataRefreshKey == requestKey else { return }
-                                cacheBuildProgress = progress
-                                guard !batch.isEmpty else { return }
-                                let shouldFrameMap = tracks.isEmpty
-                                tracks.append(contentsOf: batch.map { dto in
-                                    Track(
-                                        id: dto.id,
-                                        transportMode: TransportMode(rawValue: dto.transportModeRawValue) ?? .unknown,
-                                        coordinates: dto.coordinates.map {
-                                            CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-                                        },
-                                        usesDetailedRoute: dto.usesDetailedRoute
-                                    )
-                                })
-                                if shouldFrameMap {
-                                    let region = MapRegionFactory.region(for: allCoordinates)
-                                    visibleRegion = region
-                                    camera = .region(region)
-                                }
-                            }
-                        }
-                    )
+                    try await trackLoader.load(period: period, periodStart: periodStart) { batch, progress in
+                        await publishTrackBatch(batch, progress: progress, requestID: requestID, requestKey: requestKey)
+                    }
                 }
             } catch {
-                cacheBuildProgress = nil
+                return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadingRequestID == requestID, dataRefreshKey == requestKey else { return }
+            if cacheBuildProgress == 0 { tracks = [] }
         }
+        renderedPeriod = requestPeriod
 
-        let region = MapRegionFactory.region(for: allCoordinates)
+        guard HistoryMapCameraFraming.shouldFit(
+            changesPeriod: changesPeriod,
+            positionedByUser: camera.positionedByUser,
+            interactedDuringLoad: cameraInteractionRevision != requestCameraRevision
+        ) else { return }
+        let currentTracks = tracks
+        let currentPlaces = places
+        let region = await inBackground {
+            Self.fittedRegion(tracks: currentTracks, places: currentPlaces)
+        }
+        guard !Task.isCancelled, loadingRequestID == requestID, dataRefreshKey == requestKey,
+              cameraInteractionRevision == requestCameraRevision else { return }
+        setCamera(region)
+    }
+
+    private func publishTrackBatch(_ batch: [Track], progress: Double, requestID: UUID, requestKey: String) {
+        guard !Task.isCancelled, loadingRequestID == requestID, dataRefreshKey == requestKey else { return }
+        if cacheBuildProgress == 0 { tracks = batch }
+        else { tracks.append(contentsOf: batch) }
+        cacheBuildProgress = progress
+    }
+
+    nonisolated private static func fittedRegion(tracks: [Track], places: [Place]) -> MKCoordinateRegion {
+        MapRegionFactory.region(for: tracks.flatMap(\.coordinates) + places.map(\.coordinate))
+    }
+
+    private func frameMap() {
+        let currentTracks = tracks
+        let currentPlaces = places
+        let requestKey = dataRefreshKey
+        cameraInteractionRevision &+= 1
+        let revision = cameraInteractionRevision
+        Task {
+            let region = await inBackground {
+                Self.fittedRegion(tracks: currentTracks, places: currentPlaces)
+            }
+            guard dataRefreshKey == requestKey, cameraInteractionRevision == revision else { return }
+            setCamera(region)
+        }
+    }
+
+    private func setCamera(_ region: MKCoordinateRegion) {
         visibleRegion = region
         camera = .region(region)
     }
@@ -622,10 +638,16 @@ struct MovesHistoryMapView: View {
     }
 
     private func heatIntensity(for place: Place) -> CGFloat {
-        let maximum = max(places.map(\.visitCount).max() ?? 1, 1)
+        let maximum = max(places.first?.visitCount ?? 1, 1)
         return MovesShareHeatScale.intensity(frequency: place.visitCount, maximum: maximum)
     }
 
+}
+
+enum HistoryMapCameraFraming {
+    static func shouldFit(changesPeriod: Bool, positionedByUser: Bool, interactedDuringLoad: Bool) -> Bool {
+        !interactedDuringLoad && (changesPeriod || !positionedByUser)
+    }
 }
 
 private struct HeatMapDot: View {
@@ -733,7 +755,7 @@ private enum HistoryMapImageRenderer {
                     cgContext.strokeEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2))
                 }
             } else if display == .heatMap {
-                let maximum = max(places.map(\.visitCount).max() ?? 1, 1)
+                let maximum = max(places.first?.visitCount ?? 1, 1)
                 for place in places {
                     let point = frame.point(for: place.coordinate)
                     let intensity = MovesShareHeatScale.intensity(frequency: place.visitCount, maximum: maximum)

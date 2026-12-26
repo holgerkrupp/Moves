@@ -306,7 +306,7 @@ final class TimelineRowPresentationTests: XCTestCase {
                 move,
                 startPlace: move.startPlace.map(TimelinePlaceSnapshot.init),
                 endPlace: move.endPlace.map(TimelinePlaceSnapshot.init),
-                samples: samples,
+                samples: samples.map(TimelineSampleSnapshot.init),
                 usesImportedRoute: imported,
                 usesHealthWorkoutRoute: health,
                 usesRouteTracking: tracked
@@ -5502,9 +5502,9 @@ final class TimelineTimeZoneTests: XCTestCase {
                                      timestamp: .now.addingTimeInterval(offset)),
                 source: .significantChange, dedupeKey: "\(latitude)", deviceIdentifier: "test")
         }
-        let snapshot = TimelineMoveSnapshot(move, startPlace: nil, endPlace: nil, samples: samples,
-                                            usesImportedRoute: false, usesHealthWorkoutRoute: false,
-                                            usesRouteTracking: false, includeRouteGeometry: false)
+        let snapshot = TimelineMoveSnapshot(move, startPlace: nil, endPlace: nil,
+                                            samples: samples.map(TimelineSampleSnapshot.init), flightSamples: samples,
+                                            usesImportedRoute: false, usesHealthWorkoutRoute: false, usesRouteTracking: false)
 
         XCTAssertTrue(snapshot.startEndpointTitle.contains("Hamburg"), snapshot.startEndpointTitle)
         XCTAssertTrue(snapshot.endEndpointTitle.contains("Munich"), snapshot.endEndpointTitle)

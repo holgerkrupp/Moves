@@ -151,10 +151,10 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     let endPlace: TimelinePlaceSnapshot?
     var startRegularPlaceName: String? = nil
     var endRegularPlaceName: String? = nil
-    let manualRouteCoordinates: [RouteCoordinateStoragePoint]?
-    let cachedRouteCoordinates: [RouteCoordinateStoragePoint]?
-    let rawRouteCoordinates: [RouteCoordinateStoragePoint]
-    let routeCacheSignature: String
+    var manualRouteCoordinates: [RouteCoordinateStoragePoint]?
+    var cachedRouteCoordinates: [RouteCoordinateStoragePoint]?
+    var rawRouteCoordinates: [RouteCoordinateStoragePoint]
+    var routeCacheSignature: String
     let dayKey: String?
     var isTransportModeGuess: Bool? = nil
     var startAirportName: String? = nil
@@ -225,11 +225,11 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         _ move: MoveSegment,
         startPlace: TimelinePlaceSnapshot?,
         endPlace: TimelinePlaceSnapshot?,
-        samples: [LocationSample],
+        samples: [TimelineSampleSnapshot],
+        flightSamples: [LocationSample] = [],
         usesImportedRoute: Bool,
         usesHealthWorkoutRoute: Bool,
         usesRouteTracking: Bool,
-        includeRouteGeometry: Bool = true,
         regularPlaceDefinitions: [RegularPlaceDefinitionDTO] = []
     ) {
         id = move.id
@@ -253,40 +253,22 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         self.endPlace = endPlace
         // Labels describe actual endpoint observations, never synthetic VisitPlace models.
         if move.transportModeProvenance == .automatic, !self.usesImportedRoute, !usesHealthWorkoutRoute {
-            let ordered = samples.sorted { $0.timestamp < $1.timestamp }
-            if startPlace == nil, let first = ordered.first {
+            if startPlace == nil, let first = samples.min(by: { $0.timestamp < $1.timestamp }) {
                 startRegularPlaceName = RegularPlaceMatcher.automaticMatch(coordinate: first.coordinate,
                     accuracy: first.horizontalAccuracy, among: regularPlaceDefinitions)?.name
             }
-            if endPlace == nil, let last = ordered.last {
+            if endPlace == nil, let last = samples.max(by: { $0.timestamp < $1.timestamp }) {
                 endRegularPlaceName = RegularPlaceMatcher.automaticMatch(coordinate: last.coordinate,
                     accuracy: last.horizontalAccuracy, among: regularPlaceDefinitions)?.name
             }
         }
-        // Match MoveSegment.manualRouteCoordinates semantics: absent or invalid
-        // manual route data must remain nil so map presentation can fall back to
-        // cached or recorded geometry.
-        manualRouteCoordinates = move.manualRouteCoordinates?.map(RouteCoordinateStoragePoint.init)
-        if includeRouteGeometry, !move.isMotionOnlyRoundTrip {
-            let fallback = MoveRouteGeometry.rawCoordinates(
-                for: move,
-                samples: samples,
-                usesHealthWorkoutRoute: usesHealthWorkoutRoute
-            )
-            let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
-            routeCacheSignature = signature
-            // Preserve the former presentation path's device-local cache fallback.
-            let cached = move.cachedRouteCoordinates(for: signature) ?? []
-            cachedRouteCoordinates = cached.isEmpty ? nil : cached.map(RouteCoordinateStoragePoint.init)
-            rawRouteCoordinates = fallback.map(RouteCoordinateStoragePoint.init)
-        } else {
-            routeCacheSignature = "deferred|\(move.id.uuidString)"
-            cachedRouteCoordinates = nil
-            rawRouteCoordinates = []
-        }
+        manualRouteCoordinates = nil
+        routeCacheSignature = "deferred|\(move.id.uuidString)"
+        cachedRouteCoordinates = nil
+        rawRouteCoordinates = []
         if move.transportMode == .plane {
             let airports = move.flightAirports(
-                startPlace: startPlace?.coordinate, endPlace: endPlace?.coordinate, samples: samples
+                startPlace: startPlace?.coordinate, endPlace: endPlace?.coordinate, samples: flightSamples
             )
             startAirportName = airports.origin?.name
             endAirportName = airports.destination?.name
@@ -303,6 +285,9 @@ struct TimelineMoveRouteGeometryInput: Sendable, Hashable {
     let moveID: UUID
     let importedRouteData: Data?
     var reconstructionAnchorsData: Data? = nil
+    var manualRouteData: Data? = nil
+    var syncedRouteData: Data? = nil
+    var syncedRouteSignature: String? = nil
     let startPlace: TimelinePlaceSnapshot?
     let endPlace: TimelinePlaceSnapshot?
     let samples: [TimelineSampleSnapshot]
@@ -319,37 +304,36 @@ enum TimelineRouteGeometryPreparer {
     /// `maxRouteSamplesPerMove` before crossing the actor boundary.
     nonisolated static func prepare(
         _ inputs: [TimelineMoveRouteGeometryInput]
-    ) async throws -> [TimelinePreparedRouteGeometry] {
+    ) throws -> [TimelinePreparedRouteGeometry] {
         var prepared: [TimelinePreparedRouteGeometry] = []
         prepared.reserveCapacity(inputs.count)
         for input in inputs {
             try Task.checkCancellation()
+            let anchors = input.reconstructionAnchorsData.flatMap {
+                try? JSONDecoder().decode([RouteCoordinateStoragePoint].self, from: $0)
+            } ?? []
             let coordinates: [CLLocationCoordinate2D]
             if input.reconstructionAnchorsData == MoveSegment.motionOnlyReconstructionAnchors {
                 coordinates = []
             } else if let imported = ImportedRoutePayloadCodec.decode(input.importedRouteData), imported.count > 1 {
-                coordinates = imported.map {
-                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-                }
-            } else if !input.samples.contains(where: { $0.source.isRouteTrack }),
-                      let data = input.reconstructionAnchorsData,
-                      let anchors = try? JSONDecoder().decode([RouteCoordinateStoragePoint].self, from: data),
-                      anchors.count > 1 {
+                coordinates = imported.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+            } else if !input.samples.contains(where: { $0.source.isRouteTrack }), anchors.count > 1 {
                 coordinates = anchors.map(\.coordinate)
             } else {
+                let samples = RouteDisplaySamples.isPartlyTracked(input.samples, source: \.source, timestamp: \.timestamp)
+                    ? RouteDisplaySamples.capped(input.samples, limit: TimelineDayPresentationLimits.maxTrackedSamplesPerMove,
+                                                 source: \.source, timestamp: \.timestamp)
+                    : input.samples
                 let orderedSamples = RouteDisplaySamples
-                    .preferred(input.samples, source: \.source, timestamp: \.timestamp)
-                    .sorted {
-                        if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
-                        return $0.dedupeKey < $1.dedupeKey
-                    }
+                    .preferred(samples, source: \.source, timestamp: \.timestamp)
+                    .sorted { $0.timestamp < $1.timestamp }
                     .map(\.coordinate)
                 if input.usesHealthWorkoutRoute, orderedSamples.count > 1 {
                     coordinates = orderedSamples
                 } else {
-                    coordinates = (input.startPlace.map { [$0.coordinate] } ?? [])
-                        + orderedSamples
-                        + (input.endPlace.map { [$0.coordinate] } ?? [])
+                    let start = input.startPlace?.coordinate ?? anchors.first?.coordinate
+                    let end = input.endPlace?.coordinate ?? anchors.last?.coordinate
+                    coordinates = (start.map { [$0] } ?? []) + orderedSamples + (end.map { [$0] } ?? [])
                 }
             }
             prepared.append(TimelinePreparedRouteGeometry(
@@ -374,11 +358,39 @@ struct TimelineDaySnapshot: Sendable {
     let totalMoveCount: Int
     let totalSampleCount: Int
     let hasImportedRouteData: Bool
-    let routeGeometryInputs: [TimelineMoveRouteGeometryInput]
+    var routeGeometryInputs: [TimelineMoveRouteGeometryInput]
     let countsAreExact: Bool
     /// The absolute interval this calendar date covered.
     var window: DateInterval? = nil
     var travel: TimelineDayTravel? = nil
+
+    nonisolated func preparingRouteGeometry() throws -> TimelineDaySnapshot {
+        let prepared = try TimelineRouteGeometryPreparer.prepare(routeGeometryInputs)
+        var copy = self
+        let indexes = Dictionary(uniqueKeysWithValues: copy.moves.indices.map { (copy.moves[$0].id, $0) })
+        for (input, route) in zip(routeGeometryInputs, prepared) {
+            try Task.checkCancellation()
+            guard let index = indexes[input.moveID] else { continue }
+            let manual = RouteCoordinateStorage.decode(input.manualRouteData)
+            if manual.count > 1 {
+                copy.moves[index].manualRouteCoordinates = manual.map(RouteCoordinateStoragePoint.init)
+            }
+            guard copy.moves[index].isMotionOnlyRoundTrip != true else { continue }
+            let move = copy.moves[index]
+            let signature = MoveRouteGeometry.cacheSignature(
+                moveID: move.id, transportMode: move.transportMode, startDate: move.timelineStartDate,
+                endDate: move.endDate, fallback: route.rawCoordinates.map(\.coordinate)
+            )
+            copy.moves[index].routeCacheSignature = signature
+            copy.moves[index].rawRouteCoordinates = route.rawCoordinates
+            guard RoadRouteMatchingPolicy.shouldMatch(move.transportMode) else { continue }
+            let synced = input.syncedRouteSignature == signature ? RouteCoordinateStorage.decode(input.syncedRouteData) : []
+            let cached = synced.isEmpty ? MoveRouteCacheStore.shared.load(moveID: move.id, signature: signature) ?? [] : synced
+            copy.moves[index].cachedRouteCoordinates = cached.isEmpty ? nil : cached.map(RouteCoordinateStoragePoint.init)
+        }
+        return copy
+    }
+
 }
 
 enum TimelineRouteMatchRequestBuilder {
@@ -412,8 +424,10 @@ actor TimelineDayPresentationWorker {
         dayKey: String? = nil,
         loadAll: Bool = false,
         includeExactCounts: Bool = true,
-        includeRouteGeometry: Bool = true
+        includeRouteGeometry: Bool = true,
+        retainGeometryInputs: Bool = false
     ) throws -> TimelineDaySnapshot {
+        try Task.checkCancellation()
         // Without any known zone this is the recorded local day, as before.
         let key = dayKey ?? DayTimeline.makeDayKey(for: recordedDayStart.addingTimeInterval(12 * 60 * 60))
         let fixes = try zoneFixes(around: recordedDayStart)
@@ -454,6 +468,7 @@ actor TimelineDayPresentationWorker {
         let fetchedMoves = try modelContext.fetch(moveDescriptor)
         let fetchedPlaces = try modelContext.fetch(placeDescriptor)
         let fetchedSamples = try modelContext.fetch(sampleDescriptor)
+        try Task.checkCancellation()
         let moves = loadAll ? fetchedMoves : Array(fetchedMoves.prefix(TimelineDayPresentationLimits.maxLoadedMoves))
         let places = loadAll ? fetchedPlaces : Array(fetchedPlaces.prefix(TimelineDayPresentationLimits.maxLoadedPlaces))
         let samples = loadAll ? fetchedSamples : Array(fetchedSamples.prefix(TimelineDayPresentationLimits.maxLoadedSamples))
@@ -484,21 +499,25 @@ actor TimelineDayPresentationWorker {
         let regularPlaceDefinitions = try modelContext.fetch(FetchDescriptor<KnownLocation>()).map(RegularPlaceDefinitionDTO.init)
         let placeSnapshots = placeModelsByID.mapValues { TimelinePlaceSnapshot($0, definitions: regularPlaceDefinitions) }
 
-        var samplesByMoveID: [UUID: [LocationSample]] = [:]
+        let flightIDs = Set(visibleMoves.lazy.filter { $0.transportMode == .plane }.map(\.id))
+        var flightSamples: [UUID: [LocationSample]] = [:]
+        var snapshotsByMove: [UUID: [TimelineSampleSnapshot]] = [:]
         var sourceFlags: [UUID: UInt8] = [:]
-        for sample in visibleSamples {
-            guard let moveID = sample.moveSegment?.id else { continue }
-            samplesByMoveID[moveID, default: []].append(sample)
-            if sample.source.isRouteTrack { sourceFlags[moveID, default: 0] |= 1 << 1 }
-            if sample.source == .healthWorkoutRoute { sourceFlags[moveID, default: 0] |= 1 << 2 }
-            if sample.source == .fileRouteImport { sourceFlags[moveID, default: 0] |= 1 << 0 }
+        let sampleSnapshots = visibleSamples.map { sample in
+            let value = TimelineSampleSnapshot(sample)
+            if let moveID = value.moveID {
+                let source = value.source
+                if flightIDs.contains(moveID) { flightSamples[moveID, default: []].append(sample) }
+                if source.isRouteTrack { sourceFlags[moveID, default: 0] |= 1 << 1 }
+                if source == .healthWorkoutRoute { sourceFlags[moveID, default: 0] |= 1 << 2 }
+                if source == .fileRouteImport { sourceFlags[moveID, default: 0] |= 1 << 0 }
+                snapshotsByMove[moveID, default: []].append(value)
+            }
+            return value
         }
-        for (id, values) in samplesByMoveID {
-            samplesByMoveID[id] = Self.routeSamples(values)
-        }
-
+        snapshotsByMove = snapshotsByMove.mapValues(Self.routeSamples)
         let moveSnapshots = visibleMoves.map { move in
-            let routeSamples = samplesByMoveID[move.id] ?? []
+            let routeSamples = snapshotsByMove[move.id] ?? []
             let isHealth = sourceFlags[move.id, default: 0] & (1 << 2) != 0
             let isImported = sourceFlags[move.id, default: 0] & (1 << 0) != 0
             if move.importedRouteData != nil { sourceFlags[move.id, default: 0] |= 1 << 0 }
@@ -507,22 +526,26 @@ actor TimelineDayPresentationWorker {
                 startPlace: move.startPlace.flatMap { placeSnapshots[$0.id] },
                 endPlace: move.endPlace.flatMap { placeSnapshots[$0.id] },
                 samples: routeSamples,
+                flightSamples: flightSamples[move.id] ?? [],
                 usesImportedRoute: isImported,
                 usesHealthWorkoutRoute: isHealth,
                 usesRouteTracking: sourceFlags[move.id, default: 0] & (1 << 1) != 0,
-                includeRouteGeometry: includeRouteGeometry,
                 regularPlaceDefinitions: regularPlaceDefinitions
             )
         }
-        let geometryInputs: [TimelineMoveRouteGeometryInput] = includeRouteGeometry ? visibleMoves.map { move in
-            let routeSamples = samplesByMoveID[move.id] ?? []
+        let geometryInputs: [TimelineMoveRouteGeometryInput] = includeRouteGeometry || retainGeometryInputs ? visibleMoves.map { move in
+            let routeSamples = snapshotsByMove[move.id] ?? []
             return TimelineMoveRouteGeometryInput(
                 moveID: move.id,
                 importedRouteData: move.importedRouteData,
-                reconstructionAnchorsData: move.reconstructionAnchorsData,
+                reconstructionAnchorsData: move.dedupeKey.hasPrefix("journey-v2|") || move.isMotionOnlyRoundTrip
+                    ? move.reconstructionAnchorsData : nil,
+                manualRouteData: move.manualRouteCoordinatesData,
+                syncedRouteData: move.routeCacheCoordinatesData,
+                syncedRouteSignature: move.routeCacheSignature,
                 startPlace: move.startPlace.flatMap { placeSnapshots[$0.id] },
                 endPlace: move.endPlace.flatMap { placeSnapshots[$0.id] },
-                samples: routeSamples.map(TimelineSampleSnapshot.init),
+                samples: routeSamples,
                 usesHealthWorkoutRoute: sourceFlags[move.id, default: 0] & (1 << 2) != 0
             )
         } : []
@@ -538,9 +561,8 @@ actor TimelineDayPresentationWorker {
             carriedOverPlace = nil
         }
 
-        let sampleSnapshots = visibleSamples.map(TimelineSampleSnapshot.init)
         let importedMoveIDs = Set(moveSnapshots.filter(\.usesImportedRoute).map(\.id))
-        return TimelineDaySnapshot(
+        let snapshot = TimelineDaySnapshot(
             places: Array(placeSnapshots.values),
             moves: moveSnapshots,
             samples: sampleSnapshots,
@@ -555,6 +577,7 @@ actor TimelineDayPresentationWorker {
             window: DateInterval(start: dayStart, end: max(dayEnd, dayStart)),
             travel: projected.flatMap { Self.travel(window: $0, fixes: fixes, moves: moveSnapshots) }
         )
+        return includeRouteGeometry ? try snapshot.preparingRouteGeometry() : snapshot
     }
 
     private struct PlacedZoneFix {
@@ -615,7 +638,7 @@ actor TimelineDayPresentationWorker {
         )
     }
 
-    private static func routeSamples(_ samples: [LocationSample]) -> [LocationSample] {
+    private static func routeSamples(_ samples: [TimelineSampleSnapshot]) -> [TimelineSampleSnapshot] {
         guard samples.count > TimelineDayPresentationLimits.maxRouteSamplesPerMove else { return samples }
         return RouteDisplaySamples.capped(
             samples,

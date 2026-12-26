@@ -1410,6 +1410,9 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
     private let assembler: TimelineAssembler
     private let routeMatchingScheduler: AutomaticInferredMoveRouteMatchingScheduler
     private let routeTrackingLiveActivity = RouteTrackingLiveActivityCoordinator()
+    let liveRoutePresentation = LiveRouteTrackingPresentation()
+    private var liveRouteRestoreTask: Task<Void, Never>?
+    private var fixesDuringLiveRouteRestore: [LiveRouteTrackingFix] = []
     private var pendingOneShotLocationSource: LocationSampleSource?
     private var lastTimelineRefreshRequestAt: Date?
     private var timelineRefreshRequestedAt: Date?
@@ -1996,6 +1999,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         routeTrackingCallbackDates.removeAll(keepingCapacity: true)
         temporaryRouteTrackingDuration = duration
         temporaryRouteTrackingStartedAt = .now
+        resetLiveRoutePresentation(startedAt: temporaryRouteTrackingStartedAt)
         temporaryRouteTrackingEndsAt = duration.endDate(from: .now)
         persistTemporaryRouteTrackingState()
 
@@ -2079,6 +2083,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         cancelTemporaryRouteTrackingExpiryTask()
         temporaryRouteTrackingStartedAt = nil
         temporaryRouteTrackingEndsAt = nil
+        resetLiveRoutePresentation(startedAt: nil)
         persistTemporaryRouteTrackingState()
         notifyTemporaryRouteTrackingStoppedImmediatelyIfNeeded()
         applyTrackingConfiguration()
@@ -2107,6 +2112,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             cancelTemporaryRouteTrackingExpiryTask()
             temporaryRouteTrackingStartedAt = nil
             temporaryRouteTrackingEndsAt = nil
+            resetLiveRoutePresentation(startedAt: nil)
             persistTemporaryRouteTrackingState()
             setBackgroundLocationListeningEnabled(false)
             stop()
@@ -2446,6 +2452,9 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
             }
             scheduleTemporaryRouteTrackingExpiryTask()
             scheduleTemporaryRouteTrackingStoppedNotificationIfNeeded()
+            if let startedAt = temporaryRouteTrackingStartedAt, !shouldSkipLiveTracking {
+                restoreLiveRoutePresentation(startedAt: startedAt)
+            }
             return
         }
 
@@ -2455,6 +2464,31 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         persistTemporaryRouteTrackingState()
         if !shouldSkipLiveTracking {
             buildTripsFromFinishedRouteTracking(from: startedAt, through: storedEndsAt)
+        }
+    }
+
+    private func resetLiveRoutePresentation(startedAt: Date?) {
+        liveRouteRestoreTask?.cancel()
+        liveRouteRestoreTask = nil
+        fixesDuringLiveRouteRestore.removeAll()
+        liveRoutePresentation.begin(at: startedAt)
+    }
+
+    private func restoreLiveRoutePresentation(startedAt: Date) {
+        resetLiveRoutePresentation(startedAt: startedAt)
+        let cutoff = Date.now
+        liveRouteRestoreTask = Task { [weak self, modelContainer] in
+            let saved = await LiveRouteTrackingPresentation.savedFixes(since: startedAt, before: cutoff, in: modelContainer)
+            guard let self, !Task.isCancelled else { return }
+            self.liveRouteRestoreTask = nil
+            guard !saved.isEmpty else {
+                self.fixesDuringLiveRouteRestore.removeAll()
+                return
+            }
+            let fixes = self.fixesDuringLiveRouteRestore
+            self.fixesDuringLiveRouteRestore.removeAll()
+            self.liveRoutePresentation.begin(at: startedAt)
+            self.liveRoutePresentation.record((saved + fixes).sorted { $0.date < $1.date })
         }
     }
 
@@ -2531,6 +2565,7 @@ final class MovesLocationCaptureManager: NSObject, ObservableObject, LocationCap
         cancelTemporaryRouteTrackingExpiryTask()
         temporaryRouteTrackingStartedAt = nil
         temporaryRouteTrackingEndsAt = nil
+        resetLiveRoutePresentation(startedAt: nil)
         persistTemporaryRouteTrackingState()
         if notifyImmediately {
             notifyTemporaryRouteTrackingStoppedImmediatelyIfNeeded()
@@ -2839,6 +2874,11 @@ extension MovesLocationCaptureManager: @preconcurrency CLLocationManagerDelegate
             // Queue the fixes before any Live Activity suspension or stop task.
             assembler.ingestLocations(capturedLocations, source: source)
             if shouldFlushCapturePromptly { assembler.flushPendingChanges() }
+            let fixes = capturedLocations.map { LiveRouteTrackingFix(date: $0.timestamp, coordinate: $0.coordinate) }
+            liveRoutePresentation.record(fixes)
+            if liveRouteRestoreTask != nil {
+                fixesDuringLiveRouteRestore = Array((fixesDuringLiveRouteRestore + fixes).suffix(600))
+            }
             let endsAt = temporaryRouteTrackingEndsAt
             Task { await routeTrackingLiveActivity.record(capturedLocations, endsAt: endsAt) }
         } else {

@@ -59,10 +59,11 @@ enum TimelineMapSelection: Equatable {
 }
 
 struct DayTimelinePage: View {
-    @EnvironmentObject private var captureManager: MovesLocationCaptureManager
+    @AppStorage(TrackingRouteDisplayMode.storageKey) private var routeDisplayMode: TrackingRouteDisplayMode = .reconstructed
     let dayTimeline: DayTimeline
     let isActive: Bool
     @Binding var mapSelection: TimelineMapSelection?
+    var focusedPlaceID: UUID? = nil
 
     var body: some View {
         Group {
@@ -70,28 +71,64 @@ struct DayTimelinePage: View {
                 DayTimelinePageContent(
                     dayTimeline: dayTimeline,
                     isActive: isActive,
-                    mapSelection: $mapSelection
+                    mapSelection: $mapSelection,
+                    focusedPlaceID: focusedPlaceID
                 )
             } else {
-                inactiveState
+                TimelineNeighborPreview(
+                    rows: DayTimelinePresentationCacheStore.value(
+                        for: dayTimeline.dayKey, rawMode: routeDisplayMode == .rawOSLocationFixes
+                    )?.timelineRows.prefix(6).map(\.presentation) ?? []
+                )
             }
         }
     }
+}
 
-    private var inactiveState: some View {
-        Color.clear
-            .frame(maxWidth: .infinity, minHeight: 420)
+@MainActor
+private enum TimelineDayScrollAnchors {
+    private static var anchors: [String: String] = [:]
+    private static var usageOrder: [String] = []
+
+    static func value(for key: String) -> String? { anchors[key] }
+
+    static func store(_ anchor: String, for key: String) {
+        anchors[key] = anchor
+        usageOrder.removeAll { $0 == key }
+        usageOrder.append(key)
+        if usageOrder.count > 20 { anchors.removeValue(forKey: usageOrder.removeFirst()) }
+    }
+}
+
+private struct TimelineNeighborPreview: View {
+    let rows: [TimelineRowPresentation]
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(rows) { row in
+                StorylineRow(presentation: row, isFirst: row.id == rows.first?.id, isLast: row.id == rows.last?.id)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, minHeight: 420, alignment: .topLeading)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
 struct DayTimelinePageContent: View {
     @Query(sort: \KnownLocation.name) private var regularPlaceModels: [KnownLocation]
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorSchemeContrast) private var mapContrast
+    @Environment(\.accessibilityReduceTransparency) private var reducesMapTransparency
+    @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var undoController: AppUndoController
     @EnvironmentObject private var captureManager: MovesLocationCaptureManager
     let dayTimeline: DayTimeline
     let isActive: Bool
+    let focusedPlaceID: UUID?
     private static let transientStopMaximumDuration: TimeInterval = 5 * 60
     private static let provisionalPlaceNameResolver = CLGeocoderPlaceNameResolver()
 
@@ -101,6 +138,11 @@ struct DayTimelinePageContent: View {
     @State private var provisionalSampleResolvedKey: String?
     @State private var presentationCache: DayTimelinePresentationCache
     @State private var presentationGeneration = 0
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
+    @State private var didRestoreScrollAnchor = false
+    @State private var didInteractWithScroll = false
+    @State private var appliedFocusID: UUID?
+    @State private var focusedPlace: TimelinePlaceSnapshot?
     @State private var isLoadingPresentation = true
     @State private var isShowingCachedPresentation = false
     /// A refresh after this page has shown fresh rows reuses them silently.
@@ -122,27 +164,31 @@ struct DayTimelinePageContent: View {
     init(
         dayTimeline: DayTimeline,
         isActive: Bool,
-        mapSelection: Binding<TimelineMapSelection?> = .constant(nil)
+        mapSelection: Binding<TimelineMapSelection?> = .constant(nil),
+        focusedPlaceID: UUID? = nil
     ) {
         self.dayTimeline = dayTimeline
         self.isActive = isActive
+        self.focusedPlaceID = focusedPlaceID
         _mapSelection = mapSelection
         // Do not fault SwiftData relationships while SwiftUI constructs a page. A nearby
         // cache hit is still displayed immediately; misses are loaded by the task below.
         let rawMode = UserDefaults.standard.string(forKey: TrackingRouteDisplayMode.storageKey) == TrackingRouteDisplayMode.rawOSLocationFixes.rawValue
-        let initialCache = DayTimelinePresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode)
-            ?? TimelinePresentationDiskStore.load(
-                dayKey: dayTimeline.dayKey,
-                dayStart: dayTimeline.dayStart,
-                rawMode: rawMode
-            )?.timeline
-            ?? Self.initialPresentationCache()
+        let initialCache = DayTimelinePresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode) ?? Self.initialPresentationCache()
         _presentationCache = State(initialValue: initialCache)
     }
 
     private var liveRouteSnapshot: LiveRouteTrackingSnapshot? {
         guard !isLoadingPresentation else { return nil }
-        return liveRouteTrackingSnapshot(for: dayTimeline, captureManager: captureManager)
+        return captureManager.liveRoutePresentation.snapshot(
+            dayKey: dayTimeline.dayKey,
+            dayStart: dayTimeline.dayStart,
+            endsAt: captureManager.temporaryRouteTrackingEndsAt
+        )
+    }
+
+    private var usesCompactMapHero: Bool {
+        horizontalSizeClass == .compact && mapContrast != .increased && !reducesMapTransparency
     }
 
     private var defersAuxiliaryPresentationUntilRowsPublish: Bool {
@@ -154,7 +200,12 @@ struct DayTimelinePageContent: View {
         var rows = presentationCache.timelineRows
 
         let todayKey = DayTimeline.makeDayKey(for: Calendar.current.startOfDay(for: .now))
-        let latestRepresentedDate = rows.map { $0.entry.startDate }.max()
+        if let focusedPlace, focusedPlace.id == focusedPlaceID,
+           !rows.contains(where: { $0.entry.mapSelection == .place(focusedPlace.id) }) {
+            let index = rows.firstIndex { $0.entry.startDate > focusedPlace.arrivalDate } ?? rows.endIndex
+            rows.insert(contentsOf: TimelineRowTimeZones.rows(for: [(.place(focusedPlace), [])]), at: index)
+        }
+        let latestRepresentedDate = rows.last?.entry.startDate
         if dayTimeline.dayKey == todayKey,
            routeDisplayMode != .rawOSLocationFixes,
            let latestSample = presentationCache.latestSample,
@@ -164,25 +215,43 @@ struct DayTimelinePageContent: View {
                 sampleCount: presentationCache.sampleCount,
                 resolvedName: provisionalSampleTitle(for: latestSample)
             )
-            rows.append(TimelineEntryRow(entry: entry))
+            rows.append(contentsOf: TimelineRowTimeZones.rows(for: [(entry, [])]))
         }
 
         if let liveRouteSnapshot {
             let entry = TimelineEntry.liveRoute(liveRouteSnapshot)
-            rows.append(TimelineEntryRow(entry: entry))
+            rows.append(contentsOf: TimelineRowTimeZones.rows(for: [(entry, [])]))
         }
 
-        return TimelineRowTimeZones.apply(to: rows)
+        return rows
+    }
+
+    private struct PresentationRequest: Hashable {
+        let epoch: TimelinePresentationEpochLedger.Token
+        let dayKey: String
+        let generation: Int
+        let mode: TrackingRouteDisplayMode
+        let locale: Locale
+        let timeZone: String
+    }
+
+    private var presentationRequest: PresentationRequest {
+        PresentationRequest(epoch: TimelinePresentationEpochLedger.token(for: dayTimeline.dayKey),
+                            dayKey: dayTimeline.dayKey, generation: presentationGeneration,
+                            mode: routeDisplayMode, locale: locale,
+                            timeZone: TimelineDisplayZone.archiveIdentifier)
     }
 
     private var presentationRefreshKey: String {
-        "\(dayTimeline.dayKey)|\(presentationGeneration)"
+        "\(presentationRequest)"
     }
 
     private static func makePresentationCache(
         for dayTimeline: DayTimeline,
         source: DayPresentationValueSource,
-        mode: TrackingRouteDisplayMode
+        mode: TrackingRouteDisplayMode,
+        elevationProfile: DayElevationProfile? = nil,
+        supplementsLoaded: Bool = false
     ) -> DayTimelinePresentationCache {
         // Keep the complete import in SwiftData/iCloud, but bound the interactive phone
         // timeline to a recent window. Rendering one row and one map polyline per imported
@@ -257,35 +326,26 @@ struct DayTimelinePageContent: View {
             source.totalMoveCount - displayedMoves.count
         )
 
-        let timelineRows = entries.map { entry in
-            let sources: TimelineMoveSourceFlags
-            if case .move(let move) = entry {
-                sources = source.sourcesByMoveID[move.id] ?? []
-            } else {
-                sources = []
+        let timelineRows = TimelineRowTimeZones.rows(
+            for: entries.map { entry in
+                let sources: TimelineMoveSourceFlags
+                if case .move(let move) = entry { sources = source.sourcesByMoveID[move.id] ?? [] }
+                else { sources = [] }
+                return (entry, sources)
             }
-            return TimelineEntryRow(
-                entry: entry,
-                presentation: TimelineRowPresentation(entry: entry, moveSources: sources)
-            )
-        }
+        )
 
         return DayTimelinePresentationCache(
             timelineRows: timelineRows,
             transportSummaryMetrics: transportSummaryMetrics(for: source.visibleMoves),
-            elevationProfile: DayElevationProfileBuilder.build(
-                samples: source.visibleSamples.map {
-                    DayElevationSample(timestamp: $0.timestamp, elevationMeters: $0.altitude)
-                },
-                dayStart: source.window?.start ?? dayTimeline.dayStart,
-                dayEnd: source.window?.end
-            ),
+            elevationProfile: elevationProfile,
             latestSample: latestSample,
             sampleCount: source.totalSampleCount,
             omittedMoveCount: omittedMoveCount,
             hasImportedRouteData: source.hasImportedRouteData,
             window: source.window,
-            travel: source.travel
+            travel: source.travel,
+            supplementsLoaded: supplementsLoaded
         )
     }
 
@@ -387,110 +447,27 @@ struct DayTimelinePageContent: View {
         .task(id: provisionalSampleLookupKey) {
             await resolveProvisionalSampleTitle()
         }
-        .task(id: "presentation|\(presentationRefreshKey)|\(routeDisplayMode.rawValue)") {
+        .task(id: presentationRequest) {
+            await loadTimelinePresentation(request: presentationRequest)
+        }
+        .task(id: focusedPlaceID) {
+            if let focusedPlaceID {
+                let placeID = focusedPlaceID
+                let container = modelContext.container
+                let result = try? await inBackground {
+                    let context = ModelContext(container)
+                    var request = FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.id == placeID })
+                    request.fetchLimit = 1
+                    return try context.fetch(request).first.map(TimelinePlaceSnapshot.init)
+                }
+                guard !Task.isCancelled else { return }
+                focusedPlace = result
+            } else {
+                focusedPlace = nil
+                appliedFocusID = nil
+            }
             guard !Task.isCancelled else { return }
-            isLoadingPresentation = true
-            presentationLoadError = nil
-            defer {
-                if !Task.isCancelled { isLoadingPresentation = false }
-            }
-            MovesStartupInstrumentation.event("selectedDayPresentationStart")
-            let rawMode = routeDisplayMode == .rawOSLocationFixes
-            if let cached = DayTimelinePresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode) {
-                presentationCache = cached
-                importedDataStatus = cached.hasImportedRouteData
-                isLoadingPresentation = false
-                isShowingCachedPresentation = false
-                MovesStartupInstrumentation.event("selectedDayPresentationEnd")
-                markTimelineInteractiveIfNeeded()
-            } else if let cached = TimelinePresentationDiskStore.load(
-                dayKey: dayTimeline.dayKey,
-                dayStart: dayTimeline.dayStart,
-                rawMode: rawMode
-            )?.timeline {
-                presentationCache = cached
-                importedDataStatus = cached.hasImportedRouteData
-                isLoadingPresentation = false
-                isShowingCachedPresentation = !hasShownFreshPresentation
-                MovesStartupInstrumentation.event("selectedDayPresentationDiskCacheHit")
-                markTimelineInteractiveIfNeeded()
-            }
-
-            let state = MovesStartupInstrumentation.signposter.beginInterval("selectedDayPresentationFetchAndBuild")
-            let source: DayPresentationValueSource
-            do {
-                let snapshot = try await DayPresentationValueSourceCache.snapshot(
-                    modelContainer: modelContext.container,
-                    dayStart: dayTimeline.dayStart,
-                    dayKey: dayTimeline.dayKey,
-                    generation: presentationGeneration,
-                    includeExactCounts: false,
-                    includeRouteGeometry: false
-                )
-                guard !Task.isCancelled else { return }
-                source = DayPresentationValueSource(snapshot)
-            } catch {
-                MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
-                // A newer change superseded this load; its own refresh follows.
-                guard !Task.isCancelled, !(error is CancellationError) else { return }
-                importedDataStatus = false
-                presentationLoadError = error.localizedDescription
-                MovesStartupInstrumentation.event("selectedDayPresentationFailed")
-                return
-            }
-            importedDataStatus = source.hasImportedRouteData
-            let cache = Self.makePresentationCache(for: dayTimeline, source: source, mode: routeDisplayMode)
-            MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
-            guard !Task.isCancelled else { return }
-            presentationCache = cache
-            // Publish the complete model-free row result before exact counts and route
-            // geometry. Reuse the existing in-memory cache; SwiftData remains the only
-            // persistence authority for timeline content.
-            DayTimelinePresentationCacheStore.store(cache, for: dayTimeline.dayKey, rawMode: rawMode)
-            TimelinePresentationDiskStore.save(
-                timeline: cache,
-                map: nil,
-                dayKey: dayTimeline.dayKey,
-                dayStart: dayTimeline.dayStart,
-                rawMode: rawMode
-            )
-            isLoadingPresentation = false
-            isShowingCachedPresentation = false
-            hasShownFreshPresentation = true
-            MovesStartupInstrumentation.event("selectedDayPresentationEnd")
-            markTimelineInteractiveIfNeeded()
-
-            // Publish row content before constructing route geometry. Keep this
-            // follow-up in the same task so navigation cancels it with the page.
-            do {
-                let geometrySnapshot = try await DayPresentationValueSourceCache.snapshot(
-                    modelContainer: modelContext.container,
-                    dayStart: dayTimeline.dayStart,
-                    dayKey: dayTimeline.dayKey,
-                    generation: presentationGeneration,
-                    includeExactCounts: false,
-                    includeRouteGeometry: true
-                )
-                guard !Task.isCancelled else { return }
-                let geometryCache = Self.makePresentationCache(
-                    for: dayTimeline,
-                    source: DayPresentationValueSource(geometrySnapshot),
-                    mode: routeDisplayMode
-                )
-                guard !Task.isCancelled else { return }
-                DayTimelinePresentationCacheStore.store(geometryCache, for: dayTimeline.dayKey, rawMode: rawMode)
-                TimelinePresentationDiskStore.save(
-                    timeline: geometryCache,
-                    map: nil,
-                    dayKey: dayTimeline.dayKey,
-                    dayStart: dayTimeline.dayStart,
-                    rawMode: rawMode
-                )
-                presentationCache = geometryCache
-            } catch {
-                // The already-published rows remain usable if optional route
-                // preparation fails or the worker is cancelled.
-            }
+            restoreTimelinePosition()
         }
         .task(id: "route-matching|\(presentationRefreshKey)|\(isActive ? 1 : 0)|\(routeDisplayMode.rawValue)|row:\(isLoadingPresentation ? 1 : 0)") {
             guard !isLoadingPresentation,
@@ -530,59 +507,6 @@ struct DayTimelinePageContent: View {
                 TimelineMutationNotifier.didChange(dayKey: nil)
             }
         }
-        .task {
-            for await notification in TimelineNotificationCoalescer.events(named: .movesLocationSamplesDidChange) {
-                guard !Task.isCancelled else { return }
-                if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                    guard affectedDayKeys.contains(dayTimeline.dayKey) else { continue }
-                    TimelinePresentationCacheInvalidator.invalidate(dayKey: dayTimeline.dayKey)
-                } else {
-                    TimelinePresentationCacheInvalidator.invalidateAll()
-                }
-                presentationGeneration &+= 1
-            }
-        }
-        .task {
-            for await _ in TimelineNotificationCoalescer.events(named: .movesImportedRouteDataDidChange) {
-                guard !Task.isCancelled else { return }
-                DayPresentationValueSourceCache.remove(dayKey: dayTimeline.dayKey)
-                presentationGeneration &+= 1
-            }
-        }
-        .task {
-            // Changes from another device do not say which days they touched.
-            for await _ in TimelineNotificationCoalescer.events(named: .movesCloudKitImportObserved) {
-                guard !Task.isCancelled else { return }
-                TimelinePresentationCacheInvalidator.invalidateAll()
-                presentationGeneration &+= 1
-            }
-        }
-        .task {
-            for await notification in TimelineNotificationCoalescer.events(named: .movesVisitedPlaceDidChange) {
-                guard !Task.isCancelled else { return }
-                if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                    guard affectedDayKeys.contains(dayTimeline.dayKey) else { continue }
-                    TimelinePresentationCacheInvalidator.invalidate(dayKey: dayTimeline.dayKey)
-                } else {
-                    TimelinePresentationCacheInvalidator.invalidateAll()
-                }
-                presentationGeneration &+= 1
-            }
-        }
-        .task {
-            for await notification in TimelineNotificationCoalescer.events(
-                named: .movesMoveDataDidChange
-            ) {
-                guard !Task.isCancelled else { return }
-                if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                    guard affectedDayKeys.contains(dayTimeline.dayKey) else { continue }
-                    TimelinePresentationCacheInvalidator.invalidate(dayKey: dayTimeline.dayKey)
-                } else {
-                    TimelinePresentationCacheInvalidator.invalidateAll()
-                }
-                presentationGeneration &+= 1
-            }
-        }
         .onChange(of: displayTimeZoneIdentifier) { _, _ in
             TimelinePresentationCacheInvalidator.invalidateAll()
             presentationGeneration &+= 1
@@ -596,6 +520,9 @@ struct DayTimelinePageContent: View {
         }
         .onChange(of: dayTimeline.dayKey) { _, _ in
             presentationGeneration = 0
+            didRestoreScrollAnchor = false
+            didInteractWithScroll = false
+            appliedFocusID = nil
             importedDataStatus = nil
             presentationCache = DayTimelinePresentationCacheStore.value(
                 for: dayTimeline.dayKey,
@@ -603,7 +530,14 @@ struct DayTimelinePageContent: View {
             ) ?? Self.initialPresentationCache()
             mapSelection = nil
         }
+        .onChange(of: scrollPosition.viewID(type: String.self)) { _, id in
+            if let id, scrollPosition.isPositionedByUser {
+                TimelineDayScrollAnchors.store(id, for: scrollAnchorKey)
+            }
+        }
         .onChange(of: routeDisplayMode) { _, newMode in
+            didRestoreScrollAnchor = false
+            didInteractWithScroll = false
             presentationCache = DayTimelinePresentationCacheStore.value(
                 for: dayTimeline.dayKey,
                 rawMode: newMode == .rawOSLocationFixes
@@ -648,6 +582,129 @@ struct DayTimelinePageContent: View {
         }
     }
 
+    private func loadTimelinePresentation(request: PresentationRequest) async {
+        guard !Task.isCancelled else { return }
+        isLoadingPresentation = presentationCache.timelineRows.isEmpty
+        presentationLoadError = nil
+        defer { if !Task.isCancelled { isLoadingPresentation = false } }
+        let rawMode = request.mode == .rawOSLocationFixes
+        let dayStart = dayTimeline.dayStart
+        if let cached = DayTimelinePresentationCacheStore.value(for: request.dayKey, rawMode: rawMode) {
+            presentationCache = cached.reformattedIfNeeded()
+            importedDataStatus = cached.hasImportedRouteData
+            isLoadingPresentation = false
+            isShowingCachedPresentation = false
+            markTimelineInteractiveIfNeeded()
+            restoreTimelinePosition()
+            if cached.supplementsLoaded { return }
+        } else if !hasShownFreshPresentation,
+                  let cached = await TimelinePresentationDiskStore.load(
+                    dayKey: request.dayKey, dayStart: dayStart, rawMode: rawMode
+                  )?.timeline {
+            guard !Task.isCancelled, request == presentationRequest else { return }
+            presentationCache = cached
+            importedDataStatus = cached.hasImportedRouteData
+            isLoadingPresentation = false
+            isShowingCachedPresentation = true
+            MovesStartupInstrumentation.event("selectedDayPresentationDiskCacheHit")
+            markTimelineInteractiveIfNeeded()
+            restoreTimelinePosition()
+        }
+
+        MovesStartupInstrumentation.event("selectedDayPresentationStart")
+        let state = MovesStartupInstrumentation.signposter.beginInterval("selectedDayPresentationFetchAndBuild")
+        let snapshot: TimelineDaySnapshot
+        do {
+            snapshot = try await DayPresentationValueSourceCache.snapshot(
+                modelContainer: modelContext.container, dayStart: dayStart, dayKey: request.dayKey,
+                generation: request.generation, includeExactCounts: false, includeRouteGeometry: false
+            )
+        } catch {
+            MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            presentationLoadError = error.localizedDescription
+            MovesStartupInstrumentation.event("selectedDayPresentationFailed")
+            return
+        }
+        guard !Task.isCancelled, request == presentationRequest else {
+            MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
+            return
+        }
+        let cache = Self.makePresentationCache(for: dayTimeline, source: DayPresentationValueSource(snapshot), mode: request.mode)
+        publish(cache, request: request, persistPreview: false)
+        MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
+        MovesStartupInstrumentation.event("selectedDayPresentationEnd")
+
+        // Rows do not wait for GPS elevation work or Core Motion authorization/
+        // history. Neither the map nor route matching repeats the motion query.
+        async let elevation = inBackground(priority: .utility) {
+            DayElevationProfileBuilder.build(
+                samples: snapshot.samples.map { DayElevationSample(timestamp: $0.timestamp, elevationMeters: $0.altitude) },
+                dayStart: snapshot.window?.start ?? dayStart, dayEnd: snapshot.window?.end
+            )
+        }
+        let motion = await MotionOnlyWalks.moves(for: snapshot, dayKey: request.dayKey)
+        let profile = await elevation
+        guard !Task.isCancelled, request == presentationRequest else { return }
+        var supplemented = snapshot
+        supplemented.moves += motion
+        let final: DayTimelinePresentationCache
+        if motion.isEmpty {
+            var value = cache
+            value.elevationProfile = profile
+            value.supplementsLoaded = true
+            final = value
+        } else {
+            final = Self.makePresentationCache(
+                for: dayTimeline, source: DayPresentationValueSource(supplemented), mode: request.mode,
+                elevationProfile: profile, supplementsLoaded: true
+            )
+        }
+        publish(final, request: request, persistPreview: true)
+    }
+
+    private func publish(_ cache: DayTimelinePresentationCache, request: PresentationRequest, persistPreview: Bool) {
+        let rawMode = request.mode == .rawOSLocationFixes
+        presentationCache = cache
+        importedDataStatus = cache.hasImportedRouteData
+        DayTimelinePresentationCacheStore.store(cache, for: request.dayKey, rawMode: rawMode)
+        if persistPreview {
+            TimelinePresentationDiskStore.save(
+                timeline: cache, map: nil, dayKey: request.dayKey, dayStart: dayTimeline.dayStart, rawMode: rawMode
+            )
+        }
+        isLoadingPresentation = false
+        isShowingCachedPresentation = false
+        hasShownFreshPresentation = true
+        markTimelineInteractiveIfNeeded()
+        restoreTimelinePosition()
+    }
+
+    private var scrollAnchorKey: String { "\(dayTimeline.dayKey)|\(routeDisplayMode.rawValue)" }
+
+    private func restoreTimelinePosition() {
+        guard !timelineScrollState.isScrolling else { return }
+        if let id = focusedPlaceID, appliedFocusID != id,
+           let target = timelineRows.first(where: { $0.entry.mapSelection == .place(id) }) {
+            appliedFocusID = id
+            didRestoreScrollAnchor = true
+            mapSelection = .place(id)
+            scrollPosition.scrollTo(id: target.id, anchor: .center)
+        } else if !didRestoreScrollAnchor, !didInteractWithScroll, !presentationCache.timelineRows.isEmpty {
+            didRestoreScrollAnchor = true
+            if let anchor = TimelineDayScrollAnchors.value(for: scrollAnchorKey),
+               presentationCache.timelineRows.contains(where: { $0.id == anchor }) {
+                scrollPosition.scrollTo(id: anchor, anchor: .top)
+            }
+        }
+    }
+
+    private func timelineScrollPhaseChanged(_ phase: ScrollPhase) {
+        timelineScrollState.isScrolling = phase.isScrolling
+        if phase == .tracking || phase == .interacting { didInteractWithScroll = true }
+        if phase == .idle { restoreTimelinePosition() }
+    }
+
     private func markTimelineInteractiveIfNeeded() {
         guard isActive else { return }
         MovesStartupMilestone.markFirstTimelineInteractive()
@@ -660,6 +717,7 @@ struct DayTimelinePageContent: View {
                     dayTimeline: dayTimeline,
                     isActive: isActive,
                     selection: $mapSelection,
+                    liveRouteSnapshot: liveRouteSnapshot,
                     isTimelineScrollActive: timelineScrollState.isScrolling
                 )
             }
@@ -671,9 +729,8 @@ struct DayTimelinePageContent: View {
                 elevationPanel
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onScrollPhaseChange { _, phase in
-                timelineScrollState.isScrolling = phase.isScrolling
-            }
+            .scrollPosition($scrollPosition, anchor: .top)
+            .onScrollPhaseChange { _, phase in timelineScrollPhaseChanged(phase) }
             .scrollEdgeEffectStyle(.soft, for: .top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -688,12 +745,13 @@ struct DayTimelinePageContent: View {
     private var portraitContent: some View {
         ScrollView {
             VStack(spacing: 10) {
-                if horizontalSizeClass != .compact,
+                if !usesCompactMapHero,
                    !defersAuxiliaryPresentationUntilRowsPublish {
                     DayMapStrip(
                         dayTimeline: dayTimeline,
                         isActive: isActive,
                         selection: $mapSelection,
+                        liveRouteSnapshot: liveRouteSnapshot,
                         isTimelineScrollActive: timelineScrollState.isScrolling
                     )
                 }
@@ -714,19 +772,19 @@ struct DayTimelinePageContent: View {
         } action: { _, newOffset in
             timelineScrollState.offset = newOffset
         }
-        .onScrollPhaseChange { _, phase in
-            timelineScrollState.isScrolling = phase.isScrolling
-        }
+        .scrollPosition($scrollPosition, anchor: .top)
+        .onScrollPhaseChange { _, phase in timelineScrollPhaseChanged(phase) }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollingHero(
             height: DayMapStrip.collapsedMapHeight,
-            enabled: horizontalSizeClass == .compact
+            enabled: usesCompactMapHero && !defersAuxiliaryPresentationUntilRowsPublish
         ) {
             if !defersAuxiliaryPresentationUntilRowsPublish {
                 DayMapStrip(
                     dayTimeline: dayTimeline,
                     isActive: isActive,
                     selection: $mapSelection,
+                    liveRouteSnapshot: liveRouteSnapshot,
                     fillsAvailableSpace: true,
                     usesHeroStyle: true,
                     fullScreenMapState: $isShowingFullScreenMap,
@@ -737,7 +795,7 @@ struct DayTimelinePageContent: View {
             }
         }
         .overlay(alignment: .top) {
-            if horizontalSizeClass == .compact {
+            if usesCompactMapHero && !defersAuxiliaryPresentationUntilRowsPublish {
                 TimelineScrollMapButtonOverlay(
                     scrollState: timelineScrollState,
                     isFullScreen: $isShowingFullScreenMap
@@ -753,6 +811,7 @@ struct DayTimelinePageContent: View {
                     dayTimeline: dayTimeline,
                     isActive: isActive,
                     selection: $mapSelection,
+                    liveRouteSnapshot: liveRouteSnapshot,
                     fillsAvailableSpace: true,
                     isTimelineScrollActive: timelineScrollState.isScrolling
                 )
@@ -782,9 +841,8 @@ struct DayTimelinePageContent: View {
                 }
                 .safeAreaPadding(.bottom, 12)
             }
-            .onScrollPhaseChange { _, phase in
-                timelineScrollState.isScrolling = phase.isScrolling
-            }
+            .scrollPosition($scrollPosition, anchor: .top)
+            .onScrollPhaseChange { _, phase in timelineScrollPhaseChanged(phase) }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .top)
         }
@@ -892,10 +950,8 @@ struct DayTimelinePageContent: View {
 
             if rows.isEmpty {
                 emptyTimelinePanel
-            } else if usesSelection {
-                selectableTimelineList(rows: rows)
             } else {
-                timelineList(rows: rows)
+                timelineList(rows: rows, usesSelection: usesSelection)
             }
         }
         .panelSurface()
@@ -922,12 +978,12 @@ struct DayTimelinePageContent: View {
         VStack(alignment: .leading, spacing: 6) {
             if isLoadingPresentation {
                 ProgressView("Loading…")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .font(.headline)
             } else if let presentationLoadError {
                 Text("Couldn’t load this day’s timeline.")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .font(.headline)
                 Text(presentationLoadError)
-                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 Button("Retry") {
@@ -937,15 +993,15 @@ struct DayTimelinePageContent: View {
                 .buttonStyle(.bordered)
             } else {
                 Text("No segments for this day yet.")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .font(.headline)
 
                 if presentationCache.sampleCount > 0 {
                     Text("\(presentationCache.sampleCount) location sample\(presentationCache.sampleCount == 1 ? "" : "s") captured. Waiting for the next visit or move.")
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Grant location access above to start recording visits and movement.")
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                    Text("Visits and moves appear here as they are recorded or imported.")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -954,70 +1010,55 @@ struct DayTimelinePageContent: View {
         .panelSurface()
     }
 
-    private func timelineList(rows: [TimelineEntryRow]) -> some View {
-        let lastIndex = rows.count - 1
-        return LazyVStack(spacing: 0) {
-            ForEach(rows.indices, id: \.self) { index in
-                let row = rows[index]
-                timelineRow(
-                    for: row,
-                    isFirst: index == 0,
-                    isLast: index == lastIndex
-                )
-                .timelineDeletionSwipeAction(entry: row.entry) { pendingDeletionEntry = row.entry }
-                .timelineContextMenu(entry: row.entry) { pendingDeletionEntry = row.entry }
+    private func timelineList(rows: [TimelineEntryRow], usesSelection: Bool) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(rows.enumerated(), id: \.element.id) { index, row in
+                timelineRowContainer(row, isFirst: index == 0, isLast: index == rows.count - 1,
+                                     usesSelection: usesSelection)
+                    .id(row.id)
+            }
+        }
+        .scrollTargetLayout()
+    }
 
-                timelineGuessBar(for: row.entry)
-
-                if index < lastIndex {
-                    Divider()
-                        .padding(.leading, 82)
-                }
+    private func timelineRowContainer(
+        _ row: TimelineEntryRow, isFirst: Bool, isLast: Bool, usesSelection: Bool
+    ) -> some View {
+        let highlighted = mapSelection == row.entry.mapSelection && (usesSelection || focusedPlaceID != nil)
+        return VStack(spacing: 0) {
+            if usesSelection {
+                selectableTimelineRow(row, isFirst: isFirst, isLast: isLast)
+            } else {
+                timelineRow(for: row, isFirst: isFirst, isLast: isLast)
+            }
+            timelineGuessBar(for: row.entry)
+            if !isLast { Divider().padding(.leading, 82) }
+        }
+        .timelineDeletionSwipeAction(entry: row.entry) { pendingDeletionEntry = row.entry }
+        .timelineContextMenu(entry: row.entry) { pendingDeletionEntry = row.entry }
+        .background {
+            if highlighted {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(row.presentation.iconTint.opacity(0.15))
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 2)
             }
         }
     }
 
-    private func selectableTimelineList(rows: [TimelineEntryRow]) -> some View {
-        let lastIndex = rows.count - 1
-        return LazyVStack(spacing: 0) {
-            ForEach(rows.indices, id: \.self) { index in
-                let row = rows[index]
-                HStack(spacing: 0) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            mapSelection = row.entry.mapSelection
-                        }
-                    } label: {
-                        StorylineRow(
-                            presentation: row.presentation,
-                            isFirst: index == 0,
-                            isLast: index == lastIndex,
-                            pointOfInterestQuery: pointOfInterestQuery(for: row.entry)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    timelineDetailLink(for: row)
+    private func selectableTimelineRow(_ row: TimelineEntryRow, isFirst: Bool, isLast: Bool) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    mapSelection = row.entry.mapSelection
                 }
-                .timelineDeletionSwipeAction(entry: row.entry) { pendingDeletionEntry = row.entry }
-                .timelineContextMenu(entry: row.entry) { pendingDeletionEntry = row.entry }
-                .background {
-                    if mapSelection == row.entry.mapSelection {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(row.presentation.iconTint.opacity(0.15))
-                            .padding(.horizontal, 3)
-                            .padding(.vertical, 2)
-                    }
-                }
-
-                timelineGuessBar(for: row.entry)
-
-                if index < lastIndex {
-                    Divider()
-                        .padding(.leading, 82)
-                }
+            } label: {
+                StorylineRow(presentation: row.presentation, isFirst: isFirst, isLast: isLast,
+                             pointOfInterestQuery: pointOfInterestQuery(for: row.entry))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            timelineDetailLink(for: row)
         }
     }
 
@@ -1332,6 +1373,7 @@ private final class TimelineScrollOffsetState {
 private struct TimelineScrollMapButtonOverlay: View {
     let scrollState: TimelineScrollOffsetState
     @Binding var isFullScreen: Bool
+    @Environment(\.accessibilityReduceMotion) private var reducesMotion
 
     private var buttonOpacity: CGFloat {
         TimelineScrollOverlayPresentation.buttonOpacity(for: scrollState.offset)
@@ -1351,7 +1393,7 @@ private struct TimelineScrollMapButtonOverlay: View {
             }
         }
         .frame(height: DayMapStrip.collapsedMapHeight)
-        .animation(.easeOut(duration: 0.16), value: buttonOpacity <= 0.01)
+        .animation(reducesMotion ? nil : .easeOut(duration: 0.16), value: buttonOpacity <= 0.01)
     }
 }
 
@@ -1362,6 +1404,10 @@ enum TimelineScrollOverlayPresentation {
 }
 
 enum TimelineMapRawFixPresentation {
+    static func selectionKey(for sample: TimelineSampleSnapshot) -> String {
+        "\(sample.deviceIdentifier)|\(sample.dedupeKey)"
+    }
+
     static func fixes(from samples: [LocationSample]) -> [LocationSample] {
         RawLocationFixPresentation.orderedTimelineFixes(
             from: samples,
@@ -1915,17 +1961,20 @@ private struct DayPresentationValueSource {
 }
 
 @MainActor
-enum TimelinePresentationEpochLedger {
-    struct Token: Equatable, Sendable {
+@Observable
+final class TimelinePresentationEpochLedger {
+    struct Token: Hashable, Sendable {
         fileprivate let global: UInt64
         fileprivate let day: UInt64
     }
 
-    private static var global: UInt64 = 0
-    private static var days: [String: UInt64] = [:]
+    private static let shared = TimelinePresentationEpochLedger()
+    private var global: UInt64 = 0
+    private var days: [String: UInt64] = [:]
+    private var revision: UInt64 = 0
 
     static func token(for dayKey: String) -> Token {
-        Token(global: global, day: days[dayKey, default: 0])
+        Token(global: shared.global, day: shared.days[dayKey, default: 0])
     }
 
     static func isCurrent(_ token: Token, for dayKey: String) -> Bool {
@@ -1933,26 +1982,46 @@ enum TimelinePresentationEpochLedger {
     }
 
     static func invalidate(dayKey: String) {
-        days[dayKey, default: 0] &+= 1
+        shared.revision &+= 1
+        if shared.days.count >= 64, shared.days[dayKey] == nil {
+            invalidateAll()
+        }
+        shared.days[dayKey] = shared.revision
     }
 
     static func invalidateAll() {
-        global &+= 1
-        days.removeAll(keepingCapacity: true)
+        shared.global &+= 1
+        shared.days.removeAll(keepingCapacity: true)
     }
 }
 
 @MainActor
 enum DayPresentationValueSourceCache {
-    private struct InFlightSnapshot {
-        let id: UUID
+    private struct Key: Hashable, Sendable {
+        let container: ObjectIdentifier
+        let dayKey: String
+        let dayStart: Date
+        let epoch: TimelinePresentationEpochLedger.Token
+        let loadAll: Bool
+        let includeExactCounts: Bool
+    }
+
+    private struct Flight {
+        let id = UUID()
         let task: Task<TimelineDaySnapshot, Error>
     }
 
-    private static var entries: [String: TimelineDaySnapshot] = [:]
-    private static var inFlight: [String: InFlightSnapshot] = [:]
-    private static var usageOrder: [String] = []
-    private static let maximumEntryCount = 2
+    private struct Revision {
+        var rows: TimelineDaySnapshot?
+        var geometry: TimelineDaySnapshot?
+        var rowFlight: Flight?
+        var geometryFlight: Flight?
+        var users: Set<UUID> = []
+    }
+
+    private static var entries: [Key: Revision] = [:]
+    private static var usageOrder: [Key] = []
+    private static let maximumEntryCount = 3
 
     static func snapshot(
         modelContainer: ModelContainer,
@@ -1963,103 +2032,172 @@ enum DayPresentationValueSourceCache {
         includeExactCounts: Bool = true,
         includeRouteGeometry: Bool = true
     ) async throws -> TimelineDaySnapshot {
-        let key = "\(dayKey)|\(generation)|\(loadAll ? "all" : "bounded")|counts:\(includeExactCounts)|geometry:\(includeRouteGeometry)"
-        let requestEpoch = TimelinePresentationEpochLedger.token(for: dayKey)
-        if let cached = entries[key] {
-            MovesStartupInstrumentation.event("selectedDaySourceCacheHit")
-            touch(key)
-            return cached
+        let key = Key(container: ObjectIdentifier(modelContainer), dayKey: dayKey, dayStart: dayStart,
+                      epoch: TimelinePresentationEpochLedger.token(for: dayKey), loadAll: loadAll,
+                      includeExactCounts: includeExactCounts)
+        try Task.checkCancellation()
+        let user = UUID()
+        touch(key)
+        entries[key, default: Revision()].users.insert(user)
+        defer { release(user, from: key) }
+        return try await withTaskCancellationHandler {
+            let rows = try await loadRows(for: key, modelContainer: modelContainer)
+            guard includeRouteGeometry else { return rows }
+            return try await loadGeometry(for: key, rows: rows)
+        } onCancel: {
+            Task { @MainActor in release(user, from: key) }
         }
-        let flight: InFlightSnapshot
-        if let existing = inFlight[key] {
-            MovesStartupInstrumentation.event("selectedDaySourceRequestJoined")
-            flight = existing
-        } else {
-            MovesStartupInstrumentation.event("selectedDaySourceQueryStart")
-            flight = InFlightSnapshot(
-                id: UUID(),
-                task: Task {
-                    let worker = await makeBackgroundWorker {
-                        TimelineDayPresentationWorker(modelContainer: modelContainer)
-                    }
-                    try Task.checkCancellation()
-                    var snapshot = try await inBackground {
-                        try await worker.snapshot(
-                            dayStart: dayStart,
-                            dayKey: dayKey,
-                            loadAll: loadAll,
-                            includeExactCounts: includeExactCounts,
-                            includeRouteGeometry: includeRouteGeometry
-                        )
-                    }
-                    try Task.checkCancellation()
-                    snapshot.moves += await MotionOnlyWalks.moves(for: snapshot, dayKey: dayKey)
-                    return snapshot
-                }
-            )
-            inFlight[key] = flight
-        }
-        do {
-            let result = try await flight.task.value
-            guard TimelinePresentationEpochLedger.isCurrent(requestEpoch, for: dayKey) else {
-                throw CancellationError()
-            }
+    }
 
-            // Several view tasks can share one snapshot request (the rows, map, and
-            // route matcher do this for the selected day). The first waiter to resume
-            // publishes the result and removes the in-flight entry. Later waiters must
-            // be allowed to consume that same result instead of treating the missing
-            // in-flight entry as a stale request.
-            if let cached = entries[key] {
-                touch(key)
-                return cached
+    private static func loadRows(for key: Key, modelContainer: ModelContainer) async throws -> TimelineDaySnapshot {
+        try Task.checkCancellation()
+        if let cached = entries[key]?.rows { return cached }
+        let flight = entries[key]?.rowFlight ?? Flight(task: Task {
+            let worker = await makeBackgroundWorker {
+                TimelineDayPresentationWorker(modelContainer: modelContainer)
             }
-            guard inFlight[key]?.id == flight.id else { throw CancellationError() }
-            inFlight.removeValue(forKey: key)
-            entries[key] = result
-            touch(key)
-            MovesStartupInstrumentation.event("selectedDaySourceQueryEnd")
-            while usageOrder.count > maximumEntryCount {
-                entries.removeValue(forKey: usageOrder.removeFirst())
+            return try await inBackground {
+                try await worker.snapshot(
+                    dayStart: key.dayStart, dayKey: key.dayKey, loadAll: key.loadAll,
+                    includeExactCounts: key.includeExactCounts, includeRouteGeometry: false, retainGeometryInputs: true
+                )
             }
-            return result
-        } catch {
-            if error is CancellationError {
-                MovesStartupInstrumentation.event("selectedDaySourceQueryCancelled")
-            }
-            if inFlight[key]?.id == flight.id {
-                inFlight.removeValue(forKey: key)
-            }
-            throw error
+        })
+        entries[key]?.rowFlight = flight
+        defer {
+            if entries[key]?.rowFlight?.id == flight.id { entries[key]?.rowFlight = nil }
         }
+        let rows = try await flight.task.value
+        try validate(key)
+        entries[key]?.rows = rows
+        return rows
+    }
+
+    private static func loadGeometry(for key: Key, rows: TimelineDaySnapshot) async throws -> TimelineDaySnapshot {
+        try Task.checkCancellation()
+        if let cached = entries[key]?.geometry { return cached }
+        let flight = entries[key]?.geometryFlight ?? Flight(task: Task {
+            try await inBackground { try rows.preparingRouteGeometry() }
+        })
+        entries[key]?.geometryFlight = flight
+        defer {
+            if entries[key]?.geometryFlight?.id == flight.id { entries[key]?.geometryFlight = nil }
+        }
+        let geometry = try await flight.task.value
+        try validate(key)
+        entries[key]?.geometry = geometry
+        return geometry
+    }
+
+    private static func release(_ user: UUID, from key: Key) {
+        guard entries[key]?.users.remove(user) != nil, entries[key]?.users.isEmpty == true else { return }
+        entries[key]?.rowFlight?.task.cancel()
+        entries[key]?.rowFlight = nil
+        entries[key]?.geometryFlight?.task.cancel()
+        entries[key]?.geometryFlight = nil
     }
 
     static func remove(dayKey: String) {
         TimelinePresentationEpochLedger.invalidate(dayKey: dayKey)
-        entries = entries.filter { !$0.key.hasPrefix("\(dayKey)|") }
-        let staleFlightKeys = inFlight.keys.filter { $0.hasPrefix("\(dayKey)|") }
-        for key in staleFlightKeys {
-            inFlight.removeValue(forKey: key)?.task.cancel()
-        }
-        usageOrder.removeAll { $0.hasPrefix("\(dayKey)|") }
+        for key in Array(entries.keys) where key.dayKey == dayKey { remove(key) }
     }
 
     static func removeAll() {
         TimelinePresentationEpochLedger.invalidateAll()
-        entries.removeAll(keepingCapacity: true)
-        inFlight.values.forEach { $0.task.cancel() }
-        inFlight.removeAll(keepingCapacity: true)
-        usageOrder.removeAll(keepingCapacity: true)
+        for key in Array(entries.keys) { remove(key) }
     }
 
-    private static func touch(_ key: String) {
+    private static func validate(_ key: Key) throws {
+        try Task.checkCancellation()
+        guard entries[key] != nil, TimelinePresentationEpochLedger.isCurrent(key.epoch, for: key.dayKey) else {
+            throw CancellationError()
+        }
+    }
+
+    private static func touch(_ key: Key) {
         usageOrder.removeAll { $0 == key }
         usageOrder.append(key)
+        while usageOrder.count > maximumEntryCount { remove(usageOrder[0]) }
+    }
+
+    private static func remove(_ key: Key) {
+        let entry = entries.removeValue(forKey: key)
+        entry?.rowFlight?.task.cancel()
+        entry?.geometryFlight?.task.cancel()
+        usageOrder.removeAll { $0 == key }
     }
 }
 
 @MainActor
 enum TimelineNotificationCoalescer {
+    struct PresentationChange: Sendable, Equatable {
+        let affectedDayKeys: Set<String>?
+        let names: Set<Notification.Name>
+        let placeIDs: Set<UUID>
+    }
+
+    static func presentationChanges() -> AsyncStream<PresentationChange> {
+        let names: [Notification.Name] = [
+            .movesLocationSamplesDidChange, .movesMoveDataDidChange, .movesVisitedPlaceDidChange,
+            .movesImportedRouteDataDidChange, .movesCloudKitImportObserved
+        ]
+        let (updates, input) = AsyncStream<PresentationChange>.makeStream()
+        let producers = names.map { name in
+            Task { @MainActor in
+                for await notification in NotificationCenter.default.notifications(named: name) {
+                    if let change = presentationChange(from: [notification]) { input.yield(change) }
+                }
+            }
+        }
+        return AsyncStream { output in
+            let consumer = Task { @MainActor in
+                var pending: PresentationChange?
+                var delivery: Task<Void, Never>?
+                defer { delivery?.cancel() }
+                for await update in updates {
+                    if let batch = pending {
+                        pending = PresentationChange(
+                            affectedDayKeys: batch.affectedDayKeys.flatMap { oldKeys in
+                                update.affectedDayKeys.map { oldKeys.union($0) }
+                            },
+                            names: batch.names.union(update.names),
+                            placeIDs: batch.placeIDs.union(update.placeIDs)
+                        )
+                    } else {
+                        pending = update
+                    }
+                    guard delivery == nil else { continue }
+                    delivery = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        if let batch = pending { output.yield(batch) }
+                        pending = nil
+                        delivery = nil
+                    }
+                }
+            }
+            output.onTermination = { _ in
+                producers.forEach { $0.cancel() }
+                input.finish()
+                consumer.cancel()
+            }
+        }
+    }
+
+    static func presentationChange(from notifications: [Notification]) -> PresentationChange? {
+        guard !notifications.isEmpty else { return nil }
+        let scopes = notifications.compactMap(affectedDayKeys)
+        return PresentationChange(
+            affectedDayKeys: scopes.count == notifications.count ? scopes.reduce(into: []) { $0.formUnion($1) } : nil,
+            names: Set(notifications.map(\.name)),
+            placeIDs: Set(notifications.filter { $0.name == .movesVisitedPlaceDidChange }.flatMap { notification in
+                let objectID = (notification.object as? UUID).map { [$0] } ?? []
+                let affectedIDs = (notification.userInfo?["objectIDs"] as? [String] ?? []).compactMap(UUID.init(uuidString:))
+                return objectID + affectedIDs
+            })
+        )
+    }
+
     static func events(named name: Notification.Name) -> AsyncStream<Notification> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let cancellable = NotificationCenter.default.publisher(for: name)
@@ -2105,278 +2243,28 @@ enum TimelineNotificationCoalescer {
     }
 }
 
-private struct DayPresentationSource {
-    typealias MoveSources = TimelineMoveSourceFlags
-
-    let resolution: MultiDeviceDayResolution
-    let visiblePlaces: [VisitPlace]
-    let visibleMoves: [MoveSegment]
-    let visibleSamples: [LocationSample]
-    let samplesByMoveID: [UUID: [LocationSample]]
-    let sourcesByMoveID: [UUID: MoveSources]
-    let importedMoveIDs: Set<UUID>
-    let hasImportedRouteData: Bool
-    let totalMoveCount: Int
-    let totalSampleCount: Int
-    let carriedOverPlace: VisitPlace?
-
-    init(dayTimeline: DayTimeline, loadAll: Bool = false) {
-        let loaded = Self.loadRecords(for: dayTimeline, loadAll: loadAll)
-        let samples = loaded.samples
-        let resolution = MultiDeviceTimelineResolver.resolve(samples: samples)
-        let visibleSamples = samples.filter { resolution.includes($0.deviceIdentifier) }
-        let visibleMoves = loaded.moves.filter { resolution.includes($0.deviceIdentifier) }
-        let visiblePlaces = loaded.places.filter { resolution.includes($0.deviceIdentifier) }
-
-        var samplesByMoveID: [UUID: [LocationSample]] = [:]
-        var sourcesByMoveID: [UUID: MoveSources] = [:]
-        var hasImportedRouteData = false
-
-        for sample in visibleSamples {
-            if sample.source == .fileRouteImport {
-                hasImportedRouteData = true
-            }
-            guard let moveID = sample.moveSegment?.id else { continue }
-            samplesByMoveID[moveID, default: []].append(sample)
-
-            if sample.source.isRouteTrack {
-                sourcesByMoveID[moveID, default: []].insert(.routeTracking)
-            }
-            switch sample.source {
-            case .fileRouteImport:
-                sourcesByMoveID[moveID, default: []].insert(.imported)
-            case .healthWorkoutRoute:
-                sourcesByMoveID[moveID, default: []].insert(.healthWorkout)
-            default:
-                break
-            }
-        }
-
-        for (moveID, moveSamples) in samplesByMoveID {
-            samplesByMoveID[moveID] = TimelinePresentationLimits.routeSamples(from: moveSamples)
-        }
-
-        for move in visibleMoves where move.usesImportedRoute {
-            sourcesByMoveID[move.id, default: []].insert(.imported)
-            hasImportedRouteData = true
-        }
-
-        self.resolution = resolution
-        self.visiblePlaces = visiblePlaces
-        self.visibleMoves = visibleMoves
-        self.visibleSamples = visibleSamples
-        self.samplesByMoveID = samplesByMoveID
-        self.sourcesByMoveID = sourcesByMoveID
-        self.importedMoveIDs = Set(
-            sourcesByMoveID.compactMap { id, sources in
-                sources.contains(.imported) ? id : nil
-            }
-        )
-        self.hasImportedRouteData = hasImportedRouteData || loaded.hasImportedRouteData
-        self.totalMoveCount = loaded.totalMoveCount
-        self.totalSampleCount = loaded.totalSampleCount
-        self.carriedOverPlace = loaded.carriedOverPlace
-    }
-
-    private struct LoadedRecords {
-        let places: [VisitPlace]
-        let moves: [MoveSegment]
-        let samples: [LocationSample]
-        let totalMoveCount: Int
-        let totalSampleCount: Int
-        let hasImportedRouteData: Bool
-        let carriedOverPlace: VisitPlace?
-    }
-
-    private static func loadRecords(for dayTimeline: DayTimeline, loadAll: Bool) -> LoadedRecords {
-        guard let context = dayTimeline.modelContext else {
-            let allMoves = dayTimeline.moves
-            let allPlaces = dayTimeline.places
-            let allSamples = dayTimeline.samples
-            let moves = loadAll
-                ? allMoves.sorted { $0.endDate > $1.endDate }
-                : Array(allMoves.sorted { $0.endDate > $1.endDate }.prefix(TimelinePresentationLimits.maxLoadedMoves))
-            let places = loadAll
-                ? allPlaces.sorted { $0.arrivalDate > $1.arrivalDate }
-                : Array(allPlaces.sorted { $0.arrivalDate > $1.arrivalDate }.prefix(TimelinePresentationLimits.maxLoadedPlaces))
-            let samples = loadAll
-                ? allSamples.sorted { $0.timestamp > $1.timestamp }
-                : Array(allSamples.sorted { $0.timestamp > $1.timestamp }.prefix(TimelinePresentationLimits.maxLoadedSamples))
-            return LoadedRecords(
-                places: places,
-                moves: moves,
-                samples: samples,
-                totalMoveCount: allMoves.count,
-                totalSampleCount: allSamples.count,
-                hasImportedRouteData: samples.contains { $0.source == .fileRouteImport }
-                    || moves.contains(where: { $0.importedRouteData != nil }),
-                carriedOverPlace: nil
-            )
-        }
-
-        let dayStart = dayTimeline.dayStart
-        let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart)
-            ?? dayStart.addingTimeInterval(24 * 60 * 60)
-        let importedSource = LocationSampleSource.fileRouteImport.rawValue
-
-        let movePredicate = #Predicate<MoveSegment> { move in
-            move.startDate < dayEnd && move.endDate >= dayStart
-        }
-        let placePredicate = #Predicate<VisitPlace> { place in
-            place.arrivalDate >= dayStart && place.arrivalDate < dayEnd
-        }
-        let samplePredicate = #Predicate<LocationSample> { sample in
-            sample.timestamp >= dayStart && sample.timestamp < dayEnd
-        }
-        let importedSamplePredicate = #Predicate<LocationSample> { sample in
-            sample.timestamp >= dayStart && sample.timestamp < dayEnd
-                && sample.sourceRawValue == importedSource
-        }
-
-        do {
-            MovesStartupInstrumentation.event("todayMoveFetch")
-            var moveDescriptor = FetchDescriptor<MoveSegment>(
-                predicate: movePredicate,
-                sortBy: [SortDescriptor(\MoveSegment.endDate, order: .reverse)]
-            )
-            if !loadAll {
-                moveDescriptor.fetchLimit = TimelinePresentationLimits.maxLoadedMoves + 1
-            }
-
-            var placeDescriptor = FetchDescriptor<VisitPlace>(
-                predicate: placePredicate,
-                sortBy: [SortDescriptor(\VisitPlace.arrivalDate, order: .reverse)]
-            )
-            if !loadAll {
-                placeDescriptor.fetchLimit = TimelinePresentationLimits.maxLoadedPlaces + 1
-            }
-
-            var sampleDescriptor = FetchDescriptor<LocationSample>(
-                predicate: samplePredicate,
-                sortBy: [SortDescriptor(\LocationSample.timestamp, order: .reverse)]
-            )
-            if !loadAll {
-                sampleDescriptor.fetchLimit = TimelinePresentationLimits.maxLoadedSamples + 1
-            }
-
-            var importedDescriptor = FetchDescriptor<LocationSample>(predicate: importedSamplePredicate)
-            importedDescriptor.fetchLimit = 1
-
-            let fetchedMoves = try context.fetch(moveDescriptor)
-            MovesStartupInstrumentation.event("todayPlaceFetch")
-            let fetchedPlaces = try context.fetch(placeDescriptor)
-            MovesStartupInstrumentation.event("todayLocationSampleFetch")
-            let fetchedSamples = try context.fetch(sampleDescriptor)
-            let moves = loadAll
-                ? fetchedMoves
-                : Array(fetchedMoves.prefix(TimelinePresentationLimits.maxLoadedMoves))
-            let places = loadAll
-                ? fetchedPlaces
-                : Array(fetchedPlaces.prefix(TimelinePresentationLimits.maxLoadedPlaces))
-            let samples = loadAll
-                ? fetchedSamples
-                : Array(fetchedSamples.prefix(TimelinePresentationLimits.maxLoadedSamples))
-            let totalMoveCount = loadAll
-                ? try context.fetchCount(FetchDescriptor(predicate: movePredicate))
-                : fetchedMoves.count
-            let totalSampleCount = loadAll
-                ? try context.fetchCount(FetchDescriptor(predicate: samplePredicate))
-                : fetchedSamples.count
-            let hasImportedSamples = try !context.fetch(importedDescriptor).isEmpty
-            let hasImportedRouteData = moves.contains { $0.importedRouteData != nil }
-                || hasImportedSamples
-
-            var carriedOverPlace: VisitPlace?
-            if moves.isEmpty, places.isEmpty, totalSampleCount == 0 {
-                var carriedDescriptor = FetchDescriptor<VisitPlace>(
-                    predicate: #Predicate { place in
-                        place.arrivalDate < dayStart
-                    },
-                    sortBy: [SortDescriptor(\VisitPlace.arrivalDate, order: .reverse)]
-                )
-                carriedDescriptor.fetchLimit = 1
-                carriedOverPlace = try context.fetch(carriedDescriptor).first
-            }
-
-            return LoadedRecords(
-                places: places,
-                moves: moves,
-                samples: samples,
-                totalMoveCount: totalMoveCount,
-                totalSampleCount: totalSampleCount,
-                hasImportedRouteData: hasImportedRouteData,
-                carriedOverPlace: carriedOverPlace
-            )
-        } catch {
-            // Never fault an unbounded relationship as an error fallback. A
-            // subsequent bounded task can retry this page.
-            return LoadedRecords(
-                places: [],
-                moves: [],
-                samples: [],
-                totalMoveCount: 0,
-                totalSampleCount: 0,
-                hasImportedRouteData: false,
-                carriedOverPlace: nil
-            )
-        }
-    }
-}
-
-@MainActor
-private enum DayPresentationSourceCache {
-    private static var entries: [String: DayPresentationSource] = [:]
-    private static var keysInUseOrder: [String] = []
-    /// This cache only coordinates the timeline and map tasks for the active day. The compact
-    /// presentation caches below retain the reusable result without pinning every sample model.
-    private static let maximumEntryCount = 2
-
-    static func source(
-        for dayTimeline: DayTimeline,
-        generation: Int,
-        loadAll: Bool = false
-    ) -> DayPresentationSource {
-        let key = "\(dayTimeline.dayKey)|\(generation)|\(loadAll ? "all" : "bounded")"
-        if let entry = entries[key] {
-            markRecentlyUsed(key)
-            return entry
-        }
-
-        let source = DayPresentationSource(dayTimeline: dayTimeline, loadAll: loadAll)
-        entries[key] = source
-        markRecentlyUsed(key)
-        while keysInUseOrder.count > maximumEntryCount {
-            entries.removeValue(forKey: keysInUseOrder.removeFirst())
-        }
-        return source
-    }
-
-    static func removeAll() {
-        entries.removeAll(keepingCapacity: true)
-        keysInUseOrder.removeAll(keepingCapacity: true)
-    }
-
-    static func remove(dayKey: String) {
-        entries = entries.filter { !$0.key.hasPrefix("\(dayKey)|") }
-        keysInUseOrder.removeAll { $0.hasPrefix("\(dayKey)|") }
-    }
-
-    private static func markRecentlyUsed(_ key: String) {
-        keysInUseOrder.removeAll { $0 == key }
-        keysInUseOrder.append(key)
-    }
-}
-
-private struct DayTimelinePresentationCache {
-    let timelineRows: [TimelineEntryRow]
+private struct DayTimelinePresentationCache: Sendable {
+    var timelineRows: [TimelineEntryRow]
     let transportSummaryMetrics: [DayTransportSummaryMetric]
-    let elevationProfile: DayElevationProfile?
+    var elevationProfile: DayElevationProfile?
     let latestSample: TimelineSampleSnapshot?
     let sampleCount: Int
     let omittedMoveCount: Int
     let hasImportedRouteData: Bool
     var window: DateInterval? = nil
     var travel: TimelineDayTravel? = nil
+    var supplementsLoaded = false
+    var formattingLocale = Locale.current
+    var formattingTimeZone = TimelineDisplayZone.archiveIdentifier
+
+    func reformattedIfNeeded() -> Self {
+        guard formattingLocale != .current || formattingTimeZone != TimelineDisplayZone.archiveIdentifier else { return self }
+        var refreshed = self
+        refreshed.timelineRows = TimelineRowTimeZones.apply(to: timelineRows)
+        refreshed.formattingLocale = .current
+        refreshed.formattingTimeZone = TimelineDisplayZone.archiveIdentifier
+        return refreshed
+    }
 }
 
 /// A small, rebuildable last-good presentation. This is deliberately separate from
@@ -2662,18 +2550,87 @@ private extension LastKnownMapPresentation {
 
 @MainActor
 private enum TimelinePresentationDiskStore {
-    /// Small files. Enough that browsing back does not evict today's launch preview.
-    private static let maximumEntryCount = 32
-    private static let maximumDataSize = 512 * 1_024
-    private static let encoder = JSONEncoder()
-    private static let decoder = JSONDecoder()
+    private struct Key: Hashable {
+        let dayKey: String
+        let dayStart: Date
+        let rawMode: Bool
+    }
 
-    struct Loaded {
+    private struct Write: Sendable {
+        var timeline: DayTimelinePresentationCache?
+        var map: DayMapPresentationCache?
+        let epoch: TimelinePresentationEpochLedger.Token
+    }
+
+    private static let io = TimelinePresentationDiskIO()
+    private static var writes: [Key: Write] = [:]
+    private static var pendingFlush: Task<Void, Never>?
+    private static var previousIO: Task<Void, Never>?
+
+    static func load(dayKey: String, dayStart: Date, rawMode: Bool) async -> TimelinePresentationDiskIO.Loaded? {
+        let epoch = TimelinePresentationEpochLedger.token(for: dayKey)
+        await previousIO?.value
+        let result = await io.load(dayKey: dayKey, dayStart: dayStart, rawMode: rawMode)
+        guard !Task.isCancelled, TimelinePresentationEpochLedger.isCurrent(epoch, for: dayKey) else { return nil }
+        return result
+    }
+
+    static func save(
+        timeline: DayTimelinePresentationCache?,
+        map: DayMapPresentationCache?,
+        dayKey: String,
+        dayStart: Date,
+        rawMode: Bool
+    ) {
+        let key = Key(dayKey: dayKey, dayStart: dayStart, rawMode: rawMode)
+        let epoch = TimelinePresentationEpochLedger.token(for: dayKey)
+        let pending = writes[key].flatMap { $0.epoch == epoch ? $0 : nil }
+        writes[key] = Write(timeline: timeline ?? pending?.timeline, map: map ?? pending?.map, epoch: epoch)
+        guard pendingFlush == nil else { return }
+        pendingFlush = Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            let batch = writes
+            writes.removeAll(keepingCapacity: true)
+            pendingFlush = nil
+            enqueue {
+                for (key, write) in batch {
+                    guard TimelinePresentationEpochLedger.isCurrent(write.epoch, for: key.dayKey) else { continue }
+                    await io.save(timeline: write.timeline, map: write.map, dayKey: key.dayKey,
+                                  dayStart: key.dayStart, rawMode: key.rawMode)
+                }
+            }
+        }
+    }
+
+    static func remove(dayKey: String?) {
+        writes = writes.filter { dayKey != nil && $0.key.dayKey != dayKey }
+        // Same ordering for pending writes and deletes, even if removal arrives
+        // while the disk actor is still serializing an older presentation.
+        enqueue { await io.remove(dayKey: dayKey) }
+    }
+
+    private static func enqueue(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = previousIO
+        previousIO = Task {
+            await previous?.value
+            await operation()
+        }
+    }
+}
+
+private actor TimelinePresentationDiskIO {
+    /// Small files. Enough that browsing back does not evict today's launch preview.
+    private let maximumEntryCount = 32
+    private let maximumDataSize = 512 * 1_024
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    struct Loaded: Sendable {
         let timeline: DayTimelinePresentationCache?
         let map: DayMapPresentationCache?
     }
 
-    static func load(
+    func load(
         dayKey: String,
         dayStart: Date,
         rawMode: Bool
@@ -2695,7 +2652,7 @@ private enum TimelinePresentationDiskStore {
         return Loaded(timeline: timelineCache(from: archive), map: mapCache(from: archive.map))
     }
 
-    static func save(
+    func save(
         timeline: DayTimelinePresentationCache?,
         map: DayMapPresentationCache?,
         dayKey: String,
@@ -2735,7 +2692,7 @@ private enum TimelinePresentationDiskStore {
         }
     }
 
-    static func remove(dayKey: String?) {
+    func remove(dayKey: String?) {
         let fileManager = FileManager.default
         let directory = directoryURL
         guard let files = try? fileManager.contentsOfDirectory(
@@ -2750,7 +2707,7 @@ private enum TimelinePresentationDiskStore {
         }
     }
 
-    private static func loadArchive(
+    private func loadArchive(
         dayKey: String,
         dayStart: Date,
         rawMode: Bool
@@ -2769,12 +2726,10 @@ private enum TimelinePresentationDiskStore {
         return archive
     }
 
-    private static func timelineCache(from archive: LastKnownTimelinePresentation) -> DayTimelinePresentationCache? {
-        let rows = archive.rows.compactMap { row -> TimelineEntryRow? in
-            guard let entry = row.entry() else { return nil }
-            let flags = TimelineMoveSourceFlags(rawValue: row.sourceFlags)
-            return TimelineEntryRow(entry: entry, presentation: TimelineRowPresentation(entry: entry, moveSources: flags))
-        }
+    private func timelineCache(from archive: LastKnownTimelinePresentation) -> DayTimelinePresentationCache? {
+        let rows = TimelineRowTimeZones.rows(for: archive.rows.compactMap { row in
+            row.entry().map { ($0, TimelineMoveSourceFlags(rawValue: row.sourceFlags)) }
+        })
         guard !rows.isEmpty || archive.sampleCount > 0 else { return nil }
         return DayTimelinePresentationCache(
             timelineRows: rows,
@@ -2797,7 +2752,7 @@ private enum TimelinePresentationDiskStore {
         )
     }
 
-    private static func mapCache(from archive: LastKnownMapPresentation?) -> DayMapPresentationCache? {
+    private func mapCache(from archive: LastKnownMapPresentation?) -> DayMapPresentationCache? {
         guard let archive else { return nil }
         return DayMapPresentationCache(
             placeMarkers: archive.placeMarkers.map {
@@ -2829,32 +2784,32 @@ private enum TimelinePresentationDiskStore {
         )
     }
 
-    private static var bundleIdentifier: String {
+    private var bundleIdentifier: String {
         Bundle.main.bundleIdentifier ?? "de.holgerkrupp.Moves"
     }
 
-    private static var scopeToken: String {
+    private var scopeToken: String {
         // The installation-scoped identity prevents a cache copied from another
         // Moves installation from being shown. Destructive store recovery purges
         // this cache through the explicit invalidator.
         DeviceIdentityStore.currentIdentifier
     }
 
-    private static var directoryURL: URL {
+    private var directoryURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MovesTimelinePresentation", isDirectory: true)
             .appendingPathComponent("v\(LastKnownTimelinePresentation.schemaVersion)", isDirectory: true)
     }
 
-    private static func fileURL(dayKey: String, rawMode: Bool) -> URL {
+    private func fileURL(dayKey: String, rawMode: Bool) -> URL {
         directoryURL.appendingPathComponent("\(safeDayKey(dayKey))-\(rawMode ? "raw" : "normal").json")
     }
 
-    private static func safeDayKey(_ dayKey: String) -> String {
+    private func safeDayKey(_ dayKey: String) -> String {
         String(dayKey.map { $0.isLetter || $0.isNumber ? $0 : "_" })
     }
 
-    private static func prune() {
+    private func prune() {
         let fileManager = FileManager.default
         guard let files = try? fileManager.contentsOfDirectory(
             at: directoryURL,
@@ -2918,7 +2873,7 @@ private enum DayTimelinePresentationCacheStore {
     }
 }
 
-struct DayTransportSummaryMetric: Identifiable {
+struct DayTransportSummaryMetric: Identifiable, Sendable {
     let id: String
     let title: String
     let symbolName: String
@@ -3128,7 +3083,7 @@ struct DayTransportSummaryView: View {
     }
 }
 
-private struct DayMapPresentationCache {
+private struct DayMapPresentationCache: Sendable {
     let placeMarkers: [PlaceMarker]
     let routes: [RenderedRoute]
     let rawLocationFixes: [RawLocationFixMarker]
@@ -3136,9 +3091,15 @@ private struct DayMapPresentationCache {
     let routeRefreshKey: String
     let placeRefreshKey: String
     let latestSampleKey: String
+
+    func hasCoordinates(in mode: TrackingRouteDisplayMode) -> Bool {
+        latestSampleCoordinate != nil || !placeMarkers.isEmpty
+            || (RawLocationFixPresentation.showsSavedMoveRoutes(in: mode) && routes.contains { !$0.coordinates.isEmpty })
+            || (mode == .rawOSLocationFixes && !rawLocationFixes.isEmpty)
+    }
 }
 
-private struct RawLocationFixMarker: Identifiable {
+private struct RawLocationFixMarker: Identifiable, Sendable {
     let id: String
     let moveID: UUID?
     let coordinate: CLLocationCoordinate2D
@@ -3172,7 +3133,7 @@ private struct RawLocationFixMarker: Identifiable {
     }
 
     init(_ sample: TimelineSampleSnapshot) {
-        id = sample.dedupeKey
+        id = TimelineMapRawFixPresentation.selectionKey(for: sample)
         moveID = sample.moveID
         coordinate = sample.coordinate
         timestamp = sample.timestamp
@@ -3229,8 +3190,9 @@ private enum DayMapPresentationCacheStore {
 
 @MainActor
 enum DayMapSnapshotCache {
-    private static let diskCacheVersion = "v3"
-    private static let maximumDiskEntryCount = 24
+    private static let io = DayMapSnapshotDiskIO()
+    private static var previousIO: Task<Void, Never>?
+    private static var purgeRevision = 0
     private static let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 12
@@ -3259,11 +3221,12 @@ enum DayMapSnapshotCache {
             return image
         }
 
-        let fileURL = diskFileURL(for: key, dayKey: dayKey)
-        let image = await Task.detached(priority: .userInitiated) {
-            UIImage(contentsOfFile: fileURL.path)
-        }.value
-        guard let image else { return nil }
+        let epoch = TimelinePresentationEpochLedger.token(for: dayKey)
+        let purge = purgeRevision
+        await previousIO?.value
+        guard let image = await io.read(key: key, dayKey: dayKey),
+              !Task.isCancelled, purge == purgeRevision,
+              TimelinePresentationEpochLedger.isCurrent(epoch, for: dayKey) else { return nil }
         storeInMemory(image, for: key, dayKey: dayKey)
         return image
     }
@@ -3273,39 +3236,36 @@ enum DayMapSnapshotCache {
         dayKey: String,
         generate: @escaping @MainActor () async throws -> UIImage
     ) async throws -> UIImage {
+        let revision = purgeRevision
+        let epoch = TimelinePresentationEpochLedger.token(for: dayKey)
         if let cached = await image(for: key, dayKey: dayKey) { return cached }
-        let requestID: UUID
-        let request: Task<UIImage, Error>
+        try Task.checkCancellation()
+        guard revision == purgeRevision, TimelinePresentationEpochLedger.isCurrent(epoch, for: dayKey) else {
+            throw CancellationError()
+        }
+        let consumerID = UUID()
         if var existing = inFlight[key], existing.dayKey == dayKey {
-            let consumerID = UUID()
             existing.consumerIDs.insert(consumerID)
             inFlight[key] = existing
-            requestID = existing.id
-            request = existing.task
-            let image = try await waitForSnapshot(
-                request, key: key, requestID: requestID, consumerID: consumerID
+            return try await waitForSnapshot(
+                existing.task, key: key, requestID: existing.id, consumerID: consumerID
             )
-            store(image, for: key, dayKey: dayKey)
-            return image
-        } else {
-            let id = UUID()
-            let consumerID = UUID()
-            let task = Task { @MainActor in try await generate() }
-            inFlight[key] = InFlightSnapshot(
-                id: id,
-                dayKey: dayKey,
-                task: task,
-                consumerIDs: [consumerID]
-            )
-            inFlightKeysByDay[dayKey, default: []].insert(key)
-            requestID = id
-            request = task
-            let image = try await waitForSnapshot(
-                request, key: key, requestID: requestID, consumerID: consumerID
-            )
+        }
+
+        let id = UUID()
+        let task = Task { @MainActor in
+            let image = try await generate()
+            try Task.checkCancellation()
+            guard inFlight[key]?.id == id,
+                  TimelinePresentationEpochLedger.isCurrent(epoch, for: dayKey) else {
+                throw CancellationError()
+            }
             store(image, for: key, dayKey: dayKey)
             return image
         }
+        inFlight[key] = InFlightSnapshot(id: id, dayKey: dayKey, task: task, consumerIDs: [consumerID])
+        inFlightKeysByDay[dayKey, default: []].insert(key)
+        return try await waitForSnapshot(task, key: key, requestID: id, consumerID: consumerID)
     }
 
     private static func waitForSnapshot(
@@ -3343,27 +3303,7 @@ enum DayMapSnapshotCache {
 
     static func store(_ image: UIImage, for key: String, dayKey: String) {
         storeInMemory(image, for: key, dayKey: dayKey)
-        let fileURL = diskFileURL(for: key, dayKey: dayKey)
-        let diskEntryLimit = maximumDiskEntryCount
-
-        Task.detached(priority: .utility) {
-            let fileManager = FileManager.default
-            do {
-                try fileManager.createDirectory(
-                    at: fileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                guard let data = image.pngData() else { return }
-                try data.write(to: fileURL, options: .atomic)
-                pruneDiskCache(
-                    in: fileURL.deletingLastPathComponent(),
-                    fileManager: fileManager,
-                    maximumEntryCount: diskEntryLimit
-                )
-            } catch {
-                // A disk cache miss only means MapKit renders the snapshot again next time.
-            }
-        }
+        enqueueDiskIO { await io.write(image, key: key, dayKey: dayKey) }
     }
 
     private static func storeInMemory(_ image: UIImage, for key: String, dayKey: String) {
@@ -3404,58 +3344,85 @@ enum DayMapSnapshotCache {
         }
     }
 
-    /// Disk keys describe the drawn content, so a changed day never shows a stale
-    /// image. Files are only deleted when the day's data is deleted.
-    static func removePersisted(dayKey: String) {
-        let directory = diskFileURL(for: "", dayKey: dayKey).deletingLastPathComponent()
-        let prefix = safeDayKey(dayKey) + "-"
-        Task.detached(priority: .utility) {
-            guard let files = try? FileManager.default.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { return }
-            for file in files where file.lastPathComponent.hasPrefix(prefix) {
-                try? FileManager.default.removeItem(at: file)
+    /// A destructive invalidation is ordered after writes already in flight.
+    /// Cancel older generators so their eventual completion cannot restore a file.
+    static func removePersisted(dayKey: String?) {
+        purgeRevision &+= 1
+        if let dayKey { remove(dayKey: dayKey) }
+        else { removeAll() }
+        enqueueDiskIO { await io.remove(dayKey: dayKey) }
+    }
+
+    private static func enqueueDiskIO(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = previousIO
+        previousIO = Task {
+            await previous?.value
+            await operation()
+        }
+    }
+}
+
+private actor DayMapSnapshotDiskIO {
+    private let maximumEntries = 24
+
+    func read(key: String, dayKey: String) -> UIImage? {
+        UIImage(contentsOfFile: fileURL(key: key, dayKey: dayKey).path)
+    }
+
+    func write(_ image: UIImage, key: String, dayKey: String) {
+        let fileManager = FileManager.default
+        let file = fileURL(key: key, dayKey: dayKey)
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard let data = image.pngData() else { return }
+            try data.write(to: file, options: .atomic)
+            let dates: Set<URLResourceKey> = [.contentModificationDateKey]
+            let files = try fileManager.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: Array(dates), options: .skipsHiddenFiles
+            )
+            guard files.count > maximumEntries else { return }
+            let newest = files.sorted {
+                let lhs = (try? $0.resourceValues(forKeys: dates).contentModificationDate) ?? .distantPast
+                let rhs = (try? $1.resourceValues(forKeys: dates).contentModificationDate) ?? .distantPast
+                return lhs > rhs
             }
+            for stale in newest.dropFirst(maximumEntries) { try? fileManager.removeItem(at: stale) }
+        } catch {
+            // An absent preview is generated on the next view.
         }
     }
 
-    private static func diskFileURL(for key: String, dayKey: String) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        return root
-            .appendingPathComponent("DayMapSnapshots", isDirectory: true)
-            .appendingPathComponent(diskCacheVersion, isDirectory: true)
-            .appendingPathComponent("\(safeDayKey(dayKey))-\(digest).png")
+    func remove(dayKey: String?) {
+        let fileManager = FileManager.default
+        let snapshots = URL.cachesDirectory.appending(path: "DayMapSnapshots", directoryHint: .isDirectory)
+        // v3 had no installation scope or ordered invalidation.
+        try? fileManager.removeItem(at: snapshots.appending(path: "v3"))
+        guard let dayKey else {
+            try? fileManager.removeItem(at: snapshots)
+            return
+        }
+        let prefix = safeDayKey(dayKey) + "-"
+        let files = (try? fileManager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
+        )) ?? []
+        for file in files where file.lastPathComponent.hasPrefix(prefix) {
+            try? fileManager.removeItem(at: file)
+        }
     }
 
-    private static func safeDayKey(_ dayKey: String) -> String {
+    private var directory: URL {
+        URL.cachesDirectory
+            .appending(path: "DayMapSnapshots/v4", directoryHint: .isDirectory)
+            .appending(path: DeviceIdentityStore.currentIdentifier, directoryHint: .isDirectory)
+    }
+
+    private func fileURL(key: String, dayKey: String) -> URL {
+        let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appending(path: "\(safeDayKey(dayKey))-\(digest).png")
+    }
+
+    private func safeDayKey(_ dayKey: String) -> String {
         String(dayKey.map { $0.isLetter || $0.isNumber ? $0 : "_" })
-    }
-
-    nonisolated private static func pruneDiskCache(
-        in directory: URL,
-        fileManager: FileManager,
-        maximumEntryCount: Int
-    ) {
-        let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey]
-        guard let files = try? fileManager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: Array(resourceKeys),
-            options: [.skipsHiddenFiles]
-        ), files.count > maximumEntryCount else { return }
-
-        let newestFirst = files.sorted { lhs, rhs in
-            let lhsDate = (try? lhs.resourceValues(forKeys: resourceKeys).contentModificationDate) ?? .distantPast
-            let rhsDate = (try? rhs.resourceValues(forKeys: resourceKeys).contentModificationDate) ?? .distantPast
-            return lhsDate > rhsDate
-        }
-        for staleFile in newestFirst.dropFirst(maximumEntryCount) {
-            try? fileManager.removeItem(at: staleFile)
-        }
     }
 }
 
@@ -3467,7 +3434,6 @@ enum TimelinePresentationCacheInvalidator {
             return
         }
         DayPresentationValueSourceCache.remove(dayKey: dayKey)
-        DayPresentationSourceCache.remove(dayKey: dayKey)
         DayTimelinePresentationCacheStore.remove(dayKey: dayKey)
         DayMapPresentationCacheStore.remove(dayKey: dayKey)
         DayMapSnapshotCache.remove(dayKey: dayKey)
@@ -3475,7 +3441,6 @@ enum TimelinePresentationCacheInvalidator {
 
     static func invalidateAll() {
         DayPresentationValueSourceCache.removeAll()
-        DayPresentationSourceCache.removeAll()
         DayTimelinePresentationCacheStore.removeAll()
         DayMapPresentationCacheStore.removeAll()
         DayMapSnapshotCache.removeAll()
@@ -3487,23 +3452,20 @@ enum TimelinePresentationCacheInvalidator {
     static func removePersisted(dayKey: String?) {
         invalidate(dayKey: dayKey)
         TimelinePresentationDiskStore.remove(dayKey: dayKey)
-        if let dayKey { DayMapSnapshotCache.removePersisted(dayKey: dayKey) }
+        DayMapSnapshotCache.removePersisted(dayKey: dayKey)
     }
 }
 
 private struct TimelineFullScreenMapButton: View {
     private static let animation = Animation.spring(response: 0.42, dampingFraction: 0.86)
+    @Environment(\.accessibilityReduceMotion) private var reducesMotion
 
     let isFullScreen: Bool
     let action: () -> Void
 
     init(isFullScreen: Binding<Bool>) {
         self.isFullScreen = isFullScreen.wrappedValue
-        self.action = {
-            withAnimation(Self.animation) {
-                isFullScreen.wrappedValue.toggle()
-            }
-        }
+        self.action = { isFullScreen.wrappedValue.toggle() }
     }
 
     init(isFullScreen: Bool, action: @escaping () -> Void) {
@@ -3512,7 +3474,9 @@ private struct TimelineFullScreenMapButton: View {
     }
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            withAnimation(reducesMotion ? nil : Self.animation, action)
+        } label: {
             Image(systemName: isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                 .font(.system(size: 15, weight: .bold, design: .rounded))
                 .frame(width: 44, height: 44)
@@ -3527,68 +3491,64 @@ private struct TimelineFullScreenMapButton: View {
 }
 
 struct DayMapStrip: View {
-    @EnvironmentObject private var captureManager: MovesLocationCaptureManager
     @Environment(\.modelContext) private var modelContext
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reducesTransparency
+    @Environment(\.accessibilityReduceMotion) private var reducesMotion
     @AppStorage(MapMarkerDisplaySettings.showsBigMarkersKey) private var showsBigMarkers = false
     @AppStorage(TrackingRouteDisplayMode.storageKey) private var routeDisplayMode: TrackingRouteDisplayMode = .reconstructed
     let dayTimeline: DayTimeline
     let isActive: Bool
     @Binding var selection: TimelineMapSelection?
+    let liveRouteSnapshot: LiveRouteTrackingSnapshot?
     let fillsAvailableSpace: Bool
     let usesHeroStyle: Bool
     var isTimelineScrollActive = false
     private let externalFullScreenMapState: Binding<Bool>?
     static let collapsedMapHeight: CGFloat = 180
     private static let collapsedMapCornerRadius: CGFloat = 14
-    private static let fullScreenMapAnimation = Animation.spring(response: 0.42, dampingFraction: 0.86)
-    private static let expandedMapVerticalMargin: CGFloat = 150
 
     @State private var camera: MapCameraPosition
     @State private var mapRegion: MKCoordinateRegion
-    @State private var historicalRoutes: [RenderedRoute]
     @State private var presentationCache: DayMapPresentationCache
-    @State private var presentationGeneration = 0
     @State private var localIsShowingFullScreenMap = false
     @State private var collapsedSnapshotImage: UIImage?
-    @State private var collapsedSnapshotKey: String?
-    @State private var heroFallbackImage: UIImage?
-    @State private var heroFallbackKey: String?
-    @State private var heroMapReady = false
+    @State private var collapsedSnapshotDayKey: String?
+    @State private var hasFramedData = false
+    @State private var pendingCameraSelection: TimelineMapSelection?
 
     private var placeMarkers: [PlaceMarker] {
         presentationCache.placeMarkers
     }
 
-    private var liveRouteSnapshot: LiveRouteTrackingSnapshot? {
-        liveRouteTrackingSnapshot(for: dayTimeline, captureManager: captureManager)
+    private var historicalRoutes: [RenderedRoute] {
+        RawLocationFixPresentation.showsSavedMoveRoutes(in: routeDisplayMode) ? presentationCache.routes : []
     }
 
     private var latestSampleCoordinate: CLLocationCoordinate2D? {
         presentationCache.latestSampleCoordinate
     }
 
-    private var historicalRouteCoordinates: [CLLocationCoordinate2D] {
-        let moveCoordinates = RawLocationFixPresentation.showsSavedMoveRoutes(in: routeDisplayMode)
-            ? historicalRoutes.flatMap { $0.coordinates }
-            : []
-        guard routeDisplayMode == .rawOSLocationFixes else { return moveCoordinates }
-        return moveCoordinates + presentationCache.rawLocationFixes.map(\.coordinate)
+    private var hasHistoricalCoordinates: Bool {
+        historicalRoutes.contains { !$0.coordinates.isEmpty }
+            || (routeDisplayMode == .rawOSLocationFixes && !presentationCache.rawLocationFixes.isEmpty)
     }
 
-    private var cameraRefreshKey: String {
-        let liveKey = liveRouteSnapshot?.id ?? "none"
-        return [presentationCache.routeRefreshKey, presentationCache.placeRefreshKey, liveKey, presentationCache.latestSampleKey, routeDisplayMode.rawValue].joined(separator: "|")
+    private var accessibilityPrefersLiveMap: Bool {
+        colorSchemeContrast == .increased || reducesTransparency
     }
 
     private var presentationRefreshKey: String {
-        "\(dayTimeline.dayKey)|\(presentationGeneration)"
+        "\(dayTimeline.dayKey)|\(TimelinePresentationEpochLedger.token(for: dayTimeline.dayKey))"
+            + "|\(routeDisplayMode.rawValue)|\(isActive)"
     }
 
     init(
         dayTimeline: DayTimeline,
         isActive: Bool,
         selection: Binding<TimelineMapSelection?> = .constant(nil),
+        liveRouteSnapshot: LiveRouteTrackingSnapshot? = nil,
         fillsAvailableSpace: Bool = false,
         usesHeroStyle: Bool = false,
         fullScreenMapState: Binding<Bool>? = nil,
@@ -3597,6 +3557,7 @@ struct DayMapStrip: View {
         self.dayTimeline = dayTimeline
         self.isActive = isActive
         _selection = selection
+        self.liveRouteSnapshot = liveRouteSnapshot
         self.fillsAvailableSpace = fillsAvailableSpace
         self.usesHeroStyle = usesHeroStyle
         self.isTimelineScrollActive = isTimelineScrollActive
@@ -3604,12 +3565,6 @@ struct DayMapStrip: View {
         let initialPresentation: DayMapPresentationCache
         let rawMode = UserDefaults.standard.string(forKey: TrackingRouteDisplayMode.storageKey) == TrackingRouteDisplayMode.rawOSLocationFixes.rawValue
         if let cached = DayMapPresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode) {
-            initialPresentation = cached
-        } else if let cached = TimelinePresentationDiskStore.load(
-            dayKey: dayTimeline.dayKey,
-            dayStart: dayTimeline.dayStart,
-            rawMode: rawMode
-        )?.map {
             initialPresentation = cached
         } else {
             // Do not fetch SwiftData while SwiftUI constructs the first page.
@@ -3621,257 +3576,154 @@ struct DayMapStrip: View {
         let initialRegion = Self.region(for: initialPresentation, mode: initialMode)
         _camera = State(initialValue: .region(initialRegion))
         _mapRegion = State(initialValue: initialRegion)
-        _historicalRoutes = State(initialValue: initialPresentation.routes)
         _presentationCache = State(initialValue: initialPresentation)
+        _hasFramedData = State(initialValue: initialPresentation.hasCoordinates(in: initialMode))
     }
 
     var body: some View {
-        activeMapView
-            .frame(
-                maxWidth: .infinity,
-                maxHeight: fillsAvailableSpace ? .infinity : nil
+        GeometryReader { proxy in
+            let size = proxy.size
+            let snapshotKey = collapsedSnapshotRefreshKey(for: size)
+            mapSurface(size: size, snapshotKey: snapshotKey)
+                .task(id: "\(snapshotKey)|\(isTimelineScrollActive)|\(isShowingFullScreenMap)") {
+                    await refreshCollapsedSnapshot(size: size, cacheKey: snapshotKey)
+                }
+        }
+        .frame(maxWidth: .infinity, maxHeight: fillsAvailableSpace ? .infinity : nil)
+        .frame(height: fillsAvailableSpace ? nil : Self.collapsedMapHeight)
+        .background(Color(uiColor: .secondarySystemBackground))
+        .clipShape(.rect(cornerRadius: usesHeroStyle ? 0 : Self.collapsedMapCornerRadius))
+        .overlay {
+            if !usesHeroStyle {
+                RoundedRectangle(cornerRadius: Self.collapsedMapCornerRadius, style: .continuous)
+                    .stroke(MovesPalette.border.opacity(0.8), lineWidth: 1)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if externalFullScreenMapState == nil {
+                TimelineFullScreenMapButton(isFullScreen: fullScreenMapState)
+                    .padding(10)
+            }
+        }
+        .fullScreenCover(isPresented: fullScreenMapState) {
+            fullScreenMapView
+        }
+        .onChange(of: selection, initial: true) { _, newSelection in
+            pendingCameraSelection = newSelection
+            applyPendingCameraSelection()
+        }
+        .onChange(of: liveRouteSnapshot?.revision) { _, _ in
+            applyPendingCameraSelection()
+            fitInitialDataIfNeeded()
+        }
+        .onChange(of: dayTimeline.dayKey) { _, _ in
+            collapsedSnapshotImage = nil
+            collapsedSnapshotDayKey = nil
+            hasFramedData = false
+            pendingCameraSelection = nil
+            let cached = DayMapPresentationCacheStore.value(
+                for: dayTimeline.dayKey,
+                rawMode: routeDisplayMode == .rawOSLocationFixes
+            ) ?? Self.initialPresentationCache(coordinate: nil)
+            presentationCache = cached
+            recenterMap()
+        }
+        .task(id: presentationRefreshKey) {
+            await loadPresentation()
+        }
+    }
+
+    private func loadPresentation() async {
+        guard isActive, !Task.isCancelled else { return }
+        let dayKey = dayTimeline.dayKey
+        let dayStart = dayTimeline.dayStart
+        let container = modelContext.container
+        let requestEpoch = TimelinePresentationEpochLedger.token(for: dayKey)
+        let mode = routeDisplayMode
+        let rawMode = mode == .rawOSLocationFixes
+        func requestIsCurrent() -> Bool {
+            !Task.isCancelled && routeDisplayMode == mode
+                && TimelinePresentationEpochLedger.isCurrent(requestEpoch, for: dayKey)
+        }
+
+        MovesStartupInstrumentation.event("selectedDayMapPresentationStart")
+        defer { MovesStartupInstrumentation.event("selectedDayMapPresentationEnd") }
+        if let cached = DayMapPresentationCacheStore.value(for: dayKey, rawMode: rawMode) {
+            applyPresentation(cached)
+            return
+        }
+        if presentationCache.routeRefreshKey == "initial",
+           let cached = await TimelinePresentationDiskStore.load(dayKey: dayKey, dayStart: dayStart, rawMode: rawMode)?.map,
+           requestIsCurrent() {
+            applyPresentation(cached)
+            MovesStartupInstrumentation.event("selectedDayMapPresentationDiskCacheHit")
+        }
+        guard requestIsCurrent() else { return }
+
+        let state = MovesStartupInstrumentation.signposter.beginInterval("selectedDayMapPresentationFetchAndBuild")
+        defer { MovesStartupInstrumentation.signposter.endInterval("selectedDayMapPresentationFetchAndBuild", state) }
+        do {
+            let snapshot = try await DayPresentationValueSourceCache.snapshot(
+                modelContainer: container,
+                dayStart: dayStart,
+                dayKey: dayKey,
+                generation: 0,
+                includeExactCounts: false,
+                includeRouteGeometry: true
             )
-            .frame(height: fillsAvailableSpace ? nil : (isShowingFullScreenMap ? Self.expandedMapHeight : Self.collapsedMapHeight))
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: usesHeroStyle ? 0 : Self.collapsedMapCornerRadius,
-                    style: .continuous
+            let cache = await inBackground {
+                Self.makePresentationCache(
+                    dayKey: dayKey,
+                    source: DayPresentationValueSource(snapshot),
+                    epoch: requestEpoch,
+                    mode: mode
                 )
-            )
-            .overlay {
-                if !usesHeroStyle {
-                    RoundedRectangle(cornerRadius: Self.collapsedMapCornerRadius, style: .continuous)
-                        .stroke(MovesPalette.border.opacity(0.8), lineWidth: 1)
-                }
             }
-            .overlay(alignment: isShowingFullScreenMap ? .topTrailing : .bottomTrailing) {
-                if externalFullScreenMapState == nil {
-                    TimelineFullScreenMapButton(isFullScreen: fullScreenMapState)
-                        .padding(isShowingFullScreenMap ? 18 : 10)
-                }
-            }
-            .shadow(color: .black.opacity(isShowingFullScreenMap ? 0.12 : 0), radius: 18, x: 0, y: 8)
-            .animation(Self.fullScreenMapAnimation, value: isShowingFullScreenMap)
-            .fullScreenCover(isPresented: fullScreenMapPresentationBinding) {
-                fullScreenMapView
-            }
-            .task(id: "\(cameraRefreshKey)|\(dayTimeline.dayKey)|\(isActive ? 1 : 0)") {
-                guard isActive else { return }
-                refreshCamera()
-            }
-            .onChange(of: isActive) { _, isNowActive in
-                guard isNowActive else { return }
-                refreshCamera(for: selection)
-            }
-            .onChange(of: selection) { _, newSelection in
-                refreshCamera(for: newSelection)
-            }
-            .onChange(of: dayTimeline.dayKey) { _, _ in
-                heroMapReady = false
-                heroFallbackImage = nil
-                heroFallbackKey = nil
-                let cachedPresentation = DayMapPresentationCacheStore.value(
-                    for: dayTimeline.dayKey,
-                    rawMode: routeDisplayMode == .rawOSLocationFixes
-                )
-                    ?? TimelinePresentationDiskStore.load(
-                        dayKey: dayTimeline.dayKey,
-                        dayStart: dayTimeline.dayStart,
-                        rawMode: routeDisplayMode == .rawOSLocationFixes
-                    )?.map
-                    ?? Self.initialPresentationCache(coordinate: nil)
-                applyPresentation(cachedPresentation)
-                presentationGeneration = 0
-            }
-            .onChange(of: routeDisplayMode) { _, _ in
-                presentationGeneration &+= 1
-                DayPresentationValueSourceCache.removeAll()
-                DayPresentationSourceCache.removeAll()
-            }
-            .task {
-                for await notification in TimelineNotificationCoalescer.events(named: .movesLocationSamplesDidChange) {
-                    guard !Task.isCancelled else { return }
-                    if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                        guard affectedDayKeys.contains(dayTimeline.dayKey) else { continue }
-                        TimelinePresentationCacheInvalidator.invalidate(dayKey: dayTimeline.dayKey)
-                    } else {
-                        TimelinePresentationCacheInvalidator.invalidateAll()
-                    }
-                    presentationGeneration &+= 1
-                }
-            }
-            .task {
-                for await _ in TimelineNotificationCoalescer.events(named: .movesImportedRouteDataDidChange) {
-                    guard !Task.isCancelled else { return }
-                    DayPresentationValueSourceCache.remove(dayKey: dayTimeline.dayKey)
-                    presentationGeneration &+= 1
-                }
-            }
-            .task {
-                // Changes from another device do not say which days they touched.
-                for await _ in TimelineNotificationCoalescer.events(named: .movesCloudKitImportObserved) {
-                    guard !Task.isCancelled else { return }
-                    TimelinePresentationCacheInvalidator.invalidateAll()
-                    presentationGeneration &+= 1
-                }
-            }
-            .task {
-                for await notification in TimelineNotificationCoalescer.events(named: .movesVisitedPlaceDidChange) {
-                    guard !Task.isCancelled else { return }
-                    if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                        guard affectedDayKeys.contains(dayTimeline.dayKey) else { continue }
-                        TimelinePresentationCacheInvalidator.invalidate(dayKey: dayTimeline.dayKey)
-                    } else {
-                        TimelinePresentationCacheInvalidator.invalidateAll()
-                    }
-                    presentationGeneration &+= 1
-                }
-            }
-            .task {
-                for await notification in TimelineNotificationCoalescer.events(
-                    named: .movesMoveDataDidChange
-                ) {
-                    guard !Task.isCancelled else { return }
-                    if let affectedDayKeys = TimelineNotificationCoalescer.affectedDayKeys(in: notification) {
-                        guard affectedDayKeys.contains(dayTimeline.dayKey) else { continue }
-                        TimelinePresentationCacheInvalidator.invalidate(dayKey: dayTimeline.dayKey)
-                    } else {
-                        TimelinePresentationCacheInvalidator.invalidateAll()
-                    }
-                    presentationGeneration &+= 1
-                }
-            }
-            .task(id: "presentation|\(presentationRefreshKey)") {
-                guard !Task.isCancelled else { return }
-                MovesStartupInstrumentation.event("selectedDayMapPresentationStart")
-                let rawMode = routeDisplayMode == .rawOSLocationFixes
-                if let cached = DayMapPresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode) {
-                    applyPresentation(cached)
-                    MovesStartupInstrumentation.event("selectedDayMapPresentationEnd")
-                    return
-                } else if let cached = TimelinePresentationDiskStore.load(
-                    dayKey: dayTimeline.dayKey,
-                    dayStart: dayTimeline.dayStart,
-                    rawMode: rawMode
-                )?.map {
-                    applyPresentation(cached)
-                    MovesStartupInstrumentation.event("selectedDayMapPresentationDiskCacheHit")
-                }
-                let state = MovesStartupInstrumentation.signposter.beginInterval("selectedDayMapPresentationFetchAndBuild")
-                let cache: DayMapPresentationCache
-                do {
-                    let snapshot = try await DayPresentationValueSourceCache.snapshot(
-                        modelContainer: modelContext.container,
-                        dayStart: dayTimeline.dayStart,
-                        dayKey: dayTimeline.dayKey,
-                        generation: presentationGeneration,
-                        includeExactCounts: false,
-                        includeRouteGeometry: true
-                    )
-                    guard !Task.isCancelled else { return }
-                    cache = Self.makePresentationCache(
-                        for: dayTimeline,
-                        source: DayPresentationValueSource(snapshot),
-                        generation: presentationGeneration,
-                        mode: routeDisplayMode
-                    )
-                } catch {
-                    MovesStartupInstrumentation.signposter.endInterval("selectedDayMapPresentationFetchAndBuild", state)
-                    if !(error is CancellationError), !Task.isCancelled {
-                        MovesStartupInstrumentation.event("selectedDayMapPresentationFailed")
-                    }
-                    return
-                }
-                DayMapPresentationCacheStore.store(
-                    cache,
-                    for: dayTimeline.dayKey,
-                    rawMode: rawMode
-                )
-                TimelinePresentationDiskStore.save(
-                    timeline: nil,
-                    map: cache,
-                    dayKey: dayTimeline.dayKey,
-                    dayStart: dayTimeline.dayStart,
-                    rawMode: rawMode
-                )
-                MovesStartupInstrumentation.signposter.endInterval("selectedDayMapPresentationFetchAndBuild", state)
-                applyPresentation(cache)
-                MovesStartupInstrumentation.event("selectedDayMapPresentationEnd")
-            }
+            guard requestIsCurrent() else { return }
+            DayMapPresentationCacheStore.store(cache, for: dayKey, rawMode: rawMode)
+            TimelinePresentationDiskStore.save(timeline: nil, map: cache, dayKey: dayKey, dayStart: dayStart, rawMode: rawMode)
+            applyPresentation(cache)
+        } catch is CancellationError {
+            return
+        } catch {
+            if requestIsCurrent() { MovesStartupInstrumentation.event("selectedDayMapPresentationFailed") }
+        }
     }
 
     @ViewBuilder
-    private var activeMapView: some View {
-        if fillsAvailableSpace || isShowingFullScreenMap {
-            mapView
-        } else {
-            collapsedMapSnapshotView
+    private func mapSurface(size: CGSize, snapshotKey: String) -> some View {
+        if size.width > 1, size.height > 1 {
+            let lastPreview = collapsedSnapshotDayKey == dayTimeline.dayKey ? collapsedSnapshotImage : nil
+            let preview = DayMapSnapshotCache.cachedImage(for: snapshotKey) ?? lastPreview
+            if let preview,
+               isShowingFullScreenMap || (liveRouteSnapshot == nil && !accessibilityPrefersLiveMap
+                   && (!fillsAvailableSpace || (usesHeroStyle && isTimelineScrollActive))) {
+                Image(uiImage: preview)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .accessibilityHidden(true)
+            } else if fillsAvailableSpace || accessibilityPrefersLiveMap || liveRouteSnapshot != nil,
+                      !isShowingFullScreenMap,
+                      presentationCache.routeRefreshKey != "initial" || hasFramedData {
+                mapView
+            }
         }
     }
 
     private var mapView: some View {
-        GeometryReader { proxy in
-            if proxy.size.width > 1, proxy.size.height > 1 {
-                let size = CGSize(width: proxy.size.width, height: proxy.size.height)
-                let fallbackKey = collapsedSnapshotRefreshKey(for: size)
-                ZStack {
-                    Map(position: $camera, interactionModes: [.pan, .zoom]) {
-                        mapContent
-                    }
-                    .onAppear {
-                        MovesStartupInstrumentation.event("mapKitMounted")
-                    }
-                    if usesHeroStyle,
-                       !isShowingFullScreenMap,
-                       !heroMapReady {
-                        Group {
-                            if heroFallbackKey == fallbackKey, let heroFallbackImage {
-                                Image(uiImage: heroFallbackImage)
-                                    .resizable()
-                                    .scaledToFill()
-                            }
-                        }
-                        .frame(width: size.width, height: size.height)
-                        .clipped()
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                        .task(id: fallbackKey) {
-                            heroMapReady = false
-                            heroFallbackImage = await DayMapSnapshotCache.image(
-                                for: fallbackKey,
-                                dayKey: dayTimeline.dayKey
-                            )
-                            heroFallbackKey = fallbackKey
-                            guard !Task.isCancelled else { return }
-                            // A missing snapshot is not a reason to cover MapKit with a
-                            // placeholder. Let the recorded route render directly.
-                            withAnimation(.easeOut(duration: heroFallbackImage == nil ? 0 : 0.2)) {
-                                heroMapReady = true
-                            }
-                            if !historicalRouteCoordinates.isEmpty
-                                || !placeMarkers.isEmpty
-                                || latestSampleCoordinate != nil {
-                                MovesStartupInstrumentation.event("firstRecordedRouteDisplayed")
-                            }
-                        }
-                    }
-                }
-            } else {
-                Color.clear
-            }
+        Map(position: $camera, interactionModes: [.pan, .zoom]) {
+            mapContent
         }
         .mapStyle(.standard(elevation: .flat, emphasis: .muted))
-    }
-
-    private var fullScreenMapPresentationBinding: Binding<Bool> {
-        Binding(
-            get: { fillsAvailableSpace && isShowingFullScreenMap },
-            set: { isPresented in
-                if !isPresented {
-                    fullScreenMapState.wrappedValue = false
-                }
+        .onAppear { MovesStartupInstrumentation.event("mapKitMounted") }
+        .onMapCameraChange(frequency: .onEnd) { context in
+            if camera.positionedByUser {
+                pendingCameraSelection = nil
+                mapRegion = context.region
             }
-        )
+        }
     }
 
     private var fullScreenMapState: Binding<Bool> {
@@ -3884,41 +3736,21 @@ struct DayMapStrip: View {
 
     private var fullScreenMapView: some View {
         ZStack(alignment: .topTrailing) {
-            mapView
-                .ignoresSafeArea()
+            mapView.ignoresSafeArea()
 
-            TimelineFullScreenMapButton(isFullScreen: true, action: {
-                fullScreenMapState.wrappedValue = false
-            })
-                .padding(18)
-        }
-        .background(Color.black)
-    }
+            HStack(spacing: 8) {
+                Button("Recenter Map", systemImage: "scope", action: recenterMap)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.glass)
+                    .frame(minWidth: 44, minHeight: 44)
 
-    private var collapsedMapSnapshotView: some View {
-        GeometryReader { proxy in
-            let size = CGSize(width: proxy.size.width, height: proxy.size.height)
-
-            ZStack {
-                let refreshKey = collapsedSnapshotRefreshKey(for: size)
-                if let collapsedSnapshotImage = (collapsedSnapshotKey == refreshKey ? collapsedSnapshotImage : nil)
-                    ?? DayMapSnapshotCache.cachedImage(for: refreshKey) {
-                    Image(uiImage: collapsedSnapshotImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: size.width, height: size.height)
-                        .clipped()
-                } else {
-                    // A collapsed map is decorative. Keep its cache miss cheap and
-                    // let the snapshot task populate it without constructing a live
-                    // SwiftUI Map/MapKit renderer during the first Timeline frame.
-                    Color(uiColor: .secondarySystemBackground)
-                }
+                TimelineFullScreenMapButton(isFullScreen: true, action: {
+                    fullScreenMapState.wrappedValue = false
+                })
             }
-            .task(id: "\(collapsedSnapshotRefreshKey(for: size))|scrolling:\(isTimelineScrollActive)") {
-                await refreshCollapsedSnapshot(size: size)
-            }
+            .padding(18)
         }
+        .background(Color(uiColor: .secondarySystemBackground))
     }
 
     @MapContentBuilder
@@ -3944,7 +3776,7 @@ struct DayMapStrip: View {
             }
 
             if let liveRouteSnapshot {
-                ForEach(Array(liveRouteSnapshot.coordinates.enumerated()), id: \.offset) { index, coordinate in
+                ForEach(liveRouteSnapshot.coordinates.enumerated(), id: \.offset) { index, coordinate in
                     Annotation("Live OS fix \(index + 1)", coordinate: coordinate, anchor: .center) {
                         Circle()
                             .fill(MovesPalette.routeTracking)
@@ -3967,7 +3799,7 @@ struct DayMapStrip: View {
                     )
             }
 
-            ForEach(Array(route.coordinateSegments.enumerated()), id: \.offset) { _, coordinates in
+            ForEach(route.coordinateSegments.enumerated(), id: \.offset) { _, coordinates in
                 MapPolyline(coordinates: coordinates)
                     .stroke(
                         route.tint.opacity(dimsForOtherSelection ? 0.28 : 0.95),
@@ -3975,7 +3807,7 @@ struct DayMapStrip: View {
                     )
             }
 
-            ForEach(Array(route.inferredCoordinateSegments.enumerated()), id: \.offset) { _, coordinates in
+            ForEach(route.inferredCoordinateSegments.enumerated(), id: \.offset) { _, coordinates in
                 MapPolyline(coordinates: coordinates)
                     .stroke(
                         route.shadowTint.opacity(dimsForOtherSelection ? 0.18 : 0.7),
@@ -3984,13 +3816,14 @@ struct DayMapStrip: View {
             }
         }
 
-        if let liveRouteSnapshot,
-           liveRouteSnapshot.coordinates.count > 1 {
-            MapPolyline(coordinates: liveRouteSnapshot.coordinates)
-                .stroke(
-                    MovesPalette.routeTracking.opacity(selection != nil && !isLiveRouteSelected ? 0.28 : 0.95),
-                    style: .mapRoute(isLiveRouteSelected ? 9 : 5)
-            )
+        if let liveRouteSnapshot {
+            ForEach(liveRouteSnapshot.coordinateSegments.enumerated(), id: \.offset) { _, coordinates in
+                MapPolyline(coordinates: coordinates)
+                    .stroke(
+                        MovesPalette.routeTracking.opacity(selection != nil && !isLiveRouteSelected ? 0.28 : 0.95),
+                        style: .mapRoute(isLiveRouteSelected ? 9 : 5)
+                    )
+            }
         }
 
         ForEach(placeMarkers) { marker in
@@ -4002,7 +3835,7 @@ struct DayMapStrip: View {
             } else {
                 Annotation(marker.title, coordinate: marker.coordinate, anchor: .center) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withAnimation(reducesMotion ? nil : .easeInOut(duration: 0.2)) {
                             selection = .place(marker.id)
                         }
                     } label: {
@@ -4017,7 +3850,7 @@ struct DayMapStrip: View {
 
         if routeDisplayMode == .reconstructed,
            placeMarkers.isEmpty,
-           historicalRouteCoordinates.isEmpty,
+           !hasHistoricalCoordinates,
            (liveRouteSnapshot?.coordinates.isEmpty ?? true),
            let latestSampleCoordinate {
             if showsBigMarkers {
@@ -4049,10 +3882,6 @@ struct DayMapStrip: View {
         return true
     }
 
-    private static var expandedMapHeight: CGFloat {
-        max(360, windowBounds.height - expandedMapVerticalMargin)
-    }
-
     private var collapsedSnapshotRouteKey: String {
         historicalRoutes.map { route in
             let first = route.coordinates.first
@@ -4073,7 +3902,7 @@ struct DayMapStrip: View {
             presentationCache.routeRefreshKey,
             presentationCache.placeRefreshKey,
             presentationCache.latestSampleKey,
-            liveRouteSnapshot?.id ?? "none",
+            routeDisplayMode.rawValue,
             selectionRefreshKey,
             colorScheme == .dark ? "dark" : "light",
             Locale.current.identifier,
@@ -4091,46 +3920,35 @@ struct DayMapStrip: View {
         return "\(latitude):\(longitude):\(latitudeDelta):\(longitudeDelta)"
     }
 
-    @MainActor
-    private func refreshCollapsedSnapshot(size: CGSize) async {
-        guard !isShowingFullScreenMap, !isTimelineScrollActive, size.width > 1, size.height > 1 else { return }
-        guard presentationCache.routeRefreshKey != "initial" else { return }
-        let cacheKey = collapsedSnapshotRefreshKey(for: size)
-        if let cachedImage = await DayMapSnapshotCache.image(for: cacheKey, dayKey: dayTimeline.dayKey) {
-            MovesStartupInstrumentation.event("collapsedMapSnapshotCacheHit")
-            collapsedSnapshotImage = cachedImage
-            collapsedSnapshotKey = cacheKey
-            return
-        }
-
-        let snapshotState = MovesStartupInstrumentation.signposter.beginInterval("collapsedMapSnapshotGeneration")
-        defer {
-            MovesStartupInstrumentation.signposter.endInterval("collapsedMapSnapshotGeneration", snapshotState)
-        }
+    private func refreshCollapsedSnapshot(size: CGSize, cacheKey: String) async {
+        guard (!fillsAvailableSpace || usesHeroStyle), !isShowingFullScreenMap, !isTimelineScrollActive,
+              !accessibilityPrefersLiveMap,
+              liveRouteSnapshot == nil, size.width > 1, size.height > 1,
+              presentationCache.routeRefreshKey != "initial" else { return }
+        let dayKey = dayTimeline.dayKey
+        let rawFixes = routeDisplayMode == .rawOSLocationFixes ? presentationCache.rawLocationFixes : []
+        let state = MovesStartupInstrumentation.signposter.beginInterval("collapsedMapSnapshotGeneration")
+        defer { MovesStartupInstrumentation.signposter.endInterval("collapsedMapSnapshotGeneration", state) }
         do {
-            let image = try await DayMapSnapshotCache.imageOrGenerate(for: cacheKey, dayKey: dayTimeline.dayKey) {
+            let image = try await DayMapSnapshotCache.imageOrGenerate(for: cacheKey, dayKey: dayKey) {
                 try await Self.makeCollapsedSnapshot(
                     region: mapRegion,
                     size: size,
                     scale: Self.screenScale,
                     routes: historicalRoutes,
-                    liveRouteSnapshot: liveRouteSnapshot,
                     placeMarkers: placeMarkers,
+                    rawFixes: rawFixes,
                     latestSampleCoordinate: latestSampleCoordinate,
                     showsBigMarkers: showsBigMarkers,
                     userInterfaceStyle: colorScheme == .dark ? .dark : .light,
                     selection: selection
                 )
             }
-
             guard !Task.isCancelled else { return }
             collapsedSnapshotImage = image
-            collapsedSnapshotKey = cacheKey
-            MovesStartupInstrumentation.event("collapsedMapSnapshotGenerated")
+            collapsedSnapshotDayKey = dayKey
         } catch {
-            guard !Task.isCancelled else { return }
-            collapsedSnapshotImage = nil
-            collapsedSnapshotKey = nil
+            // A replacement preview is optional. Keep the last same-day image.
         }
     }
 
@@ -4139,8 +3957,8 @@ struct DayMapStrip: View {
         size: CGSize,
         scale: CGFloat,
         routes: [RenderedRoute],
-        liveRouteSnapshot: LiveRouteTrackingSnapshot?,
         placeMarkers: [PlaceMarker],
+        rawFixes: [RawLocationFixMarker],
         latestSampleCoordinate: CLLocationCoordinate2D?,
         showsBigMarkers: Bool,
         userInterfaceStyle: UIUserInterfaceStyle,
@@ -4158,8 +3976,8 @@ struct DayMapStrip: View {
         return renderCollapsedSnapshotOverlay(
             snapshot: snapshot,
             routes: routes,
-            liveRouteSnapshot: liveRouteSnapshot,
             placeMarkers: placeMarkers,
+            rawFixes: rawFixes,
             latestSampleCoordinate: latestSampleCoordinate,
             showsBigMarkers: showsBigMarkers,
             selection: selection
@@ -4169,8 +3987,8 @@ struct DayMapStrip: View {
     private static func renderCollapsedSnapshotOverlay(
         snapshot: MKMapSnapshotter.Snapshot,
         routes: [RenderedRoute],
-        liveRouteSnapshot: LiveRouteTrackingSnapshot?,
         placeMarkers: [PlaceMarker],
+        rawFixes: [RawLocationFixMarker],
         latestSampleCoordinate: CLLocationCoordinate2D?,
         showsBigMarkers: Bool,
         selection: TimelineMapSelection?
@@ -4196,22 +4014,25 @@ struct DayMapStrip: View {
                     color: UIColor(route.shadowTint).withAlphaComponent(dimsForOtherSelection ? 0.2 : 1),
                     lineWidth: isSelected ? route.shadowLineWidth + 4 : route.shadowLineWidth
                 )
-                strokeRoute(
-                    route.coordinates,
-                    in: snapshot,
-                    color: UIColor(route.tint).withAlphaComponent(dimsForOtherSelection ? 0.28 : 0.95),
-                    lineWidth: isSelected ? route.lineWidth + 4 : route.lineWidth
-                )
+                for segment in route.coordinateSegments {
+                    strokeRoute(
+                        segment,
+                        in: snapshot,
+                        color: UIColor(route.tint).withAlphaComponent(dimsForOtherSelection ? 0.28 : 0.95),
+                        lineWidth: isSelected ? route.lineWidth + 4 : route.lineWidth
+                    )
+                }
             }
 
-            if let liveRouteSnapshot {
-                let isSelected: Bool
-                if case .liveRoute = selection { isSelected = true } else { isSelected = false }
-                strokeRoute(
-                    liveRouteSnapshot.coordinates,
-                    in: snapshot,
-                    color: UIColor(MovesPalette.routeTracking).withAlphaComponent(selection != nil && !isSelected ? 0.28 : 0.95),
-                    lineWidth: isSelected ? 9 : 5
+            for fix in rawFixes {
+                drawMarker(
+                    at: snapshot.point(for: fix.coordinate),
+                    in: snapshot.image.size,
+                    tint: UIColor(fix.source == .routeTracking || fix.source == .watchRouteTracking
+                                   ? MovesPalette.routeTracking : MovesPalette.start),
+                    isLarge: false,
+                    isSelected: selection == .sample(fix.id),
+                    isDimmed: false
                 )
             }
 
@@ -4228,13 +4049,13 @@ struct DayMapStrip: View {
             }
 
             if placeMarkers.isEmpty,
-               routes.flatMap(\.coordinates).isEmpty,
-               (liveRouteSnapshot?.coordinates.isEmpty ?? true),
+               !routes.contains(where: { !$0.coordinates.isEmpty }),
+               rawFixes.isEmpty,
                let latestSampleCoordinate {
                 drawMarker(
                     at: snapshot.point(for: latestSampleCoordinate),
                     in: snapshot.image.size,
-                    tint: UIColor(liveRouteSnapshot == nil ? MovesPalette.start : MovesPalette.routeTracking),
+                    tint: UIColor(MovesPalette.start),
                     isLarge: showsBigMarkers,
                     isSelected: selection != nil,
                     isDimmed: false
@@ -4327,24 +4148,6 @@ struct DayMapStrip: View {
         }
     }
 
-    private static var windowBounds: CGRect {
-        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-
-        if let windowScene = windowScenes.first(where: { $0.activationState == .foregroundActive }) {
-            return windowScene.windows.first(where: { $0.isKeyWindow })?.bounds
-                ?? windowScene.windows.first?.bounds
-                ?? windowScene.screen.bounds
-        }
-
-        if let windowScene = windowScenes.first {
-            return windowScene.windows.first(where: { $0.isKeyWindow })?.bounds
-                ?? windowScene.windows.first?.bounds
-                ?? windowScene.screen.bounds
-        }
-
-        return CGRect(x: 0, y: 0, width: 393, height: 852)
-    }
-
     private static var screenScale: CGFloat {
         let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
 
@@ -4355,20 +4158,26 @@ struct DayMapStrip: View {
         return windowScenes.first?.screen.scale ?? 2
     }
 
-    @MainActor
     private func applyPresentation(_ presentation: DayMapPresentationCache) {
-        let region = Self.region(
-            for: presentation,
-            liveCoordinates: liveRouteSnapshot?.coordinates ?? [],
-            mode: routeDisplayMode
-        )
+        presentationCache = presentation
+        applyPendingCameraSelection()
+        fitInitialDataIfNeeded()
+    }
 
-        // Commit the camera before exposing the route refresh key. Otherwise the snapshot
-        // task can cache a correctly drawn route over MapKit's default Cupertino region.
+    private func fitInitialDataIfNeeded() {
+        guard !hasFramedData, !camera.positionedByUser, selection == nil else { return }
+        if presentationCache.hasCoordinates(in: routeDisplayMode) || liveRouteSnapshot?.coordinates.isEmpty == false {
+            recenterMap()
+        }
+    }
+
+    private func recenterMap() {
+        pendingCameraSelection = nil
+        let liveCoordinates = liveRouteSnapshot?.coordinates ?? []
+        let region = Self.region(for: presentationCache, liveCoordinates: liveCoordinates, mode: routeDisplayMode)
         mapRegion = region
         camera = .region(region)
-        historicalRoutes = presentation.routes
-        presentationCache = presentation
+        hasFramedData = presentationCache.hasCoordinates(in: routeDisplayMode) || !liveCoordinates.isEmpty
     }
 
     private static func region(
@@ -4391,28 +4200,11 @@ struct DayMapStrip: View {
         return MapRegionFactory.region(for: cameraCoordinates)
     }
 
-    @MainActor
-    private func refreshCamera() {
-        let liveCoordinates = liveRouteSnapshot?.coordinates ?? []
-        let allCoordinates = historicalRouteCoordinates
-            + liveCoordinates
-            + placeMarkers.map(\.coordinate)
-        let cameraCoordinates = allCoordinates.isEmpty
-            ? presentationCache.latestSampleCoordinate.map { [$0] } ?? []
-            : allCoordinates
-
-        if !cameraCoordinates.isEmpty {
-            let region = MapRegionFactory.region(for: cameraCoordinates)
-            mapRegion = region
-            camera = .region(region)
-        }
-    }
-
-    @MainActor
-    private func refreshCamera(for selection: TimelineMapSelection?) {
+    private func applyPendingCameraSelection() {
+        guard let cameraSelection = pendingCameraSelection else { return }
         let coordinates: [CLLocationCoordinate2D]
 
-        switch selection {
+        switch cameraSelection {
         case .place(let id):
             coordinates = placeMarkers.first(where: { $0.id == id }).map { [$0.coordinate] } ?? []
         case .move(let id):
@@ -4434,18 +4226,17 @@ struct DayMapStrip: View {
                 .first(where: { $0.id == sampleID })
                 .map { [$0.coordinate] }
                 ?? (latestSampleCoordinate.map { [$0] } ?? [])
-        case nil:
-            refreshCamera()
-            return
         }
 
         guard !coordinates.isEmpty else { return }
+        pendingCameraSelection = nil
+        hasFramedData = true
         let region = MapRegionFactory.region(for: coordinates)
         mapRegion = region
         camera = .region(region)
     }
 
-    private static func renderedRoutes(
+    nonisolated private static func renderedRoutes(
         source: DayPresentationValueSource,
         displayedMoves: [TimelineMoveSnapshot]
     ) -> [RenderedRoute] {
@@ -4463,7 +4254,7 @@ struct DayMapStrip: View {
             }
     }
 
-    private static func initialPresentationCache(
+    nonisolated private static func initialPresentationCache(
         coordinate: CLLocationCoordinate2D?
     ) -> DayMapPresentationCache {
         DayMapPresentationCache(
@@ -4477,15 +4268,14 @@ struct DayMapStrip: View {
         )
     }
 
-    private static func makePresentationCache(
-        for dayTimeline: DayTimeline,
+    nonisolated private static func makePresentationCache(
+        dayKey: String,
         source: DayPresentationValueSource,
-        generation: Int,
+        epoch: TimelinePresentationEpochLedger.Token,
         mode: TrackingRouteDisplayMode
     ) -> DayMapPresentationCache {
         let displayedMoves = displayedMoves(from: source)
         let sortedPlaces = mapPlaces(
-            for: dayTimeline,
             source: source,
             displayedMoves: displayedMoves
         )
@@ -4509,21 +4299,22 @@ struct DayMapStrip: View {
         let routes = RawLocationFixPresentation.showsSavedMoveRoutes(in: mode)
             ? renderedRoutes(source: source, displayedMoves: displayedMoves)
             : []
-        let rawLocationFixes = TimelineMapRawFixPresentation.fixes(from: source.visibleSamples)
-            .map(RawLocationFixMarker.init)
+        let rawLocationFixes = mode == .rawOSLocationFixes
+            ? TimelineMapRawFixPresentation.fixes(from: source.visibleSamples).map(RawLocationFixMarker.init)
+            : []
 
         return DayMapPresentationCache(
             placeMarkers: placeMarkers,
             routes: routes,
             rawLocationFixes: rawLocationFixes,
             latestSampleCoordinate: latestSample?.coordinate,
-            routeRefreshKey: "\(dayTimeline.dayKey)|\(generation)",
+            routeRefreshKey: "\(dayKey)|\(epoch)",
             placeRefreshKey: placeRefreshKey,
             latestSampleKey: latestSampleKey
         )
     }
 
-    private static func displayedMoves(from source: DayPresentationValueSource) -> [TimelineMoveSnapshot] {
+    nonisolated private static func displayedMoves(from source: DayPresentationValueSource) -> [TimelineMoveSnapshot] {
         TimelineValuePresentationLimits.selection(
             from: source.visibleMoves,
             maxImportedMoves: TimelinePresentationLimits.maxMapImportedMoves,
@@ -4532,8 +4323,7 @@ struct DayMapStrip: View {
         ).moves
     }
 
-    private static func mapPlaces(
-        for dayTimeline: DayTimeline,
+    nonisolated private static func mapPlaces(
         source: DayPresentationValueSource,
         displayedMoves: [TimelineMoveSnapshot]
     ) -> [TimelinePlaceSnapshot] {
@@ -4567,19 +4357,20 @@ struct StorylineRow: View {
     var pointOfInterestQuery: StayPointOfInterestQuery? = nil
 
     @State private var pointOfInterest: StayPointOfInterestSuggestion?
+    @ScaledMetric(relativeTo: .caption) private var clockWidth = 56.0
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(presentation.clockText)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.caption.weight(.semibold))
                 if let zoneText = presentation.zoneText {
                     Text(zoneText)
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .font(.caption2.weight(.semibold))
                 }
             }
             .foregroundStyle(.secondary)
-            .frame(width: 56, alignment: .leading)
+            .frame(width: clockWidth, alignment: .leading)
             .padding(.top, 10)
 
             VStack(spacing: 0) {
@@ -4616,16 +4407,16 @@ struct StorylineRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(presentation.titleText)
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                    .font(.headline)
                     .foregroundStyle(Color.primary.opacity(0.92))
 
                 Text(presentation.subtitleText)
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.primary.opacity(0.72))
 
                 if let tertiary = presentation.tertiaryText {
                     Text(tertiary)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
 
@@ -4750,7 +4541,7 @@ private struct DayElevationProfileView: View {
     }
 }
 
-enum TimelineTintKind: Equatable {
+enum TimelineTintKind: Equatable, Sendable {
     case place
     case move
     case routeTracking
@@ -4768,7 +4559,7 @@ enum TimelineTintKind: Equatable {
     }
 }
 
-struct TimelineRowPresentation: Identifiable, Equatable {
+struct TimelineRowPresentation: Identifiable, Equatable, Sendable {
     let id: String
     let clockText: String
     let titleText: String
@@ -4946,15 +4737,26 @@ struct TimelineRowPresentation: Identifiable, Equatable {
 }
 
 enum TimelineRowTimeZones {
-    /// Rebuilds row texts with the local time of the place or leg of each row.
     static func apply(
-        to rows: [TimelineEntryRow],
+        to rows: [TimelineEntryRow], device: TimeZone = .current, fixed: TimeZone? = TimelineDisplayZone.fixed
+    ) -> [TimelineEntryRow] {
+        self.rows(for: rows.map { row in
+            var sources: TimelineMoveSourceFlags = []
+            if row.presentation.showsHealthSourceBadge { sources.insert(.healthWorkout) }
+            if row.presentation.iconTintKind == .routeTracking { sources.insert(.routeTracking) }
+            return (row.entry, sources)
+        }, device: device, fixed: fixed)
+    }
+
+    /// Builds each row once with the clock of its place or leg.
+    static func rows(
+        for entries: [(TimelineEntry, TimelineMoveSourceFlags)],
         device: TimeZone = .current,
         fixed: TimeZone? = TimelineDisplayZone.fixed
     ) -> [TimelineEntryRow] {
-        let known = rows.map { row -> (start: TimeZone?, end: TimeZone?) in
+        let known = entries.map { entry, _ -> (start: TimeZone?, end: TimeZone?) in
             if let fixed { return (fixed, fixed) }
-            switch row.entry {
+            switch entry {
             case .place(let place), .start(let place, _):
                 let zone = TimelineTimeZones.zone(place.timeZoneIdentifier)
                 return (zone, zone)
@@ -4969,28 +4771,22 @@ enum TimelineRowTimeZones {
         }
         let zones = TimelineTimeZones.fill(known, device: device)
         var previous: TimeZone?
-        return rows.indices.map { index in
-            let row = rows[index]
+        return entries.indices.map { index in
+            let (entry, sources) = entries[index]
             let zone = zones[index]
-            let date = row.entry.startDate
+            let date = entry.startDate
             let marked = TimelineTimeZones.differs(zone.start, device, at: date)
                 || previous.map { TimelineTimeZones.differs($0, zone.start, at: date) } == true
             previous = zone.end
-            var sources: TimelineMoveSourceFlags = []
-            if row.presentation.showsHealthSourceBadge { sources.insert(.healthWorkout) }
-            if row.presentation.iconTintKind == .routeTracking { sources.insert(.routeTracking) }
-            return TimelineEntryRow(entry: row.entry, presentation: TimelineRowPresentation(
-                entry: row.entry,
-                moveSources: sources,
-                zones: zone,
-                zoneText: marked ? TimelineTimeZones.label(zone.start, at: date) : nil,
-                deviceZone: device
+            return TimelineEntryRow(entry: entry, presentation: TimelineRowPresentation(
+                entry: entry, moveSources: sources, zones: zone,
+                zoneText: marked ? TimelineTimeZones.label(zone.start, at: date) : nil, deviceZone: device
             ))
         }
     }
 }
 
-struct TimelineEntryRow: Identifiable {
+struct TimelineEntryRow: Identifiable, Sendable {
     let entry: TimelineEntry
     let presentation: TimelineRowPresentation
 
@@ -5002,7 +4798,7 @@ struct TimelineEntryRow: Identifiable {
     var id: String { presentation.id }
 }
 
-enum TimelineEntry: Identifiable {
+enum TimelineEntry: Identifiable, Sendable {
     case place(TimelinePlaceSnapshot)
     case move(TimelineMoveSnapshot)
     case liveRoute(LiveRouteTrackingSnapshot)
@@ -5029,9 +4825,9 @@ enum TimelineEntry: Identifiable {
         case .start(let place, let timestamp):
             return "start-\(place.id.uuidString)-\(timestamp.timeIntervalSince1970)"
         case .sample(let location, _, _):
-            return "sample-\(location.dedupeKey)-\(location.timestamp.timeIntervalSince1970)"
+            return "sample-\(location.deviceIdentifier)-\(location.id)"
         case .rawFix(let location):
-            return "raw-fix-\(location.dedupeKey)-\(location.timestamp.timeIntervalSince1970)"
+            return "raw-fix-\(location.deviceIdentifier)-\(location.id)"
         }
     }
 
@@ -5046,7 +4842,7 @@ enum TimelineEntry: Identifiable {
         case .start(let place, _):
             return .place(place.id)
         case .sample(let location, _, _), .rawFix(let location):
-            return .sample(location.dedupeKey)
+            return .sample(TimelineMapRawFixPresentation.selectionKey(for: location))
         }
     }
 
@@ -5246,7 +5042,7 @@ enum TimelineEntry: Identifiable {
     }
 }
 
-struct PlaceMarker: Identifiable {
+struct PlaceMarker: Identifiable, Sendable {
     let id: UUID
     let title: String
     let coordinate: CLLocationCoordinate2D

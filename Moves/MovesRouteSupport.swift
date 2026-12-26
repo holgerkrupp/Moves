@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Observation
 import SwiftUI
 import MapKit
 import SwiftData
@@ -210,14 +211,18 @@ enum MovesMeasurementFormatter {
     }
 }
 
-struct LiveRouteTrackingSnapshot {
+struct LiveRouteTrackingSnapshot: Sendable {
     let startDate: Date
     let latestDate: Date
     let sampleCount: Int
     let distanceMeters: CLLocationDistance
     let coordinates: [CLLocationCoordinate2D]
+    let coordinateSegments: [[CLLocationCoordinate2D]]
 
-    var id: String {
+    /// Keep row and map selection identity stable while a recording grows.
+    var id: String { String(startDate.timeIntervalSinceReferenceDate) }
+
+    var revision: String {
         [
             Int(startDate.timeIntervalSince1970.rounded()),
             Int(latestDate.timeIntervalSince1970.rounded()),
@@ -233,12 +238,14 @@ struct LiveRouteTrackingSnapshot {
     }
 }
 
-struct RenderedRoute: Identifiable {
+struct RenderedRoute: Identifiable, Sendable {
     let id: String
     let coordinates: [CLLocationCoordinate2D]
     let usesHighAccuracyRouteTracking: Bool
     let usesHealthWorkoutRoute: Bool
     let transportMode: TransportMode
+    let coordinateSegments: [[CLLocationCoordinate2D]]
+    let inferredCoordinateSegments: [[CLLocationCoordinate2D]]
 
     init(
         id: String,
@@ -258,23 +265,18 @@ struct RenderedRoute: Identifiable {
         self.usesHighAccuracyRouteTracking = usesHighAccuracyRouteTracking
         self.usesHealthWorkoutRoute = usesHealthWorkoutRoute
         self.transportMode = transportMode
-    }
+        coordinateSegments = RouteCoordinateOps.mapPolylineSegments(valid)
 
-    var coordinateSegments: [[CLLocationCoordinate2D]] {
-        RouteCoordinateOps.mapPolylineSegments(coordinates)
-    }
-
-    /// Plane connectors are presentation-only geometry. They are intentionally
-    /// kept separate from recorded coordinates and never written to samples.
-    var inferredCoordinateSegments: [[CLLocationCoordinate2D]] {
-        guard transportMode == .plane,
-              let start = coordinates.first,
-              let end = coordinates.last else { return [] }
-        return FlightRenderedGeometry.build(
-            fragments: [FlightRouteFragment(coordinates: coordinates)],
-            startCoordinate: start,
-            endCoordinate: end
-        ).inferredSegments
+        // Plane connectors are presentation-only, never stored as sample points.
+        if transportMode == .plane, let start = valid.first, let end = valid.last {
+            inferredCoordinateSegments = FlightRenderedGeometry.build(
+                fragments: [FlightRouteFragment(coordinates: valid)],
+                startCoordinate: start,
+                endCoordinate: end
+            ).inferredSegments
+        } else {
+            inferredCoordinateSegments = []
+        }
     }
 
     var shadowCoordinates: [CLLocationCoordinate2D] {
@@ -528,80 +530,124 @@ enum TrackSplitPlanner {
 }
 
 #if os(iOS)
-@MainActor
-func liveRouteTrackingSnapshot(
-    for dayTimeline: DayTimeline,
-    captureManager: MovesLocationCaptureManager
-) -> LiveRouteTrackingSnapshot? {
-    guard let endsAt = captureManager.temporaryRouteTrackingEndsAt, endsAt > .now else {
-        return nil
-    }
-
-    let sortedSamples = dayTimeline.samples.sorted(by: { $0.timestamp < $1.timestamp })
-    let preferredSamples = sortedSamples.preferredRouteDisplaySamples
-
-    let liveSamples = liveRouteSessionSamples(
-        from: preferredSamples,
-        startedAt: captureManager.temporaryRouteTrackingStartedAt
-    )
-
-    let startDate = captureManager.temporaryRouteTrackingStartedAt
-        ?? liveSamples.first?.timestamp
-        ?? captureManager.lastCaptureAt
-        ?? endsAt
-    let latestDate = liveSamples.last?.timestamp ?? captureManager.lastCaptureAt ?? startDate
-    let anchorCoordinate = liveRouteAnchorCoordinate(for: dayTimeline, startDate: startDate)
-
-    var coordinates = liveSamples.map(\.coordinate)
-    if let anchorCoordinate {
-        coordinates.insert(anchorCoordinate, at: 0)
-    }
-
-    coordinates = RouteCoordinateOps.dedupeSequentialCoordinates(
-        coordinates,
-        minimumDistanceMeters: 4
-    )
-
-    return LiveRouteTrackingSnapshot(
-        startDate: startDate,
-        latestDate: latestDate,
-        sampleCount: liveSamples.count,
-        distanceMeters: routeDistance(for: coordinates),
-        coordinates: coordinates
-    )
+struct LiveRouteTrackingFix: Sendable {
+    let date: Date
+    let coordinate: CLLocationCoordinate2D
 }
-#endif
 
-func liveRouteSessionSamples(
-    from preferredSamples: [LocationSample],
-    startedAt: Date?
-) -> [LocationSample] {
-    guard !preferredSamples.isEmpty else { return [] }
+@MainActor
+@Observable
+final class LiveRouteTrackingPresentation {
+    nonisolated static let maximumDisplayCoordinates = 600
+    private static let maximumDays = 5
 
-    if let startedAt {
-        return preferredSamples.filter { $0.timestamp >= startedAt }
-    }
+    private struct Track {
+        var sampleCount = 0
+        var distance: CLLocationDistance = 0
+        var lastDate: Date?
+        var lastCoordinate: CLLocationCoordinate2D?
+        var coordinates: [CLLocationCoordinate2D] = []
+        var displayCoordinates: [CLLocationCoordinate2D] = []
+        var coordinateSegments: [[CLLocationCoordinate2D]] = []
+        var pointCount = 0
+        var samplingStride = 1
 
-    guard let lastSample = preferredSamples.last else {
-        return []
-    }
-
-    let maximumGap: TimeInterval = 90 * 60
-    var sessionSamples: [LocationSample] = [lastSample]
-    var previousSample = lastSample
-
-    for sample in preferredSamples.dropLast().reversed() {
-        let gap = previousSample.timestamp.timeIntervalSince(sample.timestamp)
-        if gap > maximumGap {
-            break
+        mutating func record(_ fix: LiveRouteTrackingFix) {
+            guard CLLocationCoordinate2DIsValid(fix.coordinate),
+                  lastDate.map({ fix.date > $0 }) ?? true else { return }
+            lastDate = fix.date
+            sampleCount += 1
+            if let lastCoordinate {
+                let step = RouteCoordinateOps.distanceMeters(from: lastCoordinate, to: fix.coordinate)
+                guard step >= 4 else { return }
+                distance += step
+            }
+            lastCoordinate = fix.coordinate
+            pointCount += 1
+            guard (pointCount - 1).isMultiple(of: samplingStride) else { return }
+            if coordinates.count >= LiveRouteTrackingPresentation.maximumDisplayCoordinates - 1 {
+                coordinates = coordinates.enumerated().compactMap { $0.offset.isMultiple(of: 2) ? $0.element : nil }
+                samplingStride *= 2
+                guard (pointCount - 1).isMultiple(of: samplingStride) else { return }
+            }
+            coordinates.append(fix.coordinate)
         }
 
-        sessionSamples.insert(sample, at: 0)
-        previousSample = sample
+        mutating func prepareDisplay() {
+            displayCoordinates = coordinates
+            if let lastCoordinate, let last = coordinates.last,
+               lastCoordinate.latitude != last.latitude || lastCoordinate.longitude != last.longitude {
+                displayCoordinates.append(lastCoordinate)
+            }
+            coordinateSegments = RouteCoordinateOps.mapPolylineSegments(displayCoordinates)
+        }
     }
 
-    return sessionSamples
+    private(set) var startedAt: Date?
+    private var tracks: [String: Track] = [:]
+
+    func begin(at date: Date?) {
+        startedAt = date
+        tracks.removeAll()
+    }
+
+    func record(_ fixes: [LiveRouteTrackingFix]) {
+        guard let startedAt else { return }
+        var updated = tracks
+        var affectedDays: Set<String> = []
+        for fix in fixes where fix.date >= startedAt {
+            let dayKey = DayTimeline.makeDayKey(for: fix.date)
+            updated[dayKey, default: Track()].record(fix)
+            affectedDays.insert(dayKey)
+        }
+        guard !affectedDays.isEmpty else { return }
+        for dayKey in affectedDays { updated[dayKey]?.prepareDisplay() }
+        if updated.count > Self.maximumDays {
+            for key in updated.keys.sorted().dropLast(Self.maximumDays) { updated.removeValue(forKey: key) }
+        }
+        tracks = updated
+    }
+
+    func snapshot(dayKey: String, dayStart: Date, endsAt: Date?, now: Date = .now) -> LiveRouteTrackingSnapshot? {
+        guard let startedAt, let endsAt, endsAt > now, dayStart <= now,
+              let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart),
+              startedAt < dayEnd else { return nil }
+        let track = tracks[dayKey]
+        let start = max(startedAt, dayStart)
+        return LiveRouteTrackingSnapshot(
+            startDate: start,
+            latestDate: max(track?.lastDate ?? start, start),
+            sampleCount: track?.sampleCount ?? 0,
+            distanceMeters: track?.distance ?? 0,
+            coordinates: track?.displayCoordinates ?? [],
+            coordinateSegments: track?.coordinateSegments ?? []
+        )
+    }
+
+    nonisolated static func savedFixes(
+        since start: Date,
+        before end: Date,
+        in container: ModelContainer
+    ) async -> [LiveRouteTrackingFix] {
+        let device = DeviceIdentityStore.currentIdentifier
+        let source = LocationSampleSource.routeTracking.rawValue
+        return await inBackground {
+            let context = ModelContext(container)
+            var descriptor = FetchDescriptor<LocationSample>(
+                predicate: #Predicate {
+                    $0.timestamp >= start && $0.timestamp < end
+                        && $0.sourceRawValue == source && $0.deviceIdentifier == device
+                },
+                sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+            )
+            descriptor.fetchLimit = 2_000
+            return (try? context.fetch(descriptor))?.reversed().map {
+                LiveRouteTrackingFix(date: $0.timestamp, coordinate: $0.coordinate)
+            } ?? []
+        }
+    }
 }
+#endif
 
 func liveRouteAnchorCoordinate(
     for dayTimeline: DayTimeline,
@@ -807,17 +853,28 @@ enum MoveRouteGeometry {
     }
 
     static func cacheSignature(for move: MoveSegment, fallback: [CLLocationCoordinate2D]) -> String {
+        cacheSignature(moveID: move.id, transportMode: move.transportMode, startDate: move.timelineStartDate,
+                       endDate: move.endDate, fallback: fallback)
+    }
+
+    nonisolated static func cacheSignature(
+        moveID: UUID,
+        transportMode: TransportMode,
+        startDate: Date,
+        endDate: Date,
+        fallback: [CLLocationCoordinate2D]
+    ) -> String {
         var components: [String] = [
             routeMatchingVersion,
-            move.id.uuidString,
-            move.transportMode.rawValue,
-            String(Int(move.timelineStartDate.timeIntervalSince1970.rounded())),
-            String(Int(move.endDate.timeIntervalSince1970.rounded())),
+            moveID.uuidString,
+            transportMode.rawValue,
+            String(Int(startDate.timeIntervalSince1970.rounded())),
+            String(Int(endDate.timeIntervalSince1970.rounded())),
             String(fallback.count)
         ]
 
         // Train routes can follow tracks now; earlier train entries hold straight lines.
-        if move.transportMode == .train {
+        if transportMode == .train {
             components.append("rail-v1")
         }
 

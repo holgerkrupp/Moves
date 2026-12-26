@@ -22,6 +22,11 @@ struct TimelineDayNavigationRecentResult: Sendable, Equatable {
     let recentDays: [TimelineDayNavigationMetadata]
 }
 
+struct TimelineDayNavigationSelection: Sendable {
+    let selectedDayKey: String
+    let window: TimelineDayNavigationWindow
+}
+
 /// Invalidates asynchronous date/ID lookup chains as soon as a newer selection starts.
 @MainActor
 final class TimelineDayNavigationRequestGate {
@@ -31,6 +36,7 @@ final class TimelineDayNavigationRequestGate {
 
     private var generation: UInt64 = 0
 
+    @discardableResult
     func begin() -> Token {
         generation &+= 1
         return Token(generation: generation)
@@ -162,6 +168,16 @@ actor TimelineDayNavigationWorker {
     }
 
     func window(around date: Date, limit: Int) throws -> TimelineDayNavigationWindow {
+        var center = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayStart == date })
+        center.fetchLimit = 1
+        return try window(near: date, center: modelContext.fetch(center).first.map(TimelineDayNavigationMetadata.init), limit: limit)
+    }
+
+    func window(centeredOn center: TimelineDayNavigationMetadata, limit: Int) throws -> TimelineDayNavigationWindow {
+        try window(near: center.dayStart, center: center, limit: limit)
+    }
+
+    private func window(near date: Date, center: TimelineDayNavigationMetadata?, limit: Int) throws -> TimelineDayNavigationWindow {
         // Either side may fill the whole window: a window that shrinks near the
         // newest or oldest day leaves the pager scrolled past its last page.
         // A fetch limit of 0 means unlimited, hence the lower bound.
@@ -171,21 +187,19 @@ actor TimelineDayNavigationWorker {
             sortBy: [SortDescriptor(\.dayStart, order: .reverse)]
         )
         older.fetchLimit = neighborCount
-        var center = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayStart == date })
-        center.fetchLimit = 1
         var newer = FetchDescriptor<DayTimeline>(
             predicate: #Predicate { $0.dayStart > date },
             sortBy: [SortDescriptor(\.dayStart, order: .forward)]
         )
         newer.fetchLimit = neighborCount
         let allOlderRows = try modelContext.fetch(older)
-        let centerRows = try modelContext.fetch(center)
         let allNewerRows = try modelContext.fetch(newer)
         let slots = max(0, limit - 1)
         let newerCount = min(allNewerRows.count, slots - min(allOlderRows.count, limit / 2))
         let olderRows = allOlderRows.prefix(slots - newerCount).reversed()
         let newerRows = allNewerRows.prefix(newerCount)
-        let days = (Array(olderRows) + centerRows + Array(newerRows)).map(TimelineDayNavigationMetadata.init)
+        let days = olderRows.map(TimelineDayNavigationMetadata.init)
+            + (center.map { [$0] } ?? []) + newerRows.map(TimelineDayNavigationMetadata.init)
         let firstDate = days.first?.dayStart
         let lastDate = days.last?.dayStart
         return TimelineDayNavigationWindow(
@@ -193,6 +207,55 @@ actor TimelineDayNavigationWorker {
             hasOlderDays: try firstDate.map(hasDay(olderThan:)) ?? false,
             hasNewerDays: try lastDate.map(hasDay(newerThan:)) ?? false
         )
+    }
+
+    func neighbor(of date: Date, older: Bool) throws -> TimelineDayNavigationMetadata? {
+        let predicate: Predicate<DayTimeline> = older
+            ? #Predicate { $0.dayStart < date }
+            : #Predicate { $0.dayStart > date }
+        var descriptor = FetchDescriptor(predicate: predicate, sortBy: [
+            SortDescriptor(\DayTimeline.dayStart, order: older ? .reverse : .forward)
+        ])
+        descriptor.fetchLimit = 1
+        return try modelContext.fetch(descriptor).first.map(TimelineDayNavigationMetadata.init)
+    }
+
+    func adjacentPage(to date: Date, older: Bool) throws -> (day: TimelineDayNavigationMetadata, hasMore: Bool)? {
+        guard let day = try neighbor(of: date, older: older) else { return nil }
+        let hasMore = try older ? hasDay(olderThan: day.dayStart) : hasDay(newerThan: day.dayStart)
+        return (day, hasMore)
+    }
+
+    func selection(dayKey: String, knownDay: TimelineDayNavigationMetadata? = nil, limit: Int) throws -> TimelineDayNavigationSelection? {
+        try selection(center: knownDay ?? day(dayKey: dayKey), limit: limit)
+    }
+
+    func selection(date: Date, limit: Int) throws -> TimelineDayNavigationSelection? {
+        try selection(center: day(dayKey: DayTimeline.makeDayKey(for: date)) ?? nearestDay(to: date), limit: limit)
+    }
+
+    func selection(placeID: UUID, limit: Int) throws -> TimelineDayNavigationSelection? {
+        try selection(center: day(containingPlaceID: placeID), limit: limit)
+    }
+
+    private func selection(center: TimelineDayNavigationMetadata?, limit: Int) throws -> TimelineDayNavigationSelection? {
+        guard let center else { return nil }
+        return try TimelineDayNavigationSelection(
+            selectedDayKey: center.dayKey,
+            window: window(centeredOn: center, limit: limit)
+        )
+    }
+
+    func preservingWindow(dayKey: String?, limit: Int, sidebarLimit: Int) throws -> TimelineDayNavigationRecentResult {
+        let recent = try recentWindowAndDays(limit: limit, sidebarLimit: sidebarLimit)
+        if recent.window.days.contains(where: { $0.dayKey == dayKey }) { return recent }
+        if let dayKey, let center = try day(dayKey: dayKey) {
+            return try TimelineDayNavigationRecentResult(
+                window: window(centeredOn: center, limit: limit),
+                recentDays: recent.recentDays
+            )
+        }
+        return recent
     }
 
     func recentWindow(limit: Int, sidebarLimit: Int) throws -> TimelineDayNavigationWindow {

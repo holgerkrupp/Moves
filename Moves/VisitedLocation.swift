@@ -3023,15 +3023,19 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     /// therefore create the same calendar day before either sees the other's record. Reparent
     /// every child before deleting the redundant records so cascade deletion cannot remove data.
     @discardableResult
-    func mergeDuplicateDayTimelines() throws -> Int {
-        let timelines = try modelContext.fetch(
-            FetchDescriptor<DayTimeline>(
-                sortBy: [
-                    SortDescriptor(\DayTimeline.createdAt, order: .forward),
-                    SortDescriptor(\DayTimeline.dayStart, order: .forward),
-                ]
-            )
+    func mergeDuplicateDayTimelines(onlyDayKeys dayKeys: Set<String>? = nil) throws -> Int {
+        var descriptor = FetchDescriptor<DayTimeline>(
+            sortBy: [
+                SortDescriptor(\DayTimeline.createdAt, order: .forward),
+                SortDescriptor(\DayTimeline.dayStart, order: .forward),
+            ]
         )
+        if let dayKeys {
+            guard !dayKeys.isEmpty else { return 0 }
+            let persistedKeys = Array(dayKeys)
+            descriptor.predicate = #Predicate { persistedKeys.contains($0.dayKey) || $0.dayKey.isEmpty }
+        }
+        let timelines = try modelContext.fetch(descriptor)
 
         let groups = Dictionary(grouping: timelines) { timeline in
             timeline.dayKey.isEmpty
@@ -3041,6 +3045,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         var duplicatesToDelete: [DayTimeline] = []
 
         for (dayKey, group) in groups where group.count > 1 {
+            guard dayKeys?.contains(dayKey) != false else { continue }
             guard let canonical = group.first else { continue }
             canonical.dayKey = dayKey
             canonical.dayStart = group.map(\.dayStart).min() ?? canonical.dayStart

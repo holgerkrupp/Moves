@@ -66,6 +66,54 @@ final class DayMapSnapshotCacheTests: XCTestCase {
         let generationWasCancelled = await state.cancelled
         XCTAssertTrue(generationWasCancelled)
     }
+
+    func testDeletedDayCannotBeRepublishedByAnInFlightSnapshot() async {
+        let key = UUID().uuidString
+        let day = UUID().uuidString
+        let generator = SuspendedSnapshot()
+        let request = Task {
+            try await DayMapSnapshotCache.imageOrGenerate(for: key, dayKey: day) {
+                await generator.image()
+            }
+        }
+        await generator.waitUntilStarted()
+        DayMapSnapshotCache.removePersisted(dayKey: day)
+        generator.finish()
+
+        do {
+            _ = try await request.value
+            XCTFail("The deleted day's preview should not publish")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Unexpected snapshot error: \(error)")
+        }
+        let cached = await DayMapSnapshotCache.image(for: key, dayKey: day)
+        XCTAssertNil(cached)
+    }
+}
+
+@MainActor
+private final class SuspendedSnapshot {
+    private var started: CheckedContinuation<Void, Never>?
+    private var pending: CheckedContinuation<UIImage, Never>?
+
+    func image() async -> UIImage {
+        await withCheckedContinuation {
+            pending = $0
+            started?.resume()
+            started = nil
+        }
+    }
+
+    func waitUntilStarted() async {
+        if pending != nil { return }
+        await withCheckedContinuation { started = $0 }
+    }
+
+    func finish() {
+        pending?.resume(returning: UIImage(systemName: "map")!)
+        pending = nil
+    }
 }
 
 @MainActor
