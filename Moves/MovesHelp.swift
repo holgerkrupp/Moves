@@ -426,21 +426,17 @@ struct MovesHelpMappingGuideView: View {
                     Label(mode.title, systemImage: mode.symbolName)
                         .font(.subheadline.weight(.semibold))
                     Text(MovesHelpMappingRule.text(for: mode)).helpBodyText()
-                    HStack(spacing: 12) {
-                        mappingColor(localizedHelp("Move detail"), color: MovesPalette.moveDetailRoute(for: mode))
-                        mappingColor(localizedHelp("History map"), color: MovesPalette.historyMapRoute(for: mode))
-                    }
+                    mappingColor(localizedHelp("Route color"), color: MovesPalette.transport(mode))
                 }
                 .padding(.vertical, 5)
                 Divider()
             }
-            Text(localizedHelp("Manual routes and imported route geometry are preserved. Real route tracking and Health workout tracks keep their recorded GPS. Health routes use pink in move details; route tracking and imported detailed tracks use the route-tracking color."))
+            Text(localizedHelp("Manual routes and imported route geometry are preserved. Real route tracking and Health workout tracks keep their recorded GPS. Colors always follow the transport mode, however a route was recorded. A live recording uses the route-tracking color until it becomes a move."))
                 .helpBodyText()
-            HStack(spacing: 12) {
-                mappingColor(localizedHelp("Health workout"), color: MovesPalette.healthRoute)
-                mappingColor(localizedHelp("Route tracking / import"), color: MovesPalette.routeTracking)
-            }
-            Text(localizedHelp("Flight connectors are inferred display geometry between endpoints. They are not saved as recorded GPS points. On the history map, stationary, walking, running, cycling, automotive, motorcycle, and unknown moves use the general Moves color; swimming, train, plane, and boat keep their mode colors."))
+            mappingColor(localizedHelp("Live recording"), color: MovesPalette.routeTracking)
+            Text(localizedHelp("Timeline icons and every map use the same color for a move."))
+                .helpBodyText()
+            Text(localizedHelp("Flight connectors are inferred display geometry between endpoints. They are not saved as recorded GPS points."))
                 .helpBodyText()
         }
         .accessibilityElement(children: .contain)

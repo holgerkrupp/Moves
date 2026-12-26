@@ -423,7 +423,7 @@ struct MovesHistoryMapView: View {
     private func flightEndpoint(_ coordinate: CLLocationCoordinate2D) -> some MapContent {
         Annotation("", coordinate: coordinate) {
             Circle()
-                .fill(display == .fog ? Color.yellow : MovesPalette.move)
+                .fill(display == .fog ? Color.yellow : MovesPalette.transport(.plane))
                 .overlay(Circle().stroke(.white.opacity(0.85), lineWidth: 1.5))
                 .frame(width: display == .fog ? 8 : 10, height: display == .fog ? 8 : 10)
                 .accessibilityLabel("Flight endpoint")
@@ -634,7 +634,7 @@ struct MovesHistoryMapView: View {
         if display == .fog {
             return Color(red: 0.96, green: 1.0, blue: 0.58)
         }
-        return MovesPalette.historyMapRoute(for: mode)
+        return MovesPalette.transport(mode)
     }
 
     private func heatIntensity(for place: Place) -> CGFloat {
@@ -704,7 +704,7 @@ private enum HistoryMapImageRenderer {
                     ? UIColor.systemOrange.withAlphaComponent(0.25)
                     : display == .fog
                         ? UIColor(red: 0.96, green: 1.0, blue: 0.58, alpha: 1)
-                    : transportColor(for: track.transportMode)
+                    : UIColor(MovesPalette.transport(track.transportMode))
                 if display == .fog {
                     cgContext.setStrokeColor(UIColor.white.withAlphaComponent(0.62).cgColor)
                     cgContext.setLineWidth(10)
@@ -725,7 +725,7 @@ private enum HistoryMapImageRenderer {
                     let point = frame.point(for: coordinate)
                     let radius: CGFloat = display == .fog ? 6 : 7
                     cgContext.setFillColor(
-                        (display == .fog ? UIColor.systemYellow : UIColor.systemTeal).cgColor
+                        (display == .fog ? UIColor.systemYellow : UIColor(MovesPalette.transport(.plane))).cgColor
                     )
                     cgContext.fillEllipse(in: CGRect(
                         x: point.x - radius,
@@ -787,19 +787,6 @@ private enum HistoryMapImageRenderer {
                 .foregroundColor: UIColor.white
             ]
             ("Moves · " + title).draw(in: labelRect.insetBy(dx: 18, dy: 12), withAttributes: attributes)
-        }
-    }
-
-    private static func transportColor(for mode: TransportMode) -> UIColor {
-        switch mode {
-        case .plane: .systemIndigo
-        case .train: .systemPurple
-        case .boat, .swimming: .systemBlue
-        case .walking, .running: .systemGreen
-        case .cycling: .systemMint
-        case .automotive: .systemOrange
-        case .motorcycle: .systemOrange
-        case .stationary, .unknown: .systemTeal
         }
     }
 }

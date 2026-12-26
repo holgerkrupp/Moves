@@ -2622,7 +2622,7 @@ private struct MacDayMap: View {
                 return MacNativeMap.Route(
                     id: move.id,
                     coordinates: route,
-                    color: routeNSColor(move.transportMode),
+                    color: NSColor(MovesPalette.transport(move.transportMode)),
                     lineWidth: routeLineWidth,
                     isDashed: false
                 )
@@ -2634,7 +2634,7 @@ private struct MacDayMap: View {
                 return MacNativeMap.Route(
                     id: move.id,
                     coordinates: [start, end],
-                    color: routeNSColor(move.transportMode),
+                    color: NSColor(MovesPalette.transport(move.transportMode)),
                     lineWidth: max(2, routeLineWidth - 1),
                     isDashed: true
                 )
@@ -3404,18 +3404,6 @@ private enum MacTimelineExporter {
 
     private static func coordinateString(_ value: Double) -> String {
         String(format: "%.6f", value)
-    }
-}
-
-private func routeNSColor(_ mode: TransportMode) -> NSColor {
-    switch mode {
-    case .walking, .running: .systemGreen
-    case .cycling: .systemOrange
-    case .train: .systemPurple
-    case .plane: .systemPink
-    case .boat: .systemTeal
-    case .stationary: .systemGray
-    default: .systemBlue
     }
 }
 

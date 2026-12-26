@@ -315,10 +315,10 @@ final class TimelineRowPresentationTests: XCTestCase {
 
         let startPlaceSnapshot = TimelinePlaceSnapshot(startPlace)
         let entries: [(TimelineEntry, TimelineMoveSourceFlags, TimelineTintKind)] = [
-            (.move(moveSnapshot(normalMove)), [], .move),
-            (.move(moveSnapshot(routeMove, samples: [routeSample], tracked: true)), [.routeTracking], .routeTracking),
-            (.move(moveSnapshot(healthMove, samples: [healthSample], health: true, tracked: true)), [.routeTracking, .healthWorkout], .healthRoute),
-            (.move(moveSnapshot(importedMove, samples: [importedSample], imported: true)), [.imported, .routeTracking], .routeTracking),
+            (.move(moveSnapshot(normalMove)), [], .move(.walking)),
+            (.move(moveSnapshot(routeMove, samples: [routeSample], tracked: true)), [.routeTracking], .move(.automotive)),
+            (.move(moveSnapshot(healthMove, samples: [healthSample], health: true, tracked: true)), [.routeTracking, .healthWorkout], .move(.cycling)),
+            (.move(moveSnapshot(importedMove, samples: [importedSample], imported: true)), [.imported, .routeTracking], .move(.train)),
             (.place(startPlaceSnapshot), [], .place),
             (.start(place: startPlaceSnapshot, timestamp: start.addingTimeInterval(-1)), [], .start)
         ]
@@ -357,6 +357,38 @@ final class TimelineRowPresentationTests: XCTestCase {
         XCTAssertEqual(samplePresentation.titleText, "Current place")
         XCTAssertEqual(samplePresentation.subtitleText, TimelineEntryPresentationValues(entry: sampleEntry).subtitleText)
         XCTAssertEqual(samplePresentation.tertiaryText, "3 location samples captured")
+    }
+
+    func testMoveColorAlwaysFollowsTransportMode() {
+        let start = Date(timeIntervalSince1970: 1_790_280_000)
+        let sourceCases: [TimelineMoveSourceFlags] = [[], [.routeTracking], [.healthWorkout], [.routeTracking, .healthWorkout]]
+        for mode in TransportMode.allCases {
+            let move = MoveSegment(
+                dedupeKey: mode.rawValue,
+                startDate: start,
+                endDate: start.addingTimeInterval(600),
+                transportMode: mode,
+                distanceMeters: 700,
+                stepCount: nil
+            )
+            for sources in sourceCases {
+                let tracked = sources.contains(.routeTracking)
+                let health = sources.contains(.healthWorkout)
+                let entry = TimelineEntry.move(TimelineMoveSnapshot(
+                    move, startPlace: nil, endPlace: nil, samples: [],
+                    usesImportedRoute: false, usesHealthWorkoutRoute: health, usesRouteTracking: tracked
+                ))
+                let route = RenderedRoute(
+                    id: mode.rawValue, coordinates: [], usesHighAccuracyRouteTracking: tracked,
+                    usesHealthWorkoutRoute: health, transportMode: mode
+                )
+                let expected = MovesPalette.transport(mode)
+                XCTAssertEqual(
+                    TimelineRowPresentation(entry: entry, moveSources: sources).iconTint, expected, mode.rawValue
+                )
+                XCTAssertEqual(route.tint, expected, mode.rawValue)
+            }
+        }
     }
 
     func testRawFixTimelineRowShowsSourceAccuracyCoordinatesAndMapSelection() {

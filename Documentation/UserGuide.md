@@ -33,7 +33,9 @@ and source locations rather than duplicating the guide text.
   guidance accurate: iPhone records location; macOS provides browsing and data
   workflows, not native location recording.
 - Preserve the transport-mode rules and palette-derived colors in Move Mapping.
-  Do not create a second static mapping/color table.
+  Do not create a second static mapping/color table. A move has its transport
+  mode's color in every list, map, widget, and shared image, however it was
+  recorded; only a live recording uses the route-tracking color.
 - Distinguish recorded GPS, imported geometry, map-matched display routes, and
   inferred flight connectors. An inferred connector is never recorded GPS.
 - Keep help bundled and text-only unless an accessible, privacy-safe static

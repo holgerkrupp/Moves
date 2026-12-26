@@ -27,6 +27,8 @@ struct TimelineWidgetRouteSegment: Codable, Hashable {
     let points: [TimelineWidgetRoutePoint]
     let shadow: [TimelineWidgetRoutePoint]
     let isPlane: Bool
+    /// Missing in snapshots saved before the map used transport mode colors.
+    let colorAssetName: String?
 }
 
 struct TimelineWidgetSnapshot: Codable, Hashable {

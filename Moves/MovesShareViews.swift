@@ -1689,7 +1689,7 @@ private enum MovesShareMapRenderer {
 
             if track.shadowCoordinates.count > 1 {
                 context.addPath(frame.path(for: track.shadowCoordinates))
-                context.setStrokeColor(trackColor(for: track.transportMode).withAlphaComponent(0.32).cgColor)
+                context.setStrokeColor(UIColor(MovesPalette.transport(track.transportMode)).withAlphaComponent(0.32).cgColor)
                 context.setLineWidth(4)
                 context.strokePath()
             }
@@ -1700,7 +1700,7 @@ private enum MovesShareMapRenderer {
             context.strokePath()
 
             context.addPath(path)
-            context.setStrokeColor(trackColor(for: track.transportMode).cgColor)
+            context.setStrokeColor(UIColor(MovesPalette.transport(track.transportMode)).cgColor)
             context.setLineWidth(7)
             context.strokePath()
         }
@@ -1720,7 +1720,7 @@ private enum MovesShareMapRenderer {
 
             if track.shadowCoordinates.count > 1 {
                 context.addPath(frame.path(for: track.shadowCoordinates))
-                context.setStrokeColor(trackColor(for: track.transportMode).withAlphaComponent(0.32).cgColor)
+                context.setStrokeColor(UIColor(MovesPalette.transport(track.transportMode)).withAlphaComponent(0.32).cgColor)
                 context.setLineWidth(2.5)
                 context.strokePath()
             }
@@ -1731,7 +1731,7 @@ private enum MovesShareMapRenderer {
             context.strokePath()
 
             context.addPath(path)
-            context.setStrokeColor(trackColor(for: track.transportMode).cgColor)
+            context.setStrokeColor(UIColor(MovesPalette.transport(track.transportMode)).cgColor)
             context.setLineWidth(3.5)
             context.strokePath()
         }
@@ -1817,21 +1817,6 @@ private enum MovesShareMapRenderer {
             at: CGPoint(x: labelRect.minX + 10, y: labelRect.minY + 6),
             withAttributes: attributes
         )
-    }
-
-    private static func trackColor(for mode: TransportMode) -> UIColor {
-        switch mode {
-        case .stationary, .unknown: return .systemGray
-        case .walking: return .systemGreen
-        case .running: return .systemOrange
-        case .swimming: return .systemCyan
-        case .cycling: return .systemTeal
-        case .automotive: return .systemBlue
-        case .motorcycle: return .systemBlue
-        case .train: return .systemPurple
-        case .plane: return .systemIndigo
-        case .boat: return .systemMint
-        }
     }
 }
 

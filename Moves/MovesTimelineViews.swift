@@ -4543,17 +4543,15 @@ private struct DayElevationProfileView: View {
 
 enum TimelineTintKind: Equatable, Sendable {
     case place
-    case move
+    case move(TransportMode)
     case routeTracking
-    case healthRoute
     case start
 
     var color: Color {
         switch self {
         case .place: return MovesPalette.place
-        case .move: return MovesPalette.move
+        case .move(let mode): return MovesPalette.transport(mode)
         case .routeTracking: return MovesPalette.routeTracking
-        case .healthRoute: return MovesPalette.healthRoute
         case .start: return MovesPalette.start
         }
     }
@@ -4634,13 +4632,7 @@ struct TimelineRowPresentation: Identifiable, Equatable, Sendable {
             tertiaryText = tertiaryDetails.isEmpty ? nil : tertiaryDetails.joined(separator: "   ")
             iconName = segment.transportMode.symbolName
             showsHealthSourceBadge = moveSources.contains(.healthWorkout)
-            if moveSources.contains(.healthWorkout) {
-                iconTintKind = .healthRoute
-            } else if moveSources.contains(.routeTracking) {
-                iconTintKind = .routeTracking
-            } else {
-                iconTintKind = .move
-            }
+            iconTintKind = .move(segment.transportMode)
 
         case .liveRoute(let snapshot):
             clockText = timeString(from: snapshot.latestDate)
@@ -4743,7 +4735,6 @@ enum TimelineRowTimeZones {
         self.rows(for: rows.map { row in
             var sources: TimelineMoveSourceFlags = []
             if row.presentation.showsHealthSourceBadge { sources.insert(.healthWorkout) }
-            if row.presentation.iconTintKind == .routeTracking { sources.insert(.routeTracking) }
             return (row.entry, sources)
         }, device: device, fixed: fixed)
     }
@@ -4898,8 +4889,7 @@ enum TimelineEntry: Identifiable, Sendable {
         case .place:
             return MovesPalette.place
         case .move(let segment):
-            if segment.usesHealthWorkoutRoute { return MovesPalette.healthRoute }
-            return segment.usesRouteTracking ? MovesPalette.routeTracking : MovesPalette.move
+            return MovesPalette.transport(segment.transportMode)
         case .liveRoute:
             return MovesPalette.routeTracking
         case .start:

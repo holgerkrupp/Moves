@@ -468,9 +468,9 @@ enum MovesWidgetMapRenderer {
 
         guard let snapshot = try? await MKMapSnapshotter(options: options).start() else { return nil }
 
-        let routeColor = whiteRoute
-            ? UIColor.white
-            : (UIColor(named: "MovesRouteTracking") ?? .systemBlue)
+        func routeColor(for segment: TimelineWidgetRouteSegment) -> UIColor {
+            whiteRoute ? .white : UIColor(named: segment.colorAssetName ?? "MovesMove") ?? .systemBlue
+        }
 
         let image = UIGraphicsImageRenderer(size: snapshot.image.size).image { _ in
             snapshot.image.draw(at: .zero)
@@ -497,6 +497,7 @@ enum MovesWidgetMapRenderer {
             }
 
             for segment in segments {
+                let routeColor = routeColor(for: segment)
                 // Flights known only by their ends: faint straight line under the arc.
                 stroke(segment.shadow, width: 2.5, color: routeColor.withAlphaComponent(0.32))
                 stroke(segment.points, width: segment.isPlane ? 6.5 : 6, color: UIColor.black.withAlphaComponent(0.35))

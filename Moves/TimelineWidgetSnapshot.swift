@@ -48,6 +48,7 @@ struct TimelineWidgetRouteSegment: Codable, Hashable {
     let points: [TimelineWidgetRoutePoint]
     let shadow: [TimelineWidgetRoutePoint]
     let isPlane: Bool
+    let colorAssetName: String
 }
 
 struct TimelineWidgetSnapshot: Codable, Hashable {
@@ -253,7 +254,8 @@ extension TimelineWidgetSnapshot {
                     points: PlaneRouteGeometry.arcCoordinates(from: coordinates)
                         .map(TimelineWidgetRoutePoint.init),
                     shadow: crosses ? [] : [start, end].map(TimelineWidgetRoutePoint.init),
-                    isPlane: true
+                    isPlane: true,
+                    colorAssetName: MovesPalette.transportColorAssetName(for: mode)
                 )
             }
 
@@ -268,7 +270,8 @@ extension TimelineWidgetSnapshot {
             return TimelineWidgetRouteSegment(
                 points: sampled.map(TimelineWidgetRoutePoint.init),
                 shadow: [],
-                isPlane: mode == .plane
+                isPlane: mode == .plane,
+                colorAssetName: MovesPalette.transportColorAssetName(for: mode)
             )
         }
     }

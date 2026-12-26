@@ -65,6 +65,7 @@ enum MovesPalette {
     static let healthRoute = Color(nsColor: .systemPink)
     #endif
 
+    /// The one color for a move, on every map and list, however it was recorded.
     static func transport(_ mode: TransportMode) -> Color {
         Color(transportColorAssetName(for: mode))
     }
@@ -89,24 +90,6 @@ enum MovesPalette {
             return "MovesTransportBoat"
         case .stationary, .unknown:
             return "MovesMove"
-        }
-    }
-
-    static func moveDetailRoute(for mode: TransportMode) -> Color {
-        switch mode {
-        case .stationary, .unknown:
-            return move
-        case .walking, .running, .swimming, .cycling, .automotive, .motorcycle, .train, .plane, .boat:
-            return transport(mode)
-        }
-    }
-
-    static func historyMapRoute(for mode: TransportMode) -> Color {
-        switch mode {
-        case .swimming, .train, .plane, .boat:
-            return transport(mode)
-        case .stationary, .walking, .running, .cycling, .automotive, .motorcycle, .unknown:
-            return move
         }
     }
 }
@@ -291,14 +274,7 @@ struct RenderedRoute: Identifiable, Sendable {
     }
 
     var tint: Color {
-        if usesHealthWorkoutRoute {
-            return MovesPalette.healthRoute
-        }
-
-        if usesHighAccuracyRouteTracking {
-            return MovesPalette.routeTracking
-        }
-        return MovesPalette.moveDetailRoute(for: transportMode)
+        MovesPalette.transport(transportMode)
     }
 
     var shadowTint: Color {
@@ -1299,14 +1275,6 @@ extension MoveSegment {
         guard var metadata = flightMetadata, metadata.trackSourceIdentifier != nil else { return }
         metadata.trackSourceIdentifier = nil
         flightMetadata = metadata
-    }
-
-    var routeDisplayTint: Color {
-        if usesHealthWorkoutRoute {
-            return MovesPalette.healthRoute
-        }
-
-        return usesHighAccuracyRouteTracking ? MovesPalette.routeTracking : MovesPalette.move
     }
 }
 
