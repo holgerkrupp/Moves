@@ -3706,7 +3706,8 @@ struct DayMapStrip: View {
                     .accessibilityHidden(true)
             } else if fillsAvailableSpace || accessibilityPrefersLiveMap || liveRouteSnapshot != nil,
                       !isShowingFullScreenMap,
-                      presentationCache.routeRefreshKey != "initial" || hasFramedData {
+                      hasFramedData {
+                // Without coordinates the camera still holds the fallback region.
                 mapView
             }
         }
@@ -3924,7 +3925,7 @@ struct DayMapStrip: View {
         guard (!fillsAvailableSpace || usesHeroStyle), !isShowingFullScreenMap, !isTimelineScrollActive,
               !accessibilityPrefersLiveMap,
               liveRouteSnapshot == nil, size.width > 1, size.height > 1,
-              presentationCache.routeRefreshKey != "initial" else { return }
+              hasFramedData else { return }
         let dayKey = dayTimeline.dayKey
         let rawFixes = routeDisplayMode == .rawOSLocationFixes ? presentationCache.rawLocationFixes : []
         let state = MovesStartupInstrumentation.signposter.beginInterval("collapsedMapSnapshotGeneration")
@@ -4165,9 +4166,13 @@ struct DayMapStrip: View {
     }
 
     private func fitInitialDataIfNeeded() {
-        guard !hasFramedData, !camera.positionedByUser, selection == nil else { return }
+        guard !hasFramedData, !camera.positionedByUser else { return }
         if presentationCache.hasCoordinates(in: routeDisplayMode) || liveRouteSnapshot?.coordinates.isEmpty == false {
+            // A selected entry may have no coordinates, so frame the day and keep
+            // the selection waiting for fuller data.
+            let pendingSelection = pendingCameraSelection
             recenterMap()
+            pendingCameraSelection = pendingSelection
         }
     }
 
