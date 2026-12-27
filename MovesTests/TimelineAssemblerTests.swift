@@ -2031,6 +2031,27 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(row.titleText, "Walking, location unknown")
     }
 
+    func testOnlyStraightLinesBetweenRecordedPointsAreDashed() {
+        func point(_ north: Double, _ east: Double = 0) -> CLLocationCoordinate2D {
+            CLLocationCoordinate2D(latitude: 52 + north / 111_320, longitude: 13 + east / 68_500)
+        }
+        let recorded = [point(0), point(1_000), point(2_000), point(2_100)]
+        // The first kilometre follows a street, the second is unknown, the last 100 m are short.
+        let route = [point(0), point(500, 300), point(1_000), point(2_000), point(2_100)]
+        let hops = EstimatedRouteSections.hops(in: route, recorded: recorded)
+        XCTAssertEqual(hops, [2])
+
+        let drawn = RenderedRoute(id: "a", coordinates: route, usesHighAccuracyRouteTracking: false,
+                                  usesHealthWorkoutRoute: false, transportMode: .walking, estimatedHops: hops)
+        XCTAssertEqual(drawn.coordinateSegments.map(\.count), [3, 2])
+        XCTAssertEqual(drawn.estimatedCoordinateSegments.map(\.count), [2])
+        XCTAssertTrue(EstimatedRouteSections.hops(in: route, recorded: []).isEmpty, "Imported routes are given")
+
+        let flight = RenderedRoute(id: "b", coordinates: route, usesHighAccuracyRouteTracking: true,
+                                   usesHealthWorkoutRoute: false, transportMode: .plane, estimatedHops: hops)
+        XCTAssertTrue(flight.estimatedCoordinateSegments.isEmpty)
+    }
+
     func testSparseFlightIsDrawnAsArcOverItsShadow() {
         let route = RenderedRoute(
             id: "sparse-flight",

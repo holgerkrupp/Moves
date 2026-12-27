@@ -604,6 +604,16 @@
         }
       }
     },
+    "A solid line follows recorded positions or matched streets, paths and tracks. A dashed line joins two recorded positions where the way between them is unknown." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine durchgezogene Linie folgt aufgezeichneten Positionen oder zugeordneten Straßen, Wegen und Gleisen. Eine gestrichelte Linie verbindet zwei aufgezeichnete Positionen, zwischen denen der Weg unbekannt ist."
+          }
+        }
+      }
+    },
     "A straight connector can be inferred display geometry, particularly for flights or when detailed route points are unavailable." : {
       "localizations" : {
         "de" : {

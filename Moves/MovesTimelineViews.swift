@@ -2492,6 +2492,7 @@ private struct LastKnownMapPresentation: Codable {
         let usesHighAccuracyRouteTracking: Bool
         let usesHealthWorkoutRoute: Bool
         let transportModeRawValue: String
+        var estimatedHops: [Int]? = nil
     }
 
     struct Marker: Codable {
@@ -2526,7 +2527,8 @@ private extension LastKnownMapPresentation {
         var remainingRoutePoints = 8_000
         routes = cache.routes.compactMap { route in
             guard remainingRoutePoints > 1 else { return nil }
-            let coordinates = Self.compact(route.coordinates, maximumCount: min(120, remainingRoutePoints))
+            let kept = Self.compactIndices(route, maximumCount: min(120, remainingRoutePoints))
+            let coordinates = kept.map { route.coordinates[$0] }
             guard coordinates.count > 1 else { return nil }
             remainingRoutePoints -= coordinates.count
             return Route(
@@ -2534,7 +2536,8 @@ private extension LastKnownMapPresentation {
                 coordinates: coordinates.map(RouteCoordinateStoragePoint.init),
                 usesHighAccuracyRouteTracking: route.usesHighAccuracyRouteTracking,
                 usesHealthWorkoutRoute: route.usesHealthWorkoutRoute,
-                transportModeRawValue: route.transportMode.rawValue
+                transportModeRawValue: route.transportMode.rawValue,
+                estimatedHops: route.estimatedHops.compactMap { kept.firstIndex(of: $0) }
             )
         }
         // Raw mode is bounded as well; it is a preview, not a second copy of history.
@@ -2554,13 +2557,13 @@ private extension LastKnownMapPresentation {
         latestSampleKey = cache.latestSampleKey
     }
 
-    private static func compact(
-        _ coordinates: [CLLocationCoordinate2D],
-        maximumCount: Int
-    ) -> [CLLocationCoordinate2D] {
-        guard coordinates.count > maximumCount, maximumCount > 1 else { return coordinates }
-        let step = Double(coordinates.count - 1) / Double(maximumCount - 1)
-        return (0..<maximumCount).map { coordinates[Int((Double($0) * step).rounded())] }
+    /// Evenly spaced points, and both ends of every dashed part.
+    private static func compactIndices(_ route: RenderedRoute, maximumCount: Int) -> [Int] {
+        let count = route.coordinates.count
+        guard count > maximumCount, maximumCount > 1 else { return Array(0..<count) }
+        let step = Double(count - 1) / Double(maximumCount - 1)
+        let even = (0..<maximumCount).map { Int((Double($0) * step).rounded()) }
+        return Set(even + route.estimatedHops.flatMap { [$0, $0 + 1] }).sorted()
     }
 }
 
@@ -2781,7 +2784,8 @@ private actor TimelinePresentationDiskIO {
                     coordinates: $0.coordinates.map(\.coordinate),
                     usesHighAccuracyRouteTracking: $0.usesHighAccuracyRouteTracking,
                     usesHealthWorkoutRoute: $0.usesHealthWorkoutRoute,
-                    transportMode: TransportMode(rawValue: $0.transportModeRawValue) ?? .unknown
+                    transportMode: TransportMode(rawValue: $0.transportModeRawValue) ?? .unknown,
+                    estimatedHops: $0.estimatedHops ?? []
                 )
             },
             rawLocationFixes: archive.rawLocationFixes.map {
@@ -3825,6 +3829,14 @@ struct DayMapStrip: View {
                     )
             }
 
+            ForEach(route.estimatedCoordinateSegments.enumerated(), id: \.offset) { _, coordinates in
+                MapPolyline(coordinates: coordinates)
+                    .stroke(
+                        route.tint.opacity(dimsForOtherSelection ? 0.28 : 0.95),
+                        style: .mapRoute(isSelected ? route.lineWidth + 4 : route.lineWidth, dash: StrokeStyle.estimatedDash)
+                    )
+            }
+
             ForEach(route.inferredCoordinateSegments.enumerated(), id: \.offset) { _, coordinates in
                 MapPolyline(coordinates: coordinates)
                     .stroke(
@@ -4035,13 +4047,16 @@ struct DayMapStrip: View {
                     color: UIColor(route.shadowTint).withAlphaComponent(dimsForOtherSelection ? 0.2 : 1),
                     lineWidth: isSelected ? route.shadowLineWidth + 4 : route.shadowLineWidth
                 )
-                for segment in route.coordinateSegments {
-                    strokeRoute(
-                        segment,
-                        in: snapshot,
-                        color: UIColor(route.tint).withAlphaComponent(dimsForOtherSelection ? 0.28 : 0.95),
-                        lineWidth: isSelected ? route.lineWidth + 4 : route.lineWidth
-                    )
+                for (segments, dash) in [(route.coordinateSegments, []), (route.estimatedCoordinateSegments, StrokeStyle.estimatedDash)] {
+                    for segment in segments {
+                        strokeRoute(
+                            segment,
+                            in: snapshot,
+                            color: UIColor(route.tint).withAlphaComponent(dimsForOtherSelection ? 0.28 : 0.95),
+                            lineWidth: isSelected ? route.lineWidth + 4 : route.lineWidth,
+                            dash: dash
+                        )
+                    }
                 }
             }
 
@@ -4089,7 +4104,8 @@ struct DayMapStrip: View {
         _ coordinates: [CLLocationCoordinate2D],
         in snapshot: MKMapSnapshotter.Snapshot,
         color: UIColor,
-        lineWidth: CGFloat
+        lineWidth: CGFloat,
+        dash: [CGFloat] = []
     ) {
         guard coordinates.count > 1 else { return }
 
@@ -4097,6 +4113,7 @@ struct DayMapStrip: View {
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
         path.lineWidth = lineWidth
+        if !dash.isEmpty { path.setLineDash(dash, count: dash.count, phase: 0) }
 
         for (index, coordinate) in coordinates.enumerated() {
             let point = snapshot.point(for: coordinate)
@@ -4269,12 +4286,17 @@ struct DayMapStrip: View {
             .sorted(by: { $0.timelineStartDate < $1.timelineStartDate })
             .map { move in
                 let sources = source.sourcesByMoveID[move.id] ?? []
+                let coordinates = move.displayedRouteCoordinates.map(\.coordinate)
+                let isGiven = move.manualRouteCoordinates != nil || sources.contains(.imported) || sources.contains(.healthWorkout)
                 return RenderedRoute(
                     id: move.id.uuidString,
-                    coordinates: move.displayedRouteCoordinates.map(\.coordinate),
+                    coordinates: coordinates,
                     usesHighAccuracyRouteTracking: sources.contains(.routeTracking),
                     usesHealthWorkoutRoute: sources.contains(.healthWorkout),
-                    transportMode: move.transportMode
+                    transportMode: move.transportMode,
+                    estimatedHops: isGiven ? [] : EstimatedRouteSections.hops(
+                        in: coordinates, recorded: move.rawRouteCoordinates.map(\.coordinate)
+                    )
                 )
             }
     }

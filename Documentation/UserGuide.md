@@ -194,6 +194,11 @@ of the trip. Where Real Route Tracking recorded the trip, that shape stays; only
 stretches without a recorded position follow the directions.
 The added points are for display and never become recorded GPS.
 
+A solid line follows recorded positions or matched streets, paths and tracks. A
+dashed line joins two recorded positions at least 250 m apart where the way
+between them is unknown. Flights, imported tracks, Health workout routes and
+routes you drew yourself are not dashed.
+
 ## Motion history
 
 iOS keeps motion activity for about seven days. Moves keeps a compact copy of

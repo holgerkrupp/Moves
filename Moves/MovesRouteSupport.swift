@@ -95,6 +95,9 @@ enum MovesPalette {
 }
 
 extension StrokeStyle {
+    /// For parts of a route whose course is unknown.
+    static let estimatedDash: [CGFloat] = [5, 10]
+
     /// Map lines need round joins. The default mitred ones grow long spikes where
     /// a route turns back within a few points of screen space.
     static func mapRoute(_ width: CGFloat, dash: [CGFloat] = []) -> StrokeStyle {
@@ -221,6 +224,29 @@ struct LiveRouteTrackingSnapshot: Sendable {
     }
 }
 
+/// Finds the parts of a drawn route that are only a straight line between two recorded points.
+enum EstimatedRouteSections {
+    static let minimumLength: CLLocationDistance = 250
+
+    /// Index of the first point of each estimated hop. A section that follows the map has points
+    /// of its own between the recorded ones, so its hops do not qualify.
+    static func hops(
+        in route: [CLLocationCoordinate2D], recorded: [CLLocationCoordinate2D]
+    ) -> [Int] {
+        guard route.count > 1, recorded.count > 1 else { return [] }
+        func isRecorded(_ coordinate: CLLocationCoordinate2D) -> Bool {
+            recorded.contains {
+                abs($0.latitude - coordinate.latitude) < 0.0002
+                    && RouteCoordinateOps.distanceMeters(from: $0, to: coordinate) <= 10
+            }
+        }
+        return (0..<(route.count - 1)).filter {
+            RouteCoordinateOps.distanceMeters(from: route[$0], to: route[$0 + 1]) >= minimumLength
+                && isRecorded(route[$0]) && isRecorded(route[$0 + 1])
+        }
+    }
+}
+
 struct RenderedRoute: Identifiable, Sendable {
     let id: String
     let coordinates: [CLLocationCoordinate2D]
@@ -229,13 +255,18 @@ struct RenderedRoute: Identifiable, Sendable {
     let transportMode: TransportMode
     let coordinateSegments: [[CLLocationCoordinate2D]]
     let inferredCoordinateSegments: [[CLLocationCoordinate2D]]
+    /// Straight lines across parts without a recorded or matched course, drawn dashed.
+    let estimatedCoordinateSegments: [[CLLocationCoordinate2D]]
+    /// Indices into `coordinates`, see `EstimatedRouteSections`.
+    let estimatedHops: [Int]
 
     init(
         id: String,
         coordinates: [CLLocationCoordinate2D],
         usesHighAccuracyRouteTracking: Bool,
         usesHealthWorkoutRoute: Bool,
-        transportMode: TransportMode
+        transportMode: TransportMode,
+        estimatedHops: [Int] = []
     ) {
         self.id = id
         var valid = RouteCoordinateOps.validCoordinates(coordinates)
@@ -248,7 +279,18 @@ struct RenderedRoute: Identifiable, Sendable {
         self.usesHighAccuracyRouteTracking = usesHighAccuracyRouteTracking
         self.usesHealthWorkoutRoute = usesHealthWorkoutRoute
         self.transportMode = transportMode
-        coordinateSegments = RouteCoordinateOps.mapPolylineSegments(valid)
+        // Flights have their own arc and shadow.
+        let hops = transportMode == .plane || valid.count != coordinates.count
+            ? [] : estimatedHops.filter { valid.indices.contains($0) && valid.indices.contains($0 + 1) }.sorted()
+        self.estimatedHops = hops
+        estimatedCoordinateSegments = hops.flatMap { RouteCoordinateOps.mapPolylineSegments(Array(valid[$0...($0 + 1)])) }
+        var start = 0
+        var solid: [[CLLocationCoordinate2D]] = []
+        for hop in hops + [valid.count - 1] {
+            if hop > start { solid += RouteCoordinateOps.mapPolylineSegments(Array(valid[start...hop])) }
+            start = hop + 1
+        }
+        coordinateSegments = solid
 
         // Plane connectors are presentation-only, never stored as sample points.
         if transportMode == .plane, let start = valid.first, let end = valid.last {

@@ -490,6 +490,8 @@ struct MoveMapDetailView: View {
     @State private var isShowingFlightMerge = false
     @State private var isShowingFlightPath = false
     @State private var hasFlightPathKey = false
+    /// Empty for imported and Health routes, whose shape is given.
+    @State private var recordedRouteCoordinates: [CLLocationCoordinate2D]
 
     private var activeRenderedRoute: RenderedRoute {
         RenderedRoute(
@@ -497,7 +499,9 @@ struct MoveMapDetailView: View {
             coordinates: routeCoordinates,
             usesHighAccuracyRouteTracking: segment.usesHighAccuracyRouteTracking,
             usesHealthWorkoutRoute: segment.usesHealthWorkoutRoute,
-            transportMode: segment.transportMode
+            transportMode: segment.transportMode,
+            estimatedHops: segment.manualRouteCoordinates == nil
+                ? EstimatedRouteSections.hops(in: routeCoordinates, recorded: recordedRouteCoordinates) : []
         )
     }
 
@@ -535,6 +539,9 @@ struct MoveMapDetailView: View {
         _nearbyKnownLocations = State(initialValue: nearby)
         _camera = State(initialValue: shown.isEmpty ? .automatic : .region(MapRegionFactory.region(for: shown)))
         _routeCoordinates = State(initialValue: initialRoute)
+        _recordedRouteCoordinates = State(
+            initialValue: segment.usesImportedRoute || segment.usesHealthWorkoutRoute ? [] : all
+        )
         _moveGPXShareFile = State(
             initialValue: Self.makeGPXShareFile(for: segment, coordinates: initialRoute)
         )
@@ -741,6 +748,14 @@ struct MoveMapDetailView: View {
                         ForEach(Array(activeRenderedRoute.coordinateSegments.enumerated()), id: \.offset) { _, coordinates in
                             MapPolyline(coordinates: coordinates)
                                 .stroke(activeRenderedRoute.tint, style: .mapRoute(activeRenderedRoute.lineWidth))
+                        }
+
+                        ForEach(Array(activeRenderedRoute.estimatedCoordinateSegments.enumerated()), id: \.offset) { _, coordinates in
+                            MapPolyline(coordinates: coordinates)
+                                .stroke(
+                                    activeRenderedRoute.tint,
+                                    style: .mapRoute(activeRenderedRoute.lineWidth, dash: StrokeStyle.estimatedDash)
+                                )
                         }
 
                         ForEach(Array(activeRenderedRoute.inferredCoordinateSegments.enumerated()), id: \.offset) { _, coordinates in

@@ -183,6 +183,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 ]),
                 .init("Move Mapping", paragraphs: [
                     "The transport mode controls whether Moves asks MapKit for matching directions and which route color appears. The mode rules and map colors below are generated from the app’s transport modes and palette.",
+                    "A solid line follows recorded positions or matched streets, paths and tracks. A dashed line joins two recorded positions where the way between them is unknown.",
                     "A route that cannot be matched keeps its recorded coordinates when available. Network or routing failures do not prove that no terrestrial route exists.",
                     "Reconstruct from Recorded Fixes can compare accurate observations with OpenStreetMap railway tracks. It loads map areas via Overpass only during confirmed reconstruction; background capture uses cached data without requesting more areas. Coarse or few fixes and unavailable services can leave the mode provisional.",
                     "Railway evidence: © OpenStreetMap contributors, available under the Open Database License (ODbL). https://www.openstreetmap.org/copyright. Area requests disclose the queried region to overpass-api.de; for a long trip these are small areas that roughly show its course. Timestamps and device identifiers are not sent."
