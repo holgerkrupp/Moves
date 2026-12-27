@@ -561,7 +561,8 @@ final class TimelineAssemblerTests: XCTestCase {
             departureDate: .distantFuture
         ))
         try await waitUntil("the automatically recognized move is saved") {
-            try ModelContext(container).fetchCount(FetchDescriptor<MoveSegment>()) == 1
+            // The arrival fix is handled first, the visit that names the place right after it.
+            try ModelContext(container).fetch(FetchDescriptor<MoveSegment>()).first?.endPlace != nil
         }
 
         let context = ModelContext(container)
