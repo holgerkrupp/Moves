@@ -1479,12 +1479,6 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .hoverEffect(.highlight)
                     .accessibilityHint("Opens the date picker")
-                    if selectedDay.dayKey != todayKey {
-                        Button("Today") { openCurrentDay() }
-                            .font(.subheadline)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 44)
-                    }
                 }
             }
             .frame(maxWidth: .infinity)
