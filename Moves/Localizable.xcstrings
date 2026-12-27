@@ -9746,6 +9746,16 @@
     "Visits and moves appear here as they are recorded or imported." : {
 
     },
+    "Walks, runs and rides of about 200 m or more that motion history shows but no location fix recorded appear as “location unknown”. About an hour after they end, Moves saves them with the timeline, so they stay when iOS drops its motion history after about seven days. Then you can open, edit and delete them. A recorded trip at the same time replaces them." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wege, Läufe und Fahrten ab etwa 200 m, die der Bewegungsverlauf zeigt, für die aber keine Position aufgezeichnet wurde, erscheinen als „Ort unbekannt“. Etwa eine Stunde nach ihrem Ende speichert Moves sie in der Timeline, sodass sie erhalten bleiben, wenn iOS den Bewegungsverlauf nach etwa sieben Tagen verwirft. Danach kannst du sie öffnen, bearbeiten und löschen. Eine aufgezeichnete Fahrt zur gleichen Zeit ersetzt sie."
+          }
+        }
+      }
+    },
     "Welcome to Moves" : {
       "localizations" : {
         "de" : {

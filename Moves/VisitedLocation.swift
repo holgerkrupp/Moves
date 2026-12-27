@@ -2435,6 +2435,9 @@ protocol TimelineRepository {
     func samples(from startDate: Date, to endDate: Date) throws -> [LocationSample]
     /// Keeps this installation's new observations and returns all evidence in range.
     func motionEvidence(recording observed: [MotionActivityInterval], from startDate: Date, to endDate: Date) throws -> MotionEvidence
+    /// Saves walks that only motion history knows, and drops saved ones a recorded move explains by now.
+    func updateMotionOnlyWalks(in interval: DateInterval, adding episodes: [MotionOnlyEpisode]) throws
+    func moveIntervals(in interval: DateInterval) throws -> [DateInterval]
     func move(withID moveID: UUID) throws -> MoveSegment?
     func hasAutomaticMoveContaining(
         startPlace: VisitPlace,
@@ -3285,6 +3288,64 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         return MotionEvidence(byDevice: byDevice, localDeviceIdentifier: deviceIdentifier)
     }
 
+    func moveIntervals(in interval: DateInterval) throws -> [DateInterval] {
+        let start = interval.start, end = interval.end
+        return try modelContext.fetch(FetchDescriptor<MoveSegment>(
+            predicate: #Predicate { $0.startDate <= end && $0.endDate >= start }
+        )).map(MotionOnlyWalks.explainedTime)
+    }
+
+    func updateMotionOnlyWalks(in interval: DateInterval, adding episodes: [MotionOnlyEpisode]) throws {
+        var dayKeys = Set(try removeExplainedMotionOnlyWalks(in: interval))
+        for episode in episodes {
+            let dedupeKey = MotionOnlyWalks.dedupeKey(for: episode, device: deviceIdentifier)
+            let dayKey = DayTimeline.makeDayKey(for: episode.start)
+            // A day without any other record, or one that was deleted, does not come back for a walk.
+            guard try findMove(byDedupeKey: dedupeKey) == nil,
+                  let day = try modelContext.fetch(FetchDescriptor<DayTimeline>(
+                      predicate: #Predicate { $0.dayKey == dayKey }
+                  )).first else { continue }
+            let move = MoveSegment(
+                dedupeKey: dedupeKey, startDate: episode.start, endDate: episode.end, transportMode: episode.mode,
+                distanceMeters: episode.distanceMeters ?? 0, stepCount: episode.stepCount
+            )
+            // The temporary row it replaces keeps its identity.
+            move.id = MotionOnlyWalks.identifier(for: episode.start)
+            move.deviceIdentifier = deviceIdentifier
+            move.reconstructionAnchorsData = MoveSegment.motionOnlyReconstructionAnchors
+            modelContext.insert(move)
+            move.dayTimeline = day
+            dayKeys.insert(dayKey)
+        }
+        guard !dayKeys.isEmpty else { return }
+        try modelContext.save()
+        for dayKey in dayKeys { ExplorationIncrementalHooks.enqueueLiveDay(dayKey) }
+        NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil, userInfo: ["dayKeys": dayKeys.sorted()])
+    }
+
+    /// The caller saves. Walks the user edited or commented on stay.
+    private func removeExplainedMotionOnlyWalks(in interval: DateInterval) throws -> [String] {
+        let start = interval.start, end = interval.end
+        let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>(
+            predicate: #Predicate { $0.startDate <= end && $0.endDate >= start }
+        ))
+        let recorded = moves.filter { !$0.isMotionOnlyRoundTrip }
+        return moves.filter(isReplaceableMotionOnlyWalk).compactMap { walk in
+            let time = DateInterval(start: walk.startDate, end: max(walk.endDate, walk.startDate))
+            guard recorded.contains(where: {
+                $0.deviceIdentifier == walk.deviceIdentifier && MotionOnlyWalks.explainedTime(of: $0).intersects(time)
+            }) else { return nil }
+            let dayKey = walk.dayTimeline?.dayKey
+            detachJourneyMove(walk)
+            modelContext.delete(walk)
+            return dayKey
+        }
+    }
+
+    private func isReplaceableMotionOnlyWalk(_ move: MoveSegment) -> Bool {
+        move.dedupeKey.hasPrefix(MotionOnlyWalks.dedupePrefix) && isEligibleForAutomaticContainmentReconciliation(move)
+    }
+
     /// Replay is scoped to a selected day, not a fixed record count. Database
     /// faults are batched so a dense day is never rejected or silently truncated.
     private func journeyRecords<Record: PersistentModel>(_ descriptor: FetchDescriptor<Record>) throws -> [Record] {
@@ -3469,7 +3530,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             ($0.id, Set($0.samples.map(Self.journeySampleKey)))
         })
         let replaceableIDs = Set(replaceable.map(\.id))
-        let protectedMoves = existingMoves.filter { !replaceableIDs.contains($0.id) }
+        let protectedMoves = existingMoves.filter { !replaceableIDs.contains($0.id) && !isReplaceableMotionOnlyWalk($0) }
         var accepted = ordered.filter { window in
             guard let device = window.samples.first?.deviceIdentifier else { return false }
             // An untouched manual/imported/workout route wins over all automatic
@@ -3815,6 +3876,9 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     changedMoves.append(move)
                     hasChanges = true
                 }
+            }
+            if hasChanges, lower < upper {
+                _ = try removeExplainedMotionOnlyWalks(in: DateInterval(start: lower, end: upper))
             }
             // Also repairs duplicates stored before they were recognised.
             for visit in places where !visit.isDeleted {

@@ -1367,12 +1367,43 @@ enum MotionOnlyWalks {
         return episode.end.timeIntervalSince(episode.start) >= minimumDurationWithoutDistance
     }
 
-    /// Time that recorded moves account for, with some slack around each one.
+    static let dedupePrefix = "motion-v1|"
+    /// A walk is saved once it certainly ended and late location fixes had time to arrive.
+    static let settlingTime: TimeInterval = 60 * 60
+    private static let savedThroughKey = "Moves.motionOnlyWalks.savedThrough"
+
+    /// Walks that began before this date were saved. One that is missing now was deleted.
+    static var savedThrough: Date {
+        get { UserDefaults.standard.object(forKey: savedThroughKey) as? Date ?? .distantPast }
+        set { UserDefaults.standard.set(newValue, forKey: savedThroughKey) }
+    }
+
+    static func dedupeKey(for episode: MotionOnlyEpisode, device: String) -> String {
+        "\(dedupePrefix)\(device)|\(Int(episode.start.timeIntervalSince1970))"
+    }
+
+    /// Time that a recorded move accounts for, with some slack around it.
+    private static func explainedTime(from start: Date, to end: Date) -> DateInterval {
+        DateInterval(start: start.addingTimeInterval(-120), end: max(end, start).addingTimeInterval(120))
+    }
+
+    static func explainedTime(of move: MoveSegment) -> DateInterval {
+        explainedTime(from: move.startDate, to: move.endDate)
+    }
+
     private static func explainedTime(of moves: [TimelineMoveSnapshot]) -> [DateInterval] {
-        moves.map {
-            DateInterval(start: $0.startDate.addingTimeInterval(-120),
-                         end: max($0.endDate, $0.startDate).addingTimeInterval(120))
-        }
+        moves.map { explainedTime(from: $0.startDate, to: $0.endDate) }
+    }
+
+    /// Splits what motion history shows into walks to save now and the date from which the
+    /// next pass has to look again.
+    static func settled(
+        _ episodes: [MotionOnlyEpisode], after savedThrough: Date, now: Date
+    ) -> (episodes: [MotionOnlyEpisode], through: Date) {
+        let cutoff = now.addingTimeInterval(-settlingTime)
+        let open = episodes.filter { $0.end > cutoff }.map(\.start).min()
+        return (episodes.filter { $0.start >= savedThrough && $0.end <= cutoff },
+                max(savedThrough, min(cutoff, open ?? cutoff)))
     }
 
     /// Walks from an earlier load that no recorded move has replaced since.
@@ -1397,8 +1428,7 @@ enum MotionOnlyWalks {
                            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
-    /// Motion-only moves for a day, from the motion history iOS still keeps
-    /// (about seven days). Nothing is stored.
+    /// Motion-only moves for a day which are too recent to be saved already.
     @MainActor
     static func moves(for snapshot: TimelineDaySnapshot, dayKey: String) async -> [TimelineMoveSnapshot] {
         #if os(iOS)
@@ -1412,7 +1442,8 @@ enum MotionOnlyWalks {
         guard !Task.isCancelled else { return [] }
         let covered = explainedTime(of: snapshot.moves)
         var result: [TimelineMoveSnapshot] = []
-        for var episode in candidates(from: intervals, excluding: covered) {
+        let savedThrough = savedThrough
+        for var episode in candidates(from: intervals, excluding: covered) where episode.start >= savedThrough {
             guard !Task.isCancelled else { return [] }
             if episode.mode == .walking || episode.mode == .running {
                 let stats = await classifier.pedometerStats(start: episode.start, end: episode.end)

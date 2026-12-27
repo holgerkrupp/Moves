@@ -1975,6 +1975,42 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(MotionOnlyWalks.stillUnexplained(walks, by: [walk(65)]).map(\.id), [walks[0].id])
     }
 
+    func testMotionOnlyWalksAreSavedOnceUntilARecordedMoveExplainsThem() throws {
+        let now = Date(timeIntervalSince1970: 1_800_057_000)
+        func walk(_ hoursAgo: Double) -> MotionOnlyEpisode {
+            let start = now.addingTimeInterval(-hoursAgo * 3_600)
+            return MotionOnlyEpisode(start: start, end: start.addingTimeInterval(600), mode: .walking,
+                                     distanceMeters: 700, stepCount: 900)
+        }
+        // The latest walk may still be growing; the oldest was handled before.
+        let settled = MotionOnlyWalks.settled([walk(30), walk(3), walk(0.5)], after: walk(20).start, now: now)
+        XCTAssertEqual(settled.episodes, [walk(3)])
+        XCTAssertEqual(settled.through, now.addingTimeInterval(-3_600))
+
+        let context = ModelContext(try makeInMemoryContainer())
+        let repository = SwiftDataTimelineRepository(modelContext: context)
+        let interval = DateInterval(start: now.addingTimeInterval(-86_400), end: now)
+        try repository.updateMotionOnlyWalks(in: interval, adding: settled.episodes)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<MoveSegment>()), 0, "No day is created for a walk")
+
+        context.insert(DayTimeline(dayStart: Calendar.current.startOfDay(for: walk(3).start)))
+        try repository.updateMotionOnlyWalks(in: interval, adding: settled.episodes)
+        try repository.updateMotionOnlyWalks(in: interval, adding: settled.episodes)
+        let saved = try XCTUnwrap(context.fetch(FetchDescriptor<MoveSegment>()).first)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
+        XCTAssertEqual(saved.id, MotionOnlyWalks.identifier(for: walk(3).start), "The row keeps its identity")
+        XCTAssertTrue(saved.isMotionOnlyRoundTrip)
+        XCTAssertEqual(saved.stepCount, 900)
+        XCTAssertNotNil(saved.dayTimeline)
+
+        let workout = MoveSegment(dedupeKey: "workout", startDate: walk(3).start.addingTimeInterval(60),
+                                  endDate: walk(3).end, transportMode: .walking, distanceMeters: 650, stepCount: nil)
+        workout.deviceIdentifier = saved.deviceIdentifier
+        context.insert(workout)
+        try repository.updateMotionOnlyWalks(in: interval, adding: [])
+        XCTAssertEqual(try context.fetch(FetchDescriptor<MoveSegment>()).map(\.dedupeKey), ["workout"])
+    }
+
     func testMotionOnlyWalkNeedsDistanceOrTimeAndRowsCannotBeOpened() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var short = MotionOnlyEpisode(start: start, end: start.addingTimeInterval(240), mode: .walking)

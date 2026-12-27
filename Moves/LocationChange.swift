@@ -1208,8 +1208,29 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         let start = end.addingTimeInterval(-7 * 24 * 60 * 60)
         let observed = await motionClassifier.activityIntervals(from: start, to: end)
         guard !observed.isEmpty else { return }
-        do { _ = try repository.motionEvidence(recording: observed, from: start, to: end) }
-        catch { print("Motion evidence not kept: \(error.localizedDescription)") }
+        do {
+            _ = try repository.motionEvidence(recording: observed, from: start, to: end)
+            try await saveMotionOnlyWalks(from: observed, in: DateInterval(start: start, end: end))
+        } catch {
+            print("Motion evidence not kept: \(error.localizedDescription)")
+        }
+    }
+
+    private func saveMotionOnlyWalks(from motion: [MotionActivityInterval], in interval: DateInterval) async throws {
+        let settled = MotionOnlyWalks.settled(
+            MotionOnlyWalks.candidates(from: motion, excluding: try repository.moveIntervals(in: interval)),
+            after: MotionOnlyWalks.savedThrough, now: interval.end
+        )
+        var episodes: [MotionOnlyEpisode] = []
+        for var episode in settled.episodes {
+            if episode.mode == .walking || episode.mode == .running {
+                let stats = await motionClassifier.pedometerStats(start: episode.start, end: episode.end)
+                (episode.stepCount, episode.distanceMeters) = (stats.steps, stats.distanceMeters)
+            }
+            if MotionOnlyWalks.isWorthShowing(episode) { episodes.append(episode) }
+        }
+        try repository.updateMotionOnlyWalks(in: interval, adding: episodes)
+        MotionOnlyWalks.savedThrough = settled.through
     }
 
     private func movementLocations(

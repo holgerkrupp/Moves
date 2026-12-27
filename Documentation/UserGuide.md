@@ -211,10 +211,11 @@ details without drawing a route between resting fixes. Its map marks the closest
 known location before and after the trip instead. A loop with a recorded
 GPS path keeps that path and its measured distance.
 
-Recent live motion history can also show a temporary "location unknown" entry
-for an otherwise unrecorded trip of about 200 m or more. These entries have no
-route and cannot be opened, edited or deleted. iOS keeps live motion history
-for about seven days.
+Walks, runs and rides of about 200 m or more that no location fix recorded appear
+as "location unknown". About an hour after they end, Moves saves them with the
+timeline, so they stay when iOS drops its motion history after about seven days.
+Until then the entry cannot be opened, edited or deleted. A recorded, imported or
+Health trip at the same time replaces a saved walk you have not edited.
 
 ## Raw location fix export
 
