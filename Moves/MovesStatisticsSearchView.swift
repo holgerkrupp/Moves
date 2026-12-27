@@ -481,6 +481,7 @@ struct MovesStatisticsSearchView: View {
     @State private var snapshot = MovesStatisticsSnapshot.empty
     @State private var isLoadingSnapshot = true
     @State private var snapshotRevision = 0
+    @State private var snapshotLoad: Task<Void, Never>?
     @State private var loadedSnapshotRevision = 0
 
     @State private var visitSearchIndex: MovesVisitSearchIndex?
@@ -534,17 +535,28 @@ struct MovesStatisticsSearchView: View {
         }
         .onAppear(perform: selectCommuteDefaultsIfAvailable)
         .task(id: snapshotRevision) {
-            let revision = snapshotRevision
-            let container = modelContext.container
-            let worker = await makeBackgroundWorker { MovesStatisticsWorker(modelContainer: container) }
-            let rebuilt = try? await inBackground { try await worker.snapshot() }
-            guard !Task.isCancelled, revision == snapshotRevision else { return }
-            if let rebuilt {
-                snapshot = rebuilt
-                loadedSnapshotRevision &+= 1
-            }
-            isLoadingSnapshot = false
-            selectCommuteDefaultsIfAvailable()
+            loadSnapshotIfNeeded()
+        }
+    }
+
+    /// Opening a subpage cancels this view's `.task`s, so the load runs in its own task.
+    /// Changes that arrive while it runs trigger another pass instead of restarting it.
+    private func loadSnapshotIfNeeded() {
+        guard snapshotLoad == nil else { return }
+        let container = modelContext.container
+        snapshotLoad = Task {
+            var revision: Int
+            repeat {
+                revision = snapshotRevision
+                let worker = await makeBackgroundWorker { MovesStatisticsWorker(modelContainer: container) }
+                if let rebuilt = try? await inBackground({ try await worker.snapshot() }) {
+                    snapshot = rebuilt
+                    loadedSnapshotRevision &+= 1
+                }
+                isLoadingSnapshot = false
+                selectCommuteDefaultsIfAvailable()
+            } while revision != snapshotRevision
+            snapshotLoad = nil
         }
     }
 
@@ -729,7 +741,6 @@ struct MovesStatisticsSearchView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(isLoadingSnapshot || (snapshot.visits.isEmpty && snapshot.moves.isEmpty))
 
                     Divider()
 
@@ -747,7 +758,6 @@ struct MovesStatisticsSearchView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(isLoadingSnapshot || (snapshot.visits.isEmpty && snapshot.moves.isEmpty))
                 }
 
                 SettingsCard(title: "Share") {
