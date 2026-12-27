@@ -21,6 +21,7 @@ Links below are a navigation inventory, not a statement that every document is c
 - [Documentation/FogOfWorldCompatibility.md](../Documentation/FogOfWorldCompatibility.md)
 - [Documentation/PerformanceValidation.md](../Documentation/PerformanceValidation.md)
 - [Documentation/QuickLookRoutePreview.md](../Documentation/QuickLookRoutePreview.md)
+- [Documentation/SeptemberComparison.md](../Documentation/SeptemberComparison.md): current trips and routes against the rules of 14 September 2026, written by `SeptemberComparisonTests`. To compare your own days, put a Raw Location Fixes export in `LocalDays/` (ignored by git), run that test and read `LocalDays/Report.md`.
 - [Documentation/SyncLatencyBenchmark.md](../Documentation/SyncLatencyBenchmark.md)
 - [Documentation/UserGuide.md](../Documentation/UserGuide.md)
 

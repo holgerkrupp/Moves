@@ -165,6 +165,8 @@
 		F10000013100000100000025 /* TimelineStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000013100000100000015 /* TimelineStore.swift */; };
 		F10000013100000100000026 /* MoveRouteCacheStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000013100000100000016 /* MoveRouteCacheStore.swift */; };
 		F10000013100000100000027 /* SyncDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000013100000100000017 /* SyncDiagnostics.swift */; };
+		5E09140120260914000000A1 /* SeptemberReference.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E09140120260914000000A0 /* SeptemberReference.swift */; };
+		5E09140120260914000000B1 /* SeptemberComparisonTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E09140120260914000000B0 /* SeptemberComparisonTests.swift */; };
 		F20000013120000100000001 /* MacSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000013120000100000000 /* MacSearchTests.swift */; };
 		F30000013130000100000001 /* ESADesignKit in Frameworks */ = {isa = PBXBuildFile; productRef = F30000013130000100000003 /* ESADesignKit */; };
 		F60000014000000100000001 /* ExplorationRaster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000014000000100000004 /* ExplorationRaster.swift */; };
@@ -441,6 +443,8 @@
 		F10000013100000100000015 /* TimelineStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineStore.swift; sourceTree = "<group>"; };
 		F10000013100000100000016 /* MoveRouteCacheStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoveRouteCacheStore.swift; sourceTree = "<group>"; };
 		F10000013100000100000017 /* SyncDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncDiagnostics.swift; sourceTree = "<group>"; };
+		5E09140120260914000000A0 /* SeptemberReference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeptemberReference.swift; sourceTree = "<group>"; };
+		5E09140120260914000000B0 /* SeptemberComparisonTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeptemberComparisonTests.swift; sourceTree = "<group>"; };
 		F20000013120000100000000 /* MacSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSearchTests.swift; sourceTree = "<group>"; };
 		F5A84185D84FA0424F9E7B53 /* Moves Quick Look Thumbnails.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "Moves Quick Look Thumbnails.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		F60000014000000100000004 /* ExplorationRaster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorationRaster.swift; sourceTree = "<group>"; };
@@ -750,6 +754,8 @@
 				489A764C2C4FC70D00F43B69 /* LocationSampleReconciliationTests.swift */,
 				E61000014000000100000000 /* CrossDeviceWorkCoordinatorTests.swift */,
 				F20000013120000100000000 /* MacSearchTests.swift */,
+				5E09140120260914000000B0 /* SeptemberComparisonTests.swift */,
+				5E09140120260914000000A0 /* SeptemberReference.swift */,
 				D10000013010000100000002 /* DawarichSyncTests.swift */,
 				E20000013020000100000000 /* MovesStatisticsSearchTests.swift */,
 				E21000013020000100000000 /* ImportQueueTests.swift */,
@@ -1259,6 +1265,8 @@
 				E62000014000000100000001 /* LaunchReliabilityTests.swift in Sources */,
 				489A764D2C4FC70D00F43B69 /* LocationSampleReconciliationTests.swift in Sources */,
 				F20000013120000100000001 /* MacSearchTests.swift in Sources */,
+				5E09140120260914000000B1 /* SeptemberComparisonTests.swift in Sources */,
+				5E09140120260914000000A1 /* SeptemberReference.swift in Sources */,
 				D10000013010000100000003 /* DawarichSyncTests.swift in Sources */,
 				E61000014000000100000001 /* CrossDeviceWorkCoordinatorTests.swift in Sources */,
 				E20000013020000100000001 /* MovesStatisticsSearchTests.swift in Sources */,

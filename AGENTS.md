@@ -87,6 +87,10 @@ Respect any explicit, narrower project requirement that applies to the task. Do 
   bounded presentation projections, never duplicate model relationships.
 - Recorded route coordinates and inferred geodesic connectors are separate. Never
   persist connector points as `LocationSample` data or exported recorded GPS.
+- The rules in force on 14 September 2026 are the reference for recording, trips and
+  routes: `MovesTests/SeptemberReference.swift`, never edited to match newer rules.
+  When a change to these rules alters `Documentation/SeptemberComparison.md`, commit
+  the new version with it and say which days got better or worse.
 - Antimeridian polylines must be split at the ±180° boundary with matching edge
   points; never draw the long way around the globe.
 
