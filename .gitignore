@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# Xcode personal state
+xcuserdata/
+*.xcuserstate
+
+# Build output
+.build/
+DerivedData/
+/Packages/*/build/
