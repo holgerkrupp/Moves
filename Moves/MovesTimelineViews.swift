@@ -3697,7 +3697,7 @@ struct DayMapStrip: View {
             let preview = DayMapSnapshotCache.cachedImage(for: snapshotKey) ?? lastPreview
             if let preview,
                isShowingFullScreenMap || (liveRouteSnapshot == nil && !accessibilityPrefersLiveMap
-                   && (!fillsAvailableSpace || (usesHeroStyle && isTimelineScrollActive))) {
+                   && !fillsAvailableSpace) {
                 Image(uiImage: preview)
                     .resizable()
                     .scaledToFill()
@@ -3906,6 +3906,7 @@ struct DayMapStrip: View {
             routeDisplayMode.rawValue,
             selectionRefreshKey,
             colorScheme == .dark ? "dark" : "light",
+            "muted",
             Locale.current.identifier,
             showsBigMarkers ? "big" : "small",
             collapsedSnapshotRouteKey
@@ -3970,6 +3971,8 @@ struct DayMapStrip: View {
         options.size = size
         options.scale = scale
         options.traitCollection = UITraitCollection(userInterfaceStyle: userInterfaceStyle)
+        // Same style as the live map in `mapView`.
+        options.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
 
         let snapshotter = MKMapSnapshotter(options: options)
         let snapshot = try await snapshotter.start()
