@@ -239,7 +239,9 @@ public enum RoutePreviewGeometry {
         let startLongitude = sortedLongitudes[startIndex]
         let rawLongitudeDelta = max(0.01, 360 - largestGap)
         let longitudeDelta = min(360, rawLongitudeDelta * padding)
-        let centerLongitude = normalizedLongitude(startLongitude + rawLongitudeDelta / 2)
+        // MapKit raises an exception for center longitudes outside -180...180.
+        let wrappedLongitude = normalizedLongitude(startLongitude + rawLongitudeDelta / 2)
+        let centerLongitude = wrappedLongitude > 180 ? wrappedLongitude - 360 : wrappedLongitude
         return MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: (minLatitude + maxLatitude) / 2, longitude: centerLongitude),
             span: MKCoordinateSpan(latitudeDelta: min(180, latitudeDelta), longitudeDelta: longitudeDelta)

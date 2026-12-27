@@ -60,6 +60,15 @@ final class RouteFileKitTests: XCTestCase {
         XCTAssertGreaterThan(abs(region.center.longitude), 170)
     }
 
+    func testWesternRegionCentersOnALongitudeMapKitAccepts() {
+        let points = [
+            RouteTrackPoint(latitude: 32.85, longitude: -117.25, timestamp: .now),
+            RouteTrackPoint(latitude: 32.58, longitude: -117.06, timestamp: .now)
+        ]
+        let region = RoutePreviewGeometry.fittedRegion(for: [RouteTrack(points: points, hasOriginalTimestamps: false)])!
+        XCTAssertEqual(region.center.longitude, -117.155, accuracy: 0.000_001)
+    }
+
     func testSummaryUsesOriginalDatesOnly() {
         let points = [
             RouteTrackPoint(latitude: 0, longitude: 0, altitude: 10, hasElevation: true, timestamp: Date(timeIntervalSince1970: 0)),
