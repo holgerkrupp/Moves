@@ -925,6 +925,11 @@ enum MoveRouteGeometry {
             components.append("foot-gaps-v1")
         }
 
+        // Earlier entries for longer trips were found with only six of their points.
+        if !hasTrackGaps, fallback.count > 6, transportMode != .train, RoadRouteMatchingPolicy.shouldMatch(transportMode) {
+            components.append("all-points-v1")
+        }
+
         components.reserveCapacity(components.count + fallback.count)
         components.append(contentsOf: fallback.map { coordinate in
             let latitude = Int((coordinate.latitude * 10_000).rounded())
@@ -1059,12 +1064,21 @@ actor InferredMoveRouteMatchingWorker {
 
     /// Returns whether a route was stored for the move.
     @discardableResult
-    func match(_ request: InferredMoveRouteMatchRequest) async -> Bool {
-        let result = await RoadRouteMatcher.matchingResult(
-            fallback: request.coordinates,
-            transportMode: request.transportMode,
-            trackGapDistance: request.trackGapDistance
-        )
+    func match(_ request: InferredMoveRouteMatchRequest, waitsForDirections: Bool = false) async -> Bool {
+        var result: (coordinates: [CLLocationCoordinate2D], cacheable: Bool)
+        var attempts = 0
+        repeat {
+            // Directions are limited per minute; sections already found are not requested again.
+            if attempts > 0 { try? await Task.sleep(for: .seconds(60)) }
+            attempts += 1
+            result = await RoadRouteMatcher.matchingResult(
+                fallback: request.coordinates,
+                transportMode: request.transportMode,
+                trackGapDistance: request.trackGapDistance
+            )
+            guard waitsForDirections, !result.cacheable, request.transportMode != .train, attempts < 4,
+                  await DirectionsRequestLimiter.shared.isExhausted() else { break }
+        } while !Task.isCancelled
 
         guard !Task.isCancelled, result.cacheable else { return false }
 
@@ -1115,8 +1129,8 @@ actor InferredMoveRouteMatchingWorker {
     /// real routes too. Each call does a little and remembers where it stopped.
     func matchOlderTrips(limit: Int, until deadline: ContinuousClock.Instant) async {
         let defaults = UserDefaults.standard
-        let cursorKey = "Moves.routeMatching.olderTripsBefore"
-        let completedKey = "Moves.routeMatching.olderTripsCompletedAt"
+        let cursorKey = "Moves.routeMatching.allPoints.olderTripsBefore"
+        let completedKey = "Moves.routeMatching.allPoints.olderTripsCompletedAt"
         if let completedAt = defaults.object(forKey: completedKey) as? Date,
            Date.now.timeIntervalSince(completedAt) < 7 * 24 * 60 * 60 {
             return
@@ -1253,7 +1267,7 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
             let worker = await Task.detached(priority: .utility) {
                 InferredMoveRouteMatchingWorker(modelContainer: container)
             }.value
-            await inBackground(priority: .utility) { await worker.match(request) }
+            await inBackground(priority: .utility) { await worker.match(request, waitsForDirections: true) }
             self?.finish(request)
         }
         tasks[request] = task
@@ -1521,18 +1535,8 @@ enum RouteMatchPlausibility {
         guard matched.count > 1 else { return false }
         guard recorded.count > 2 else { return true }
 
-        let recordedDistance = routeDistance(for: recorded)
-        guard recordedDistance >= 50 else { return true }
-
-        let matchedDistance = routeDistance(for: matched)
-        let maximumDistance = max(
-            recordedDistance * maximumLengthRatio(
-                for: transportMode,
-                averageRecordedSegmentDistance: recordedDistance / Double(recorded.count - 1)
-            ),
-            recordedDistance + absoluteLengthAllowance(for: transportMode)
-        )
-        guard matchedDistance <= maximumDistance else {
+        guard routeDistance(for: recorded) >= 50 else { return true }
+        guard routeDistance(for: matched) <= maximumDistance(comparedTo: recorded, transportMode: transportMode) else {
             return false
         }
 
@@ -1541,6 +1545,20 @@ enum RouteMatchPlausibility {
             from: matched
         )
         return maximumDeviation <= corridorAllowance(for: transportMode)
+    }
+
+    /// How long a route may be, given the straight lines between the recorded points.
+    static func maximumDistance(
+        comparedTo recorded: [CLLocationCoordinate2D], transportMode: TransportMode
+    ) -> CLLocationDistance {
+        let recordedDistance = routeDistance(for: recorded)
+        return max(
+            recordedDistance * maximumLengthRatio(
+                for: transportMode,
+                averageRecordedSegmentDistance: recordedDistance / Double(max(recorded.count - 1, 1))
+            ),
+            recordedDistance + absoluteLengthAllowance(for: transportMode)
+        )
     }
 
     static func selectionScore(
@@ -1576,7 +1594,7 @@ enum RouteMatchPlausibility {
         }
     }
 
-    private static func minimumDistance(
+    static func minimumDistance(
         from coordinate: CLLocationCoordinate2D,
         to polyline: [CLLocationCoordinate2D]
     ) -> CLLocationDistance {
@@ -2210,7 +2228,7 @@ enum RoadRouteMatcher {
         let result = await resolveCoordinates(
             fallback: coordinates,
             transportMode: transportMode,
-            anchorsOverride: coordinates
+            visitsEveryPoint: true
         )
         return result.coordinates
     }
@@ -2218,7 +2236,7 @@ enum RoadRouteMatcher {
     private static func resolveCoordinates(
         fallback: [CLLocationCoordinate2D],
         transportMode: TransportMode,
-        anchorsOverride: [CLLocationCoordinate2D]? = nil,
+        visitsEveryPoint: Bool = false,
         trackGapDistance: CLLocationDistance? = nil
     ) async -> (coordinates: [CLLocationCoordinate2D], cacheable: Bool) {
         guard fallback.count > 1 else {
@@ -2237,83 +2255,17 @@ enum RoadRouteMatcher {
             return await RailwayTrackEvidenceStore.shared.routeAlongTracks(fallback)
         }
 
-        let transportTypes = mapTransportTypes(for: transportMode)
-        guard !transportTypes.isEmpty else {
+        guard !mapTransportTypes(for: transportMode).isEmpty else {
             return (fallback, true)
         }
 
-        let anchorIndices = anchorsOverride == nil && trackGapDistance == nil
-            ? routeAnchorIndices(for: fallback, transportMode: transportMode)
-            : Array(fallback.indices)
-        guard anchorIndices.count > 1 else {
-            return (fallback, true)
+        let route = await RecordedPathRouting.route(
+            through: fallback, transportMode: transportMode,
+            gapDistance: trackGapDistance, visitsEveryPoint: visitsEveryPoint
+        ) { start, end in
+            await directions(from: start, to: end, transportMode: transportMode)
         }
-
-        var matchedCoordinates: [CLLocationCoordinate2D] = []
-        var matchedSegmentCount = 0
-        var attemptedNetworkMatch = false
-        var sawRouteCandidate = false
-
-        for pair in zip(anchorIndices, anchorIndices.dropFirst()) {
-            let startIndex = pair.0
-            let endIndex = pair.1
-            let start = fallback[startIndex]
-            let end = fallback[endIndex]
-            let recordedSegment = Array(fallback[startIndex...endIndex])
-            let segmentDistance = RouteCoordinateOps.distanceMeters(from: start, to: end)
-
-            if segmentDistance < (trackGapDistance ?? minimumMatchDistance(for: transportMode)) {
-                RouteCoordinateOps.append(recordedSegment, to: &matchedCoordinates)
-                continue
-            }
-
-            attemptedNetworkMatch = true
-            let segmentResult = await routeSegment(
-                from: start,
-                to: end,
-                transportTypes: transportTypes,
-                recordedSegment: recordedSegment,
-                transportMode: transportMode
-            )
-            sawRouteCandidate = sawRouteCandidate || segmentResult.hadRouteCandidates
-
-            if segmentResult.throttled {
-                // Throttling is temporary; return fallback but avoid persisting it as "final".
-                return (fallback, false)
-            }
-
-            // Inside a tracked walk, a long way round says less than the straight line.
-            let isDetour = trackGapDistance != nil && (transportMode == .walking || transportMode == .running)
-                && routeDistance(for: segmentResult.coordinates ?? []) > segmentDistance * 3
-            if let snappedSegment = segmentResult.coordinates, !isDetour {
-                matchedSegmentCount += 1
-                RouteCoordinateOps.append(snappedSegment, to: &matchedCoordinates)
-            } else {
-                // Preserve every recorded point when no street route can follow this segment.
-                RouteCoordinateOps.append(recordedSegment, to: &matchedCoordinates)
-            }
-        }
-
-        if matchedSegmentCount > 0 {
-            let resolvedCoordinates = RouteCoordinateOps.dedupeSequentialCoordinates(
-                matchedCoordinates,
-                minimumDistanceMeters: 6
-            )
-
-            if RouteMatchPlausibility.isAcceptable(
-                resolvedCoordinates,
-                comparedTo: fallback,
-                transportMode: transportMode
-            ) {
-                return (resolvedCoordinates, true)
-            }
-
-            return (fallback, true)
-        }
-
-        // A returned-but-implausible route is a stable reason to keep the raw track.
-        // Pure network failures remain transient so they can be retried later.
-        return (fallback, sawRouteCandidate || !attemptedNetworkMatch)
+        return (route.coordinates, route.isComplete)
     }
 
     static func routeAnchors(
@@ -2334,23 +2286,18 @@ enum RoadRouteMatcher {
         )
     }
 
-    private static func routeSegment(
+    /// The ways the map knows between two points: empty when there is none, `nil` when it
+    /// could not be asked now. Answers are kept, so a throttled trip continues where it stopped.
+    private static func directions(
         from start: CLLocationCoordinate2D,
         to end: CLLocationCoordinate2D,
-        transportTypes: [MKDirectionsTransportType],
-        recordedSegment: [CLLocationCoordinate2D],
         transportMode: TransportMode
-    ) async -> (
-        coordinates: [CLLocationCoordinate2D]?,
-        throttled: Bool,
-        hadRouteCandidates: Bool
-    ) {
-        var hadRouteCandidates = false
+    ) async -> [[CLLocationCoordinate2D]]? {
+        let key = DirectionsMemo.Key(start: start, end: end, transportMode: transportMode)
+        if let known = await DirectionsMemo.shared.routes(for: key) { return known }
 
-        for transportType in transportTypes {
-            guard await DirectionsRequestLimiter.shared.reserveSlot() else {
-                return (nil, true, hadRouteCandidates)
-            }
+        for transportType in mapTransportTypes(for: transportMode) {
+            guard !Task.isCancelled, await DirectionsRequestLimiter.shared.reserveSlot() else { return nil }
 
             let request = MKDirections.Request()
             request.source = mapItem(for: start)
@@ -2359,39 +2306,21 @@ enum RoadRouteMatcher {
             request.requestsAlternateRoutes = true
 
             do {
-                let response = try await MKDirections(request: request).calculate()
-                let candidates = response.routes.compactMap { route -> [CLLocationCoordinate2D]? in
-                    guard transportMode != .train || route.transportType == .transit else {
-                        return nil
-                    }
-                    let coordinates = route.polyline.allCoordinates
-                    return coordinates.count > 1 ? coordinates : nil
+                let routes = try await MKDirections(request: request).calculate().routes
+                    .map(\.polyline.allCoordinates).filter { $0.count > 1 }
+                if !routes.isEmpty {
+                    await DirectionsMemo.shared.store(routes, for: key)
+                    return routes
                 }
-                hadRouteCandidates = hadRouteCandidates || !candidates.isEmpty
-
-                let acceptableCandidates = candidates.filter {
-                    RouteMatchPlausibility.isAcceptable(
-                        $0,
-                        comparedTo: recordedSegment,
-                        transportMode: transportMode
-                    )
-                }
-                if let bestCandidate = acceptableCandidates.min(by: { lhs, rhs in
-                    RouteMatchPlausibility.selectionScore(for: lhs, comparedTo: recordedSegment)
-                        < RouteMatchPlausibility.selectionScore(for: rhs, comparedTo: recordedSegment)
-                }) {
-                    return (bestCandidate, false, hadRouteCandidates)
-                }
-            } catch {
-                let throttled = await DirectionsRequestLimiter.shared.registerFailure(error)
-                if throttled {
-                    return (nil, true, hadRouteCandidates)
-                }
+            } catch let error as MKError where error.code == .directionsNotFound || error.code == .placemarkNotFound {
                 continue
+            } catch {
+                _ = await DirectionsRequestLimiter.shared.registerFailure(error)
+                return nil
             }
         }
-
-        return (nil, false, hadRouteCandidates)
+        await DirectionsMemo.shared.store([], for: key)
+        return []
     }
 
     private static func mapItem(for coordinate: CLLocationCoordinate2D) -> MKMapItem {
@@ -2424,26 +2353,6 @@ enum RoadRouteMatcher {
         }
     }
 
-    private static func minimumMatchDistance(for mode: TransportMode) -> CLLocationDistance {
-        switch mode {
-        case .walking, .running:
-            return 25
-        case .cycling:
-            return 35
-        case .swimming:
-            return 45
-        case .automotive, .motorcycle:
-            // Keep car routes snappable for short urban hops (e.g. nearby hotels/blocks).
-            return 20
-        case .train:
-            return 90
-        case .plane:
-            return 120
-        case .boat, .stationary, .unknown:
-            return 60
-        }
-    }
-
     private static func anchorLimit(for mode: TransportMode) -> Int {
         switch mode {
         case .walking, .running:
@@ -2461,6 +2370,154 @@ enum RoadRouteMatcher {
         case .boat, .stationary, .unknown:
             return 4
         }
+    }
+}
+
+/// Draws a trip along streets and paths, guided by every recorded point.
+///
+/// A section follows the map only if the route passes all points recorded in between. Otherwise
+/// it is divided at the point the route misses most, down to single hops. What the map cannot
+/// explain keeps its recorded line, without affecting the other sections.
+enum RecordedPathRouting {
+    /// Bounds the requests for one trip. Longest sections go first.
+    static let maximumRequests = 40
+    /// Shorter hops say too little about the street they are on.
+    static let minimumHop: CLLocationDistance = 25
+
+    typealias Directions = @Sendable (CLLocationCoordinate2D, CLLocationCoordinate2D) async -> [[CLLocationCoordinate2D]]?
+
+    private struct Section {
+        let range: ClosedRange<Int>
+        var route: [CLLocationCoordinate2D]?
+    }
+
+    /// - Parameters:
+    ///   - gapDistance: Set for tracked trips: shorter hops were recorded and stay as they are.
+    ///   - visitsEveryPoint: The points were placed by hand, so the route leads to each of them.
+    /// - Returns: `isComplete` is false when the map could not answer for some section now.
+    static func route(
+        through points: [CLLocationCoordinate2D],
+        transportMode: TransportMode,
+        gapDistance: CLLocationDistance? = nil,
+        visitsEveryPoint: Bool = false,
+        directions: Directions
+    ) async -> (coordinates: [CLLocationCoordinate2D], isComplete: Bool) {
+        guard points.count > 1 else { return (points, true) }
+        var sections = initialSections(points, gapDistance: gapDistance, visitsEveryPoint: visitsEveryPoint)
+        var requests = 0
+        var isComplete = true
+
+        func length(_ range: ClosedRange<Int>) -> CLLocationDistance { routeDistance(for: Array(points[range])) }
+
+        while let index = sections.indices.filter({ sections[$0].route == nil })
+            .max(by: { length(sections[$0].range) < length(sections[$1].range) }) {
+            let range = sections[index].range
+            let recorded = Array(points[range])
+            let direct = RouteCoordinateOps.distanceMeters(from: recorded[0], to: recorded[recorded.count - 1])
+            guard requests < maximumRequests, !Task.isCancelled, recorded.count > 2 || direct >= minimumHop else {
+                if Task.isCancelled { isComplete = false }
+                sections[index].route = recorded
+                continue
+            }
+
+            var best: [CLLocationCoordinate2D]?
+            // A section that ends where it began has no direct route, only a farthest point.
+            if direct >= minimumHop {
+                requests += 1
+                guard let candidates = await directions(recorded[0], recorded[recorded.count - 1]) else {
+                    isComplete = false
+                    sections[index].route = recorded
+                    continue
+                }
+                best = candidates.min {
+                    RouteMatchPlausibility.selectionScore(for: $0, comparedTo: recorded)
+                        < RouteMatchPlausibility.selectionScore(for: $1, comparedTo: recorded)
+                }
+            }
+
+            if let best, recorded.count == 2 {
+                // A long way round says less than the straight line.
+                sections[index].route = visitsEveryPoint || routeDistance(for: best) <= direct * 3 ? best : recorded
+                continue
+            }
+            guard recorded.count > 2 else {
+                sections[index].route = recorded
+                continue
+            }
+
+            let misses = recorded.dropFirst().dropLast().map { point in
+                best.map { RouteMatchPlausibility.minimumDistance(from: point, to: $0) }
+                    ?? RouteCoordinateOps.distanceMeters(from: recorded[0], to: point)
+            }
+            let farthest = misses.indices.max { misses[$0] < misses[$1] } ?? 0
+            let passesEveryPoint = misses[farthest] <= tolerance(for: transportMode)
+            if let best, passesEveryPoint,
+               routeDistance(for: best) <= RouteMatchPlausibility.maximumDistance(
+                   comparedTo: recorded, transportMode: transportMode) {
+                sections[index].route = best
+                continue
+            }
+            let split = range.lowerBound + 1 + (best != nil && passesEveryPoint ? misses.count / 2 : farthest)
+            sections.replaceSubrange(index...index, with: [
+                Section(range: range.lowerBound...split), Section(range: split...range.upperBound),
+            ])
+        }
+
+        var route: [CLLocationCoordinate2D] = []
+        for section in sections {
+            RouteCoordinateOps.append(section.route ?? Array(points[section.range]), to: &route)
+        }
+        return (route, isComplete)
+    }
+
+    private static func initialSections(
+        _ points: [CLLocationCoordinate2D], gapDistance: CLLocationDistance?, visitsEveryPoint: Bool
+    ) -> [Section] {
+        if visitsEveryPoint { return (1..<points.count).map { Section(range: ($0 - 1)...$0) } }
+        guard let gapDistance else { return [Section(range: 0...(points.count - 1))] }
+        var sections: [Section] = []
+        var lastIsGap = false
+        for index in 1..<points.count {
+            let isGap = RouteCoordinateOps.distanceMeters(from: points[index - 1], to: points[index]) >= gapDistance
+            let start = sections.last.map { isGap == lastIsGap ? $0.range.lowerBound : index - 1 } ?? 0
+            if !sections.isEmpty, isGap == lastIsGap { sections.removeLast() }
+            sections.append(Section(range: start...index, route: isGap ? nil : Array(points[start...index])))
+            lastIsGap = isGap
+        }
+        return sections
+    }
+
+    /// How far a recorded point may lie beside the street that was taken: roughly the
+    /// accuracy of an ordinary background fix.
+    static func tolerance(for mode: TransportMode) -> CLLocationDistance {
+        switch mode {
+        case .walking, .running: 75
+        case .cycling: 100
+        default: 150
+        }
+    }
+}
+
+/// Directions already received, so that a throttled trip does not ask for them again.
+actor DirectionsMemo {
+    struct Key: Hashable {
+        private let values: [Int]
+        private let transportMode: TransportMode
+
+        init(start: CLLocationCoordinate2D, end: CLLocationCoordinate2D, transportMode: TransportMode) {
+            values = [start.latitude, start.longitude, end.latitude, end.longitude].map { Int(($0 * 100_000).rounded()) }
+            self.transportMode = transportMode
+        }
+    }
+
+    static let shared = DirectionsMemo()
+    private var routesByKey: [Key: [[CLLocationCoordinate2D]]] = [:]
+
+    func routes(for key: Key) -> [[CLLocationCoordinate2D]]? { routesByKey[key] }
+
+    func store(_ routes: [[CLLocationCoordinate2D]], for key: Key) {
+        if routesByKey.count >= 300 { routesByKey.removeAll() }
+        routesByKey[key] = routes
     }
 }
 
@@ -2557,6 +2614,11 @@ actor DirectionsRequestLimiter {
     func hasHeadroom(now: Date = .now) -> Bool {
         prune(now)
         return cooldownUntil == nil && requestDates.count < maxRequestsPerWindow / 2
+    }
+
+    func isExhausted(now: Date = .now) -> Bool {
+        prune(now)
+        return cooldownUntil != nil || requestDates.count >= maxRequestsPerWindow
     }
 
     func isCoolingDown(now: Date = .now) -> Bool {
@@ -2842,7 +2904,7 @@ enum RailRouteGeometry {
     ) -> [CLLocationCoordinate2D]? {
         guard fixes.count > 1, !network.railway.isEmpty else { return nil }
         let graph = Graph(lines: network.railway)
-        let anchors = RouteCoordinateOps.sampleAnchorIndices(from: fixes, maximumCount: 48).map { fixes[$0] }
+        let anchors = RouteCoordinateOps.dedupeSequentialCoordinates(fixes, minimumDistanceMeters: 100)
         var result = [anchors[0]]
         var previous = anchors[0]
         var starts = graph.entries(near: anchors[0], within: snapDistance)

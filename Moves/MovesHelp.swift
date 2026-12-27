@@ -457,10 +457,10 @@ private enum MovesHelpMappingRule {
     static func text(for mode: TransportMode) -> String {
         let key: String = switch mode {
         case .stationary: "No network matching; recorded coordinates are shown when available."
-        case .walking, .running: "Try MapKit walking directions along streets and paths. In a walk with route tracking, only stretches without recorded positions follow them. If no candidate fits, keep the recorded route."
+        case .walking, .running: "Follow Apple Maps walking directions through every recorded position. In a walk with route tracking, only stretches without recorded positions follow them. A stretch without a fitting way keeps the recorded line."
         case .swimming: "No network matching; keep the recorded GPS route."
-        case .cycling: "Try cycling directions, then walking directions where cycling routing is unavailable. Keep the recorded route if neither candidate fits."
-        case .automotive, .motorcycle: "Try driving directions, with walking directions as a fallback near endpoints that roads cannot reach. Keep the recorded route if no candidate fits."
+        case .cycling: "Follow cycling directions through every recorded position, or walking directions where there are none. A stretch without a fitting way keeps the recorded line."
+        case .automotive, .motorcycle: "Follow driving directions through every recorded position, or walking directions where roads do not reach. A stretch without a fitting road keeps the recorded line."
         case .train: "Keep the recorded positions. With Draw train trips along the tracks turned on, follow mapped OpenStreetMap tracks instead. Driving routes are never substituted for rail."
         case .plane: "Use an inferred curved connector between endpoints when no detailed recorded route is available. The connector is display geometry, not recorded GPS."
         case .boat: "No road or transit matching; keep the recorded route."

@@ -1,4 +1,5 @@
 import XCTest
+import os
 import CoreLocation
 import MapKit
 import SwiftData
@@ -2363,6 +2364,69 @@ final class TimelineAssemblerTests: XCTestCase {
             },
             "Expected route matching anchors to include intermediate route points."
         )
+    }
+
+    /// Meters east and north of a fixed point.
+    private nonisolated func gridPoint(_ east: Double, _ north: Double) -> CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: north / 111_195, longitude: 10 + east / 111_195)
+    }
+
+    func testRouteFollowsEveryRecordedPoint() async {
+        // The map prefers going straight along the river; the trip went over the hill.
+        let bends = [(0.0, 0.0), (1_000, 600), (2_000, 1_200), (3_000, 1_500), (4_000, 1_200), (5_000, 600),
+                     (6_000, 0), (7_000, 0), (8_000, 0), (9_000, 0)].map { gridPoint($0.0, $0.1) }
+        let route = await RecordedPathRouting.route(through: bends, transportMode: .automotive) { [[$0, $1]] }
+        XCTAssertTrue(route.isComplete)
+        for point in bends {
+            XCTAssertLessThanOrEqual(RouteMatchPlausibility.minimumDistance(from: point, to: route.coordinates),
+                                     RecordedPathRouting.tolerance(for: .automotive))
+        }
+
+        // One request is enough when the way there passes all points.
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        _ = await RecordedPathRouting.route(through: Array(bends.suffix(4)), transportMode: .automotive) {
+            asked.withLock { $0 += 1 }
+            return [[$0, $1]]
+        }
+        XCTAssertEqual(asked.withLock { $0 }, 1)
+    }
+
+    func testRoundTripIsRoutedThroughItsFarthestPoint() async {
+        let loop = [gridPoint(0, 0), gridPoint(500, 0), gridPoint(1_000, 0), gridPoint(500, 10), gridPoint(0, 5)]
+        let route = await RecordedPathRouting.route(through: loop, transportMode: .walking) { [[$0, $1]] }
+        XCTAssertEqual(routeDistance(for: route.coordinates), 2_000, accuracy: 50)
+    }
+
+    func testOneUnansweredSectionKeepsTheOthersMatched() async {
+        // The street bends 60 m aside; the second half of the trip gets no answer.
+        let points = [gridPoint(0, 0), gridPoint(1_000, 0), gridPoint(1_000, 1_000)]
+        let corner = gridPoint(500, 60)
+        let route = await RecordedPathRouting.route(through: points, transportMode: .automotive) { start, end in
+            if end.latitude > 0.001 { return start.longitude > 10.001 ? nil : [[start, end]] }
+            return [[start, corner, end]]
+        }
+        XCTAssertFalse(route.isComplete, "The missing section is asked for again")
+        XCTAssertTrue(route.coordinates.contains { $0.latitude == corner.latitude && $0.longitude == corner.longitude })
+        XCTAssertEqual(route.coordinates.last?.latitude, points[2].latitude)
+    }
+
+    func testRouteKeepsTheRecordedLineWhereTheMapOnlyKnowsADetour() async {
+        let points = [gridPoint(0, 0), gridPoint(300, 0)]
+        let detour = [points[0], gridPoint(0, 800), gridPoint(300, 800), points[1]]
+        let kept = await RecordedPathRouting.route(through: points, transportMode: .walking) { _, _ in [detour] }
+        XCTAssertEqual(kept.coordinates.count, 2)
+        let placed = await RecordedPathRouting.route(through: points, transportMode: .walking, visitsEveryPoint: true) { _, _ in [detour] }
+        XCTAssertEqual(placed.coordinates.count, 4, "Points placed by hand are followed as asked")
+    }
+
+    func testTrackedPartsKeepTheirShape() async {
+        let points = [gridPoint(0, 0), gridPoint(20, 10), gridPoint(40, 0), gridPoint(400, 0), gridPoint(420, 10)]
+        let bend = gridPoint(200, 30)
+        let route = await RecordedPathRouting.route(through: points, transportMode: .walking, gapDistance: 50) {
+            [[$0, bend, $1]]
+        }
+        XCTAssertEqual(route.coordinates.count, 6)
+        XCTAssertTrue(route.isComplete)
     }
 
     func testRouteMatchRejectsAStreetRouteThatIsMuchLongerThanTheRecordedTrack() {

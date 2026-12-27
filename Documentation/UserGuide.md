@@ -183,12 +183,14 @@ on at least two earlier trips between two places, and chose it more often than
 any other mode there, new automatic trips between those places in either
 direction use it. Your own edits, imports and Health workouts are never changed.
 
-### Walks along streets and paths
+### Trips along streets and paths
 
-Moves asks Apple Maps for walking directions between the recorded positions of a
-walk or run and draws the streets and paths it returns. Where Real Route Tracking
-recorded the walk, that shape stays; only stretches without a position for several
-minutes follow the directions. If no directions fit, the straight line stays.
+Moves asks Apple Maps for directions and draws the streets and paths it returns.
+Every recorded position guides the route, not only the start and the end: where
+the directions miss one, that stretch is requested again through it. A stretch
+without fitting directions keeps its recorded line and does not affect the rest
+of the trip. Where Real Route Tracking recorded the trip, that shape stays; only
+stretches without a recorded position follow the directions.
 The added points are for display and never become recorded GPS.
 
 ## Motion history
