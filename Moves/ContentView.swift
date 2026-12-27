@@ -730,7 +730,36 @@ private extension Array where Element == DayTimeline {
     }
 }
 
+/// Asked once, when a trip could have been compared with railway tracks.
+private struct RailwayTrackQuestionCard: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Recognize train rides?", systemImage: "tram.fill")
+                .font(.system(size: 14, weight: .semibold, design: .rounded))
+            Text("Moves can compare your trips with railway tracks from OpenStreetMap and draw train rides along them. This sends the areas around your trips, including older train rides you open, to overpass-api.de, without times or device identifiers. You can change this in Settings → Tracking.")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Allow") { answer(true) }
+                    .buttonStyle(.glassProminent)
+                Button("Not Now") { answer(false) }
+                    .buttonStyle(.glass)
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .panelSurface()
+    }
+
+    private func answer(_ allows: Bool) {
+        withAnimation { RailwayTrackSettings.answerQuestion(allows: allows) }
+    }
+}
+
 struct ContentView: View {
+    @AppStorage(RailwayTrackSettings.questionKey) private var railwayQuestion = ""
+    @AppStorage(RailwayTrackSettings.isEnabledKey) private var checksRailwayTracks = false
     @AppStorage(TrackingRouteDisplayMode.storageKey) private var routeDisplayMode: TrackingRouteDisplayMode = .reconstructed
     @EnvironmentObject private var captureManager: MovesLocationCaptureManager
     @EnvironmentObject private var routeFileImporter: RouteFileImporter
@@ -1164,6 +1193,11 @@ struct ContentView: View {
                             }
                         )
                         .safeAreaPadding(.horizontal, 14)
+                    }
+
+                    if railwayQuestion == RailwayTrackSettings.Question.due.rawValue, !checksRailwayTracks {
+                        RailwayTrackQuestionCard()
+                            .safeAreaPadding(.horizontal, 14)
                     }
                 }
 

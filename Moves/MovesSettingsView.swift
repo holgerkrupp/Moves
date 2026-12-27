@@ -880,6 +880,7 @@ private struct SettingsTrackingDetailView: View {
 
                 SettingsCard(title: "Train Detection") {
                     Toggle("Check railway tracks automatically", isOn: $checksRailwayTracks)
+                        .onChange(of: checksRailwayTracks) { RailwayTrackSettings.answerQuestion(allows: false) }
                     Text("Compares newly recorded trips with railway tracks from OpenStreetMap to recognize trains. This sends the areas around your trips (for long trips, small areas that roughly show the course) to overpass-api.de. Requires “Automatically fill missing moves”.")
                         .settingsHelpText()
                     Toggle("Draw train trips along the tracks", isOn: $drawsRoutesAlongTracks)

@@ -872,11 +872,9 @@ enum JourneyEvidenceSegmentation {
 /// recorded GPS points or writes an inferred departure to a real CLVisit.
 @MainActor
 final class LocationSampleReconciliation {
-    /// Legs compared with the tracks, counted by their start so that a trip
-    /// which is still growing does not use up the day's allowance.
-    private var motorizedLegsByDay: [String: Set<String>] = [:]
-    private var supportedModeByWindow: [String: TransportMode] = [:]
-    private var roadFollowingWindows: Set<String> = []
+    /// Whether a leg follows railway tracks and not a road. Remembered, so that replays neither
+    /// ask again nor change their mind once a request limit is reached.
+    private var isTrainByLeg: [String: Bool] = [:]
     private let roadEvidence: RoadTraceEvidence
 
     init(roadEvidence: RoadTraceEvidence? = nil) {
@@ -909,10 +907,7 @@ final class LocationSampleReconciliation {
                                                 evidence: evidenceByDevice)
         }.value
         var result: [ReconstructedJourneyWindow] = []
-        var motorizedProbes = 0
-        if allowsMotorizedRetry {
-            for day in Set(windows.map { DayTimeline.makeDayKey(for: $0.startDate) }) { motorizedLegsByDay[day] = [] }
-        }
+        if allowsMotorizedRetry { isTrainByLeg.removeAll() }
         for window in windows {
             guard !Task.isCancelled else { return [] }
             guard window.kind == .movement else { result.append(window); continue }
@@ -956,42 +951,21 @@ final class LocationSampleReconciliation {
                 && (window.transportMode == .automotive || window.transportMode == .train
                     || mode == .automotive || mode == .train
                     || (interval > 0 && observedDistance / interval >= 5))
-            let matchingDay = DayTimeline.makeDayKey(for: window.startDate)
             let matchingKey = "\(window.samples.first?.deviceIdentifier ?? "")|\(window.samples.first?.dedupeKey ?? "")|\(window.samples.last?.dedupeKey ?? "")|\(window.samples.count)"
-            var motorizedCorroborated = false
-            if motorized, let cached = supportedModeByWindow[matchingKey] {
-                mode = cached
-                motorizedCorroborated = true
-            }
-            var followsTracks: Bool?
-            let legKey = "\(device)|\(window.startDate.timeIntervalSince1970)"
-            let checkedLegs = motorizedLegsByDay[matchingDay, default: []]
-            if allowsRouteCorroboration, motorized, !motorizedCorroborated, motorizedProbes < 4,
-               checkedLegs.contains(legKey) || checkedLegs.count < 4, locations.count >= 3,
+            var followsTracks = motorized ? isTrainByLeg[matchingKey] : nil
+            if allowsRouteCorroboration, motorized, followsTracks == nil,
                locations.filter({ $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100 }).count >= 3 {
-                motorizedProbes += 1
-                motorizedLegsByDay[matchingDay, default: []].insert(legKey)
-                followsTracks = await RailwayTrackEvidenceStore.shared.followsTracks(
-                    locations, allowsNetwork: allowsMotorizedRetry || RailwayTrackSettings.isEnabled()
-                )
-                // A road match is remembered: replays must not turn the drive
-                // into a train once the route request limit is reached.
-                if followsTracks == true {
-                    if roadFollowingWindows.contains(matchingKey) {
-                        followsTracks = false
-                    } else if await roadEvidence.followsRoad(captured) {
-                        followsTracks = false
-                        if roadFollowingWindows.count >= 128 { roadFollowingWindows.removeAll() }
-                        roadFollowingWindows.insert(matchingKey)
-                    }
-                }
-                if followsTracks == true {
-                    mode = .train
-                    motorizedCorroborated = true
-                    if supportedModeByWindow.count >= 128 { supportedModeByWindow.removeAll() }
-                    supportedModeByWindow[matchingKey] = .train
+                let isAllowed = allowsMotorizedRetry || RailwayTrackSettings.isEnabled()
+                followsTracks = await RailwayTrackEvidenceStore.shared.followsTracks(locations, allowsNetwork: isAllowed)
+                if followsTracks == nil, !isAllowed { RailwayTrackSettings.noteUncheckedTrip() }
+                if followsTracks == true, await roadEvidence.followsRoad(captured) { followsTracks = false }
+                if let followsTracks {
+                    if isTrainByLeg.count >= 256 { isTrainByLeg.removeAll() }
+                    isTrainByLeg[matchingKey] = followsTracks
                 }
             }
+            let motorizedCorroborated = followsTracks == true
+            if motorizedCorroborated { mode = .train }
             let steps = isLocal ? await motionClassifier.stepCount(start: window.startDate, end: window.endDate) : nil
             let duration = window.endDate.timeIntervalSince(window.startDate)
             let distance = zip(locations, locations.dropFirst()).reduce(0.0) { $0 + $1.0.distance(from: $1.1) }

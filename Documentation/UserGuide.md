@@ -129,6 +129,12 @@ around those trips are sent to overpass-api.de; for a long trip these are
 small areas that roughly show its course. Timestamps and device identifiers
 are not sent.
 
+The first time a trip could have been compared, the timeline asks once whether
+to recognize train rides. **Allow** turns on this setting and Draw train trips
+along the tracks; **Not Now** leaves both off and is not asked again. Every
+motorized trip with at least three accurate fixes is then checked, up to 12
+requests an hour.
+
 If Moves notices a CarPlay or car audio connection while recording your
 location, it treats that trip as a car ride rather than a train. Bluetooth
 headphones don't count, and your own corrections, imported modes, workouts and

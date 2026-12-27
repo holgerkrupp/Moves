@@ -848,6 +848,16 @@
         }
       }
     },
+    "Allow" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erlauben"
+          }
+        }
+      }
+    },
     "Allow the location permissions requested by iOS and keep Location Services enabled. iOS controls when background updates are delivered; Moves cannot guarantee a point at every moment." : {
       "localizations" : {
         "de" : {
@@ -5388,6 +5398,16 @@
         }
       }
     },
+    "Moves can compare your trips with railway tracks from OpenStreetMap and draw train rides along them. This sends the areas around your trips, including older train rides you open, to overpass-api.de, without times or device identifiers. You can change this in Settings → Tracking." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moves kann deine Strecken mit Bahngleisen aus OpenStreetMap vergleichen und Zugfahrten entlang der Gleise zeichnen. Dabei werden die Gebiete um deine Strecken, auch um ältere Zugfahrten, die du öffnest, an overpass-api.de gesendet, ohne Zeitangaben und Gerätekennungen. Du kannst das unter Einstellungen → Tracking ändern."
+          }
+        }
+      }
+    },
     "Moves splits a day into stays and trips. A stay is a visit reported by the system, or ten minutes at one place; five are enough when motion history or the recorded speeds show that you rested. Everything between two stays is one trip, including shorter stops. When a long time has neither a change of place nor motion history, the timeline stays empty instead of guessing." : {
       "localizations" : {
         "de" : {
@@ -6873,6 +6893,16 @@
     },
     "Recenter Map" : {
 
+    },
+    "Recognize train rides?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zugfahrten erkennen?"
+          }
+        }
+      }
     },
     "Reconstruct Day" : {
       "localizations" : {
@@ -8653,6 +8683,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Der kompakte Datensatz ist verfügbar, aber seine detaillierten Tagesdaten sind nicht mehr vorhanden."
+          }
+        }
+      }
+    },
+    "The first time a trip could be compared with railway tracks, the timeline asks once whether to recognize train rides. Allow turns on both railway settings; Not Now leaves them off." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sobald eine Strecke erstmals mit Bahngleisen verglichen werden könnte, fragt die Timeline einmalig, ob Zugfahrten erkannt werden sollen. „Erlauben“ schaltet beide Gleis-Einstellungen ein, „Nicht jetzt“ lässt sie ausgeschaltet."
           }
         }
       }

@@ -3108,6 +3108,23 @@ enum RailwayTrackSettings {
     static func drawsRoutes(userDefaults: UserDefaults = .standard) -> Bool {
         userDefaults.bool(forKey: drawsRoutesKey)
     }
+
+    /// The one-time question in the timeline: `nil` until a trip could have been checked.
+    enum Question: String { case due, answered }
+    static let questionKey = "Moves.railway.question"
+
+    static func noteUncheckedTrip(userDefaults: UserDefaults = .standard) {
+        guard userDefaults.string(forKey: questionKey) == nil,
+              !isEnabled(userDefaults: userDefaults), !drawsRoutes(userDefaults: userDefaults) else { return }
+        userDefaults.set(Question.due.rawValue, forKey: questionKey)
+    }
+
+    static func answerQuestion(allows: Bool, userDefaults: UserDefaults = .standard) {
+        userDefaults.set(Question.answered.rawValue, forKey: questionKey)
+        guard allows else { return }
+        userDefaults.set(true, forKey: isEnabledKey)
+        userDefaults.set(true, forKey: drawsRoutesKey)
+    }
 }
 
 /// Optional public-infrastructure lookup, for an explicitly requested repair or
@@ -3172,7 +3189,7 @@ actor RailwayTrackEvidenceStore {
             try Task.checkCancellation()
             let network = try RailwayTrackEvidence.decode(data)
             entries.append(Entry(areas: areas, network: network, createdAt: now))
-            if entries.count > 8 { entries.removeFirst(entries.count - 8) }
+            if entries.count > 12 { entries.removeFirst(entries.count - 12) }
             return RailwayTrackEvidence.supportsTrain(observed: covered(by: areas), network: network)
         } catch {
             // No coordinates, device identifiers, or raw response data in logs.

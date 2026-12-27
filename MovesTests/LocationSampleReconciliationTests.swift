@@ -1141,6 +1141,28 @@ final class RailEvidenceTests: XCTestCase {
         XCTAssertFalse(RailwayTrackEvidence.supportsTrain(observed: trace(longitude: 8.01), network: network))
     }
 
+    func testRailwayQuestionIsAskedOnceAndOnlyAllowTurnsChecksOn() throws {
+        let suite = "RailwayQuestion-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func question() -> String? { defaults.string(forKey: RailwayTrackSettings.questionKey) }
+
+        XCTAssertNil(question())
+        RailwayTrackSettings.noteUncheckedTrip(userDefaults: defaults)
+        XCTAssertEqual(question(), "due")
+        XCTAssertFalse(RailwayTrackSettings.isEnabled(userDefaults: defaults), "Nothing is sent before the answer")
+
+        RailwayTrackSettings.answerQuestion(allows: false, userDefaults: defaults)
+        RailwayTrackSettings.noteUncheckedTrip(userDefaults: defaults)
+        XCTAssertEqual(question(), "answered")
+        XCTAssertFalse(RailwayTrackSettings.isEnabled(userDefaults: defaults))
+        XCTAssertFalse(RailwayTrackSettings.drawsRoutes(userDefaults: defaults))
+
+        RailwayTrackSettings.answerQuestion(allows: true, userDefaults: defaults)
+        XCTAssertTrue(RailwayTrackSettings.isEnabled(userDefaults: defaults))
+        XCTAssertTrue(RailwayTrackSettings.drawsRoutes(userDefaults: defaults))
+    }
+
     func testLongTripsAskForSmallAreas() {
         XCTAssertEqual(RailwayTrackEvidence.searchAreas(for: trace(longitude: 8)).count, 1)
         let long = RailwayTrackEvidence.searchAreas(for: trace(longitude: 8, step: 0.1))
