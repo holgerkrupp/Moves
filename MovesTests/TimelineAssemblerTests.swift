@@ -2832,9 +2832,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(mode, .automotive)
     }
 
-    func testClassifierInfersPlaneFromVeryHighSpeed() async {
-        let classifier = CoreMotionTransportClassifier()
-
+    func testFixesOnlyAnAircraftCouldConnectAreAFlight() {
         let start = Date(timeIntervalSince1970: 1_710_000_000)
         let end = start.addingTimeInterval(1_800)
 
@@ -2844,8 +2842,7 @@ final class TimelineAssemblerTests: XCTestCase {
             makeLocation(latitude: 52.3086, longitude: 4.7639, speed: 95.0, timestamp: end),
         ]
 
-        let mode = await classifier.classifyTransport(start: start, end: end, locations: locations)
-        XCTAssertEqual(mode, .plane)
+        XCTAssertTrue(AutomaticPlaneResolver.isFlight(locations))
     }
 
     func testClassifierDoesNotMarkLongDistanceAsStationaryWhenSpeedIsZero() async {

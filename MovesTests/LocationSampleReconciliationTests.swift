@@ -148,14 +148,6 @@ final class LocationSampleReconciliationTests: XCTestCase {
         let motorized = windows.filter { $0.transportMode == .automotive || $0.transportMode == .train }
         XCTAssertEqual(motorized.map(\.transportMode), [.automotive, .train, .train, .automotive])
         XCTAssertTrue(motorized.allSatisfy { $0.confidence == .weak }, "Offline drives remain provisional")
-        let trainLocations = MultimodalJourneyFixture.locations()[3...5].map {
-            CLLocation(coordinate: $0.coordinate, altitude: $0.altitude, horizontalAccuracy: $0.horizontalAccuracy,
-                       verticalAccuracy: $0.verticalAccuracy, course: -1, speed: 20, timestamp: $0.timestamp)
-        }
-        XCTAssertEqual(TransportEvidenceResolver.refinedLongDistanceCandidate(
-            for: .automotive, fallback: .automotive, locations: trainLocations), .automotive)
-        XCTAssertEqual(TransportEvidenceResolver.refinedLongDistanceCandidate(
-            for: .automotive, fallback: .automotive, locations: Array(MultimodalJourneyFixture.locations()[0...2])), .automotive)
     }
 
     func testMultimodalSegmentationIsIndependentOfSixHourAndMidnightBoundaries() {
@@ -506,7 +498,7 @@ final class LocationSampleReconciliationTests: XCTestCase {
         let decision = resolveEvidence([(.automotive, 0, 720)], speed: 1.4, duration: 720)
 
         XCTAssertEqual(decision.mode, .walking)
-        XCTAssertEqual(decision.source, .sustainedWalkingCorrection)
+        XCTAssertEqual(decision.source, .speedPlausibility)
     }
 
     func testResolverDoesNotInventAModeWithoutAnyEvidence() {
@@ -535,7 +527,7 @@ final class LocationSampleReconciliationTests: XCTestCase {
         let decision = resolveEvidence([(.cycling, 0, 300), (.walking, 300, 600)], speed: 1.5, duration: 600)
 
         XCTAssertTrue([.cycling, .walking, .unknown].contains(decision.mode))
-        XCTAssertNotEqual(decision.source, .sustainedWalkingCorrection)
+        XCTAssertNotEqual(decision.source, .speedPlausibility)
     }
 
     func testResolverIsNotFlippedByAnOutlierFix() {

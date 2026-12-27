@@ -3,89 +3,28 @@ import XCTest
 @testable import Moves
 
 final class ImportedTransportModeInferenceTests: XCTestCase {
-    func testAutomaticPlanePolicyKeepsExactBoundaryOutOfLongDistanceRule() {
-        let exactBoundary = MotionClassificationEvidence(
-            motionCandidate: .unknown,
-            observedSpeeds: [],
-            directDistance: 1_000_000,
-            elapsedTime: 60 * 60,
-            timingConfidence: .low
-        )
-
-        XCTAssertEqual(
-            AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: exactBoundary)),
-            .unknown
-        )
+    private func flightFixes(_ points: [(km: Double, minutes: Double, speed: Double)]) -> [CLLocation] {
+        points.map {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: 45 + $0.km / 111.32, longitude: 10), altitude: 0,
+                       horizontalAccuracy: 20, verticalAccuracy: -1, course: -1, speed: $0.speed,
+                       timestamp: Date(timeIntervalSince1970: 1_790_000_000 + $0.minutes * 60))
+        }
     }
 
-    func testAutomaticPlanePolicyAcceptsJustOverThousandKilometres() {
-        let evidence = MotionClassificationEvidence(
-            motionCandidate: .unknown,
-            observedSpeeds: [],
-            directDistance: 1_000_001,
-            elapsedTime: 60 * 60,
-            timingConfidence: .low
-        )
-
-        XCTAssertEqual(
-            AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: evidence)),
-            .plane
-        )
+    func testFlightNeedsLongDistanceOrAnAircraftsSpeed() {
+        XCTAssertTrue(AutomaticPlaneResolver.isFlight(flightFixes([(0, 0, -1), (1_010, 900, -1)])))
+        XCTAssertFalse(AutomaticPlaneResolver.isFlight(flightFixes([(0, 0, -1), (990, 900, -1)])))
+        XCTAssertTrue(AutomaticPlaneResolver.isFlight(flightFixes([(0, 0, 0), (600, 75, 0)])), "Landed 75 minutes later")
+        XCTAssertFalse(AutomaticPlaneResolver.isFlight(flightFixes([(0, 0, 0), (600, 130, 0)])), "Possible by train")
     }
 
-    func testWeakSparseLocalPlaneCandidateDoesNotBecomeFlight() {
-        let evidence = MotionClassificationEvidence(
-            motionCandidate: .plane,
-            observedSpeeds: [],
-            directDistance: 2_200,
-            elapsedTime: 20,
-            timingConfidence: .low
-        )
-
-        XCTAssertEqual(
-            AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: evidence)),
-            .unknown
-        )
-    }
-
-    func testShortCyclingRouteOverridesImpossibleSparseSpeedCandidate() {
-        let evidence = MotionClassificationEvidence(
-            motionCandidate: .plane,
-            observedSpeeds: [90, 92],
-            directDistance: 2_200,
-            elapsedTime: 20,
-            timingConfidence: .low
-        )
-        let flightEvidence = FlightInferenceEvidence(
-            motion: evidence,
-            terrestrialRouteEvidence: .routeFound(
-                mode: .cycling,
-                distance: 2_600,
-                expectedTravelTime: 8 * 60
-            )
-        )
-
-        XCTAssertEqual(AutomaticPlaneResolver.resolve(flightEvidence), .cycling)
-    }
-
-    func testSubThousandKilometreJourneyCanUseStrongElapsedTimeEvidence() {
-        let evidence = MotionClassificationEvidence(
-            motionCandidate: .automotive,
-            observedSpeeds: [],
-            directDistance: 600_000,
-            elapsedTime: 45 * 60,
-            timingConfidence: .high
-        )
-
-        XCTAssertEqual(
-            AutomaticPlaneResolver.resolve(
-                FlightInferenceEvidence(
-                    motion: evidence,
-                    terrestrialRouteEvidence: .unavailableOrTransientFailure
-                )
-            ),
-            .plane
-        )
+    func testRecordedFlightSpeedCountsOnlyWhenItLasts() {
+        let cruise = (0...10).map { (km: Double($0) * 12, minutes: Double($0), speed: 200.0) }
+        XCTAssertTrue(AutomaticPlaneResolver.isFlight(flightFixes(cruise)))
+        let highSpeedTrain = (0...30).map { (km: Double($0) * 5, minutes: Double($0), speed: 83.0) }
+        XCTAssertFalse(AutomaticPlaneResolver.isFlight(flightFixes(highSpeedTrain)))
+        XCTAssertFalse(AutomaticPlaneResolver.isFlight(flightFixes([(0, 0, 1), (1, 1, 150), (2, 2, 1)])), "One wrong reading")
+        XCTAssertFalse(AutomaticPlaneResolver.isFlight(flightFixes([(0, 0, 90), (2.2, 0.33, 92)])), "A short hop is no flight")
     }
 
     func testAntimeridianPolylineContainsBoundaryIntersections() {

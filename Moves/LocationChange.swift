@@ -81,12 +81,6 @@ enum TemporaryRouteTrackingStopNotificationPermissionResult: Equatable {
 
 protocol MotionClassifier {
     func classifyTransport(start: Date, end: Date, locations: [CLLocation]) async -> TransportMode
-    func classifyEvidence(
-        start: Date,
-        end: Date,
-        locations: [CLLocation],
-        timingConfidence: TransportTimingConfidence
-    ) async -> MotionClassificationEvidence?
     func stepCount(start: Date, end: Date) async -> Int?
     func pedometerStats(start: Date, end: Date) async -> (steps: Int?, distanceMeters: Double?)
     func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval]
@@ -97,297 +91,6 @@ extension MotionClassifier {
 
     func pedometerStats(start: Date, end: Date) async -> (steps: Int?, distanceMeters: Double?) {
         (await stepCount(start: start, end: end), nil)
-    }
-
-    func classifyEvidence(
-        start: Date,
-        end: Date,
-        locations: [CLLocation],
-        timingConfidence: TransportTimingConfidence
-    ) async -> MotionClassificationEvidence? {
-        nil
-    }
-}
-
-struct InferredDeparture: Equatable, Sendable {
-    enum Basis: String, Codable, CaseIterable, Sendable {
-        case visitDeparture
-        case firstObservedMovement
-        case interpolatedSparseSamples
-        case weakFallback
-    }
-
-    let date: Date
-    let confidence: TransportTimingConfidence
-    let basis: Basis
-}
-
-/// Confidence attached to the movement interval, rather than to any one GPS fix.
-/// Significant-location callbacks are observations of a trip and are not exact
-/// departure timestamps, so their confidence must be carried into flight inference.
-enum TransportTimingConfidence: String, Codable, CaseIterable, Sendable {
-    case authoritative
-    case high
-    case medium
-    case low
-    case unavailable
-
-    var permitsSpeedOnlyFlightInference: Bool {
-        self == .authoritative || self == .high
-    }
-}
-
-enum TerrestrialRouteEvidence: Equatable, Sendable {
-    case routeFound(mode: TransportMode, distance: CLLocationDistance, expectedTravelTime: TimeInterval?)
-    case confirmedNoRoute
-    case unavailableOrTransientFailure
-    case notChecked
-
-    var routeMode: TransportMode? {
-        guard case .routeFound(let mode, _, _) = self else { return nil }
-        return mode
-    }
-}
-
-struct MotionClassificationEvidence: Sendable, Equatable {
-    let motionCandidate: TransportMode
-    let observedSpeeds: [CLLocationSpeed]
-    let directDistance: CLLocationDistance
-    let elapsedTime: TimeInterval
-    let timingConfidence: TransportTimingConfidence
-    /// Speed proven by two recorded fixes far apart; see `observedHopSpeed(in:)`.
-    let observedHopSpeed: CLLocationSpeed
-
-    init(
-        motionCandidate: TransportMode,
-        observedSpeeds: [CLLocationSpeed],
-        directDistance: CLLocationDistance,
-        elapsedTime: TimeInterval,
-        timingConfidence: TransportTimingConfidence,
-        observedHopSpeed: CLLocationSpeed = 0
-    ) {
-        self.observedHopSpeed = max(observedHopSpeed, 0)
-        self.motionCandidate = motionCandidate
-        self.observedSpeeds = observedSpeeds.filter { $0.isFinite && $0 >= 0 }
-        self.directDistance = max(directDistance, 0)
-        self.elapsedTime = max(elapsedTime, 0)
-        self.timingConfidence = timingConfidence
-    }
-}
-
-struct FlightInferenceEvidence: Sendable, Equatable {
-    let directDistance: CLLocationDistance
-    let elapsedTime: TimeInterval
-    let observedSpeeds: [CLLocationSpeed]
-    let motionCandidate: TransportMode
-    let timingConfidence: TransportTimingConfidence
-    let terrestrialRouteEvidence: TerrestrialRouteEvidence
-    let observedHopSpeed: CLLocationSpeed
-
-    init(
-        motion: MotionClassificationEvidence,
-        terrestrialRouteEvidence: TerrestrialRouteEvidence = .notChecked
-    ) {
-        directDistance = motion.directDistance
-        elapsedTime = motion.elapsedTime
-        observedSpeeds = motion.observedSpeeds
-        motionCandidate = motion.motionCandidate
-        timingConfidence = motion.timingConfidence
-        observedHopSpeed = motion.observedHopSpeed
-        self.terrestrialRouteEvidence = terrestrialRouteEvidence
-    }
-}
-
-/// The only automatic Plane policy. Generic speed bucketing produces a candidate;
-/// this resolver decides whether the candidate is sufficiently supported.
-enum AutomaticPlaneResolver {
-    static let longDistanceThreshold: CLLocationDistance = 1_000_000
-    static let observedHopMinimumDistance: CLLocationDistance = 150_000
-    /// 360 km/h: faster than any train manages between two arbitrary points.
-    static let observedHopFlightSpeed: CLLocationSpeed = 100
-
-    /// Fastest average speed between consecutive recorded fixes at least 150 km
-    /// apart. Both fixes are observations, so the traveller covered that distance
-    /// in at most that time, however weak the inferred departure time is. Pass
-    /// captured fixes only, never synthetic place anchors or re-timed boundaries.
-    static func observedHopSpeed(in locations: [CLLocation]) -> CLLocationSpeed {
-        let accurate = locations
-            .filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 2_000 }
-            .sorted { $0.timestamp < $1.timestamp }
-        return zip(accurate, accurate.dropFirst()).reduce(0) { fastest, hop in
-            let distance = hop.1.distance(from: hop.0)
-            let duration = hop.1.timestamp.timeIntervalSince(hop.0.timestamp)
-            guard distance >= observedHopMinimumDistance, duration >= 60 else { return fastest }
-            return max(fastest, distance / duration)
-        }
-    }
-
-    static func resolve(_ evidence: FlightInferenceEvidence) -> TransportMode {
-        let route = evidence.terrestrialRouteEvidence
-
-        if evidence.directDistance > longDistanceThreshold
-            || evidence.observedHopSpeed >= observedHopFlightSpeed {
-            return .plane
-        }
-
-        if let routeMode = route.routeMode {
-            if routeFits(route, elapsedTime: evidence.elapsedTime) {
-                return routeMode
-            }
-            if !speedOnlyEvidenceIsStrongEnough(evidence) {
-                return terrestrialFallback(for: evidence.motionCandidate, routeMode: routeMode)
-            }
-        }
-
-        if route == .confirmedNoRoute,
-           evidence.directDistance > 10_000,
-           evidence.timingConfidence.permitsSpeedOnlyFlightInference,
-           evidence.motionCandidate != .walking,
-           evidence.motionCandidate != .cycling,
-           evidence.motionCandidate != .running {
-            return .plane
-        }
-
-        if evidence.motionCandidate != .plane,
-           speedOnlyEvidenceIsStrongEnough(evidence) {
-            return .plane
-        }
-
-        guard evidence.motionCandidate == .plane else {
-            return evidence.motionCandidate
-        }
-
-        // A local route with a weak/sparse interval is exactly the false-flight
-        // failure this policy is designed to reject.
-        if evidence.directDistance <= 10_000,
-           !evidence.timingConfidence.permitsSpeedOnlyFlightInference {
-            return route.routeMode ?? .unknown
-        }
-
-        if route == .confirmedNoRoute {
-            return evidence.timingConfidence == .unavailable ? .unknown : .plane
-        }
-
-        guard speedOnlyEvidenceIsStrongEnough(evidence) else {
-            return route.routeMode ?? .unknown
-        }
-
-        return .plane
-    }
-
-    private static func routeFits(
-        _ route: TerrestrialRouteEvidence,
-        elapsedTime: TimeInterval
-    ) -> Bool {
-        guard case .routeFound(_, _, let expectedTravelTime) = route,
-              let expectedTravelTime,
-              expectedTravelTime > 0 else {
-            return route.routeMode != nil
-        }
-
-        // MapKit ETAs include normal stops and traffic. A route that fits with a
-        // generous margin is positive terrestrial evidence, not flight evidence.
-        return elapsedTime >= expectedTravelTime * 0.55
-    }
-
-    private static func speedOnlyEvidenceIsStrongEnough(_ evidence: FlightInferenceEvidence) -> Bool {
-        guard evidence.timingConfidence.permitsSpeedOnlyFlightInference,
-              evidence.elapsedTime > 0,
-              evidence.directDistance > 10_000 else { return false }
-
-        let medianSpeed = median(evidence.observedSpeeds)
-        let derivedSpeed = evidence.directDistance / evidence.elapsedTime
-        let robustSpeed = max(medianSpeed, derivedSpeed)
-        let terrestrialMaximum = maximumPlausibleTerrestrialSpeed(for: evidence.directDistance)
-
-        // Require both a meaningful geographic scale and a clear gap above the
-        // fastest plausible surface journey. One outlier cannot satisfy this.
-        return evidence.directDistance >= 25_000
-            && robustSpeed > terrestrialMaximum * 1.35
-            && (
-                evidence.observedSpeeds.count >= 2
-                    || medianSpeed >= 80
-                    || (derivedSpeed > terrestrialMaximum * 1.8 && evidence.motionCandidate != .plane)
-            )
-    }
-
-    private static func maximumPlausibleTerrestrialSpeed(for distance: CLLocationDistance) -> CLLocationSpeed {
-        switch distance {
-        case ..<250_000: return 180 / 3.6
-        case ..<700_000: return 320 / 3.6
-        default: return 380 / 3.6
-        }
-    }
-
-    private static func terrestrialFallback(
-        for candidate: TransportMode,
-        routeMode: TransportMode
-    ) -> TransportMode {
-        if routeMode != .plane { return routeMode }
-        return candidate == .plane ? .unknown : candidate
-    }
-
-    private static func median(_ values: [CLLocationSpeed]) -> CLLocationSpeed {
-        guard !values.isEmpty else { return 0 }
-        let sorted = values.sorted()
-        let middle = sorted.count / 2
-        return sorted.count.isMultiple(of: 2)
-            ? (sorted[middle - 1] + sorted[middle]) / 2
-            : sorted[middle]
-    }
-}
-
-protocol TerrestrialRouteFeasibilityProber: Sendable {
-    func probe(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D, directDistance: CLLocationDistance) async -> TerrestrialRouteEvidence
-}
-
-struct MapKitTerrestrialRouteProbe: TerrestrialRouteFeasibilityProber, Sendable {
-    func probe(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D, directDistance: CLLocationDistance) async -> TerrestrialRouteEvidence {
-        let modes: [MKDirectionsTransportType]
-        if directDistance <= 10_000 {
-            modes = [.walking, .automobile]
-        } else if directDistance <= 80_000 {
-            modes = [.automobile, .walking]
-        } else {
-            modes = [.automobile, .transit]
-        }
-
-        var sawConfirmedNoRoute = false
-        for mode in modes {
-            let request = MKDirections.Request()
-            request.source = MKMapItem(placemark: MKPlacemark(coordinate: from))
-            request.destination = MKMapItem(placemark: MKPlacemark(coordinate: to))
-            request.transportType = mode
-            request.requestsAlternateRoutes = false
-
-            do {
-                let response = try await MKDirections(request: request).calculate()
-                if let route = response.routes.first {
-                    return .routeFound(
-                        mode: Self.transportMode(for: mode),
-                        distance: route.distance,
-                        expectedTravelTime: route.expectedTravelTime
-                    )
-                }
-                sawConfirmedNoRoute = true
-            } catch let error as MKError {
-                if error.code == .directionsNotFound {
-                    sawConfirmedNoRoute = true
-                    continue
-                }
-                return .unavailableOrTransientFailure
-            } catch {
-                return .unavailableOrTransientFailure
-            }
-        }
-
-        return sawConfirmedNoRoute ? .confirmedNoRoute : .unavailableOrTransientFailure
-    }
-
-    private static func transportMode(for type: MKDirectionsTransportType) -> TransportMode {
-        if type == .walking { return .walking }
-        if type == .transit { return .train }
-        return .automotive
     }
 }
 
@@ -586,40 +289,10 @@ final class CoreMotionTransportClassifier: MotionClassifier {
     private let pedometer = CMPedometer()
 
     func classifyTransport(start: Date, end: Date, locations: [CLLocation]) async -> TransportMode {
-        guard let evidence = await classifyEvidence(
-            start: start,
-            end: end,
-            locations: locations,
-            timingConfidence: .high
-        ) else {
-            return .unknown
-        }
-        return AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: evidence))
-    }
-
-    func classifyEvidence(
-        start: Date,
-        end: Date,
-        locations: [CLLocation],
-        timingConfidence: TransportTimingConfidence
-    ) async -> MotionClassificationEvidence? {
-        guard end > start else { return nil }
-        let decision = TransportEvidenceResolver.resolve(
+        guard end > start else { return .unknown }
+        return TransportEvidenceResolver.resolve(
             motion: await activityIntervals(from: start, to: end), locations: locations, start: start, end: end
-        )
-        #if DEBUG
-        print("Transport evidence: mode=\(decision.mode.rawValue), source=\(decision.source.rawValue), "
-              + "coverage=\(Int(decision.motionCoverage * 100))%, excludedSpeeds=\(decision.excludedSpeedCount)")
-        #endif
-        let movement = TransportEvidenceResolver.movementLocations(locations, start: start, end: end)
-        return MotionClassificationEvidence(
-            motionCandidate: decision.mode,
-            observedSpeeds: movement.map(\.speed),
-            directDistance: TransportEvidenceResolver.straightLineDistance(movement),
-            elapsedTime: end.timeIntervalSince(start),
-            timingConfidence: timingConfidence,
-            observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(in: locations)
-        )
+        ).mode
     }
 
     func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval] {
@@ -701,7 +374,6 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private let placeNameResolver: PlaceNameResolver
     private let automaticallyFillsVisitGaps: () -> Bool
     private let routeMatchingScheduler: InferredMoveRouteMatchingScheduler?
-    private let terrestrialRouteProber: TerrestrialRouteFeasibilityProber
     private let sampleReconciliation: LocationSampleReconciliation
     private(set) var reconstructionDiagnostics = "Journey reconstruction v2: not run this session"
     private(set) var reconstructionHasProvisionalModes = false
@@ -732,7 +404,6 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         motionClassifier: MotionClassifier,
         placeNameResolver: PlaceNameResolver,
         routeMatchingScheduler: InferredMoveRouteMatchingScheduler? = nil,
-        terrestrialRouteProber: TerrestrialRouteFeasibilityProber = MapKitTerrestrialRouteProbe(),
         routeReconciliationInterval: Duration = .seconds(120),
         automaticallyFillsVisitGaps: @escaping () -> Bool = {
             VisitGapFillingSettings.isEnabled()
@@ -742,7 +413,6 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         self.motionClassifier = motionClassifier
         self.placeNameResolver = placeNameResolver
         self.routeMatchingScheduler = routeMatchingScheduler
-        self.terrestrialRouteProber = terrestrialRouteProber
         self.sampleReconciliation = LocationSampleReconciliation()
         self.automaticallyFillsVisitGaps = automaticallyFillsVisitGaps
         self.routeReconciliationInterval = routeReconciliationInterval
@@ -942,25 +612,19 @@ final class DefaultTimelineAssembler: TimelineAssembler {
 
         let endDate = visitPlace.arrivalDate
 
-        let departureInference: InferredDeparture
-        if let knownDeparture = previousPlace.departureDate {
-            departureInference = InferredDeparture(
-                date: knownDeparture,
-                confidence: .authoritative,
-                basis: .visitDeparture
-            )
-        } else {
-            let candidateSamples = try repository.samples(from: previousPlace.arrivalDate, to: endDate)
-            departureInference = inferredDepartureDate(
-                for: previousPlace,
-                endDate: endDate,
-                samples: candidateSamples
-            )
-            previousPlace.departureDate = departureInference.date
+        let knownDeparture = previousPlace.departureDate
+        if knownDeparture == nil {
+            // Left at the first fix away from the place; without one the time is unknown.
+            let origin = CLLocation(latitude: previousPlace.latitude, longitude: previousPlace.longitude)
+            let radius = max(previousPlace.horizontalAccuracy * 1.8, 80)
+            let firstAway = try repository.samples(from: previousPlace.arrivalDate, to: endDate)
+                .filter { (0...250).contains($0.horizontalAccuracy) && $0.asLocation.distance(from: origin) >= radius }
+                .map(\.timestamp).min()
+            previousPlace.departureDate = firstAway ?? previousPlace.arrivalDate
             previousPlace.departureIsInferred = true
         }
 
-        let candidateStartDate = departureInference.date
+        let candidateStartDate = previousPlace.departureDate ?? previousPlace.arrivalDate
         let startDate = min(max(candidateStartDate, previousPlace.arrivalDate), endDate)
 
         guard endDate > startDate else { return false }
@@ -977,57 +641,14 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         let observedMotion = await motionClassifier.activityIntervals(from: startDate, to: endDate)
         let motion = try repository.motionEvidence(recording: observedMotion, from: startDate, to: endDate)
             .intervals(for: "")
-        let classifierEvidence: MotionClassificationEvidence?
-        if motion.isEmpty {
-            classifierEvidence = await motionClassifier.classifyEvidence(
-                start: startDate,
-                end: endDate,
-                locations: movementLocations,
-                timingConfidence: departureInference.confidence
-            )
-        } else {
-            // The synthetic place anchors carry no speed, so they stay geometry.
-            let decision = TransportEvidenceResolver.resolve(
+        var transportMode = motion.isEmpty
+            ? await motionClassifier.classifyTransport(start: startDate, end: endDate, locations: movementLocations)
+            : TransportEvidenceResolver.resolve(
                 motion: motion, locations: movementLocations, start: startDate, end: endDate
-            )
-            classifierEvidence = MotionClassificationEvidence(
-                motionCandidate: decision.mode,
-                observedSpeeds: movementLocations.map(\.speed),
-                directDistance: TransportEvidenceResolver.straightLineDistance(movementLocations),
-                elapsedTime: endDate.timeIntervalSince(startDate),
-                timingConfidence: departureInference.confidence,
-                observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(
-                    in: betweenSamples.map { JourneyEvidenceSegmentation.location(TimelineSampleSnapshot($0)) }
-                )
-            )
-        }
-        var transportMode: TransportMode
-        if let classifierEvidence {
-            let directDistance = classifierEvidence.directDistance
-            let routeEvidence: TerrestrialRouteEvidence
-            if classifierEvidence.motionCandidate == .plane,
-               directDistance <= AutomaticPlaneResolver.longDistanceThreshold {
-                routeEvidence = await terrestrialRouteProber.probe(
-                    from: previousPlace.coordinate,
-                    to: visitPlace.coordinate,
-                    directDistance: directDistance
-                )
-            } else {
-                routeEvidence = .notChecked
-            }
-
-            transportMode = AutomaticPlaneResolver.resolve(
-                FlightInferenceEvidence(
-                    motion: classifierEvidence,
-                    terrestrialRouteEvidence: routeEvidence
-                )
-            )
-        } else {
-            transportMode = await motionClassifier.classifyTransport(
-                start: startDate,
-                end: endDate,
-                locations: movementLocations
-            )
+            ).mode
+        // An estimated departure must not make the trip look faster than it was.
+        if AutomaticPlaneResolver.isFlight(knownDeparture == nil ? Array(movementLocations.dropFirst()) : movementLocations) {
+            transportMode = .plane
         }
 
         // Repository upsert remains the final reconciliation boundary. This
@@ -1273,73 +894,6 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         return zip(locations, locations.dropFirst()).reduce(0) { partialResult, pair in
             partialResult + pair.0.distance(from: pair.1)
         }
-    }
-
-    private func inferredDepartureDate(
-        for place: VisitPlace,
-        endDate: Date,
-        samples: [LocationSample]
-    ) -> InferredDeparture {
-        let sortedSamples = samples.sorted(by: { $0.timestamp < $1.timestamp })
-        let departureRadius = max(place.horizontalAccuracy * 1.8, 80)
-        let placeLocation = CLLocation(latitude: place.latitude, longitude: place.longitude)
-        let validSamples = sortedSamples.filter {
-            $0.timestamp >= place.arrivalDate
-                && $0.timestamp <= endDate
-                && $0.horizontalAccuracy >= 0
-                && $0.horizontalAccuracy <= 250
-        }
-
-        if let firstAwaySample = validSamples.first(where: { sample in
-            let sampleLocation = sample.asLocation
-            return sampleLocation.distance(from: placeLocation) >= departureRadius
-        }) {
-            let prior = validSamples.last(where: { $0.timestamp < firstAwaySample.timestamp })
-            let hasReliableBracket = prior != nil
-                && firstAwaySample.horizontalAccuracy <= 80
-                && abs(firstAwaySample.speed) >= 0
-
-            if let prior, hasReliableBracket {
-                // Interpolate only when two nearby observations bracket the
-                // radius crossing. This preserves genuine short moves while
-                // avoiding the old “late callback == departure” assumption.
-                let interval = firstAwaySample.timestamp.timeIntervalSince(prior.timestamp)
-                let distance = prior.asLocation.distance(from: firstAwaySample.asLocation)
-                let priorDistance = prior.asLocation.distance(from: placeLocation)
-                let fraction = distance > 0
-                    ? min(max((departureRadius - priorDistance) / distance, 0), 1)
-                    : 0
-                return InferredDeparture(
-                    date: max(place.arrivalDate, min(prior.timestamp.addingTimeInterval(interval * fraction), endDate)),
-                    confidence: .medium,
-                    basis: .interpolatedSparseSamples
-                )
-            }
-
-            if firstAwaySample.horizontalAccuracy <= 30,
-               firstAwaySample.speed >= 0,
-               firstAwaySample.speed <= 20 {
-                return InferredDeparture(
-                    date: firstAwaySample.timestamp,
-                    confidence: .medium,
-                    basis: .firstObservedMovement
-                )
-            }
-
-            let boundedLead = min(max(endDate.timeIntervalSince(firstAwaySample.timestamp), 5 * 60), 30 * 60)
-            let estimate = max(place.arrivalDate, firstAwaySample.timestamp.addingTimeInterval(-boundedLead))
-            return InferredDeparture(
-                date: min(estimate, endDate),
-                confidence: .low,
-                basis: .firstObservedMovement
-            )
-        }
-
-        if validSamples.isEmpty {
-            return InferredDeparture(date: place.arrivalDate, confidence: .unavailable, basis: .weakFallback)
-        }
-
-        return InferredDeparture(date: place.arrivalDate, confidence: .low, basis: .weakFallback)
     }
 
     private func fillAutomaticPlaceLabelIfNeeded(for place: VisitPlace) async {

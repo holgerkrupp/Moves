@@ -74,17 +74,12 @@ Respect any explicit, narrower project requirement that applies to the task. Do 
 - A `Date` is an absolute instant. Use it for ordering, duration, overlap, and
   merge validation; never derive elapsed time from local calendar labels.
 - A sparse significant-location sample is an observation, not an exact departure
-  timestamp. Preserve `VisitPlace.departureDate` when it is authoritative and
-  carry weak inferred timing confidence into automatic transport resolution.
-- Automatic `.plane` is decided only by `AutomaticPlaneResolver`. Generic motion
-  speed bucketing may produce a candidate but must not be treated as final flight
-  evidence on its own.
-- Direct distance above 1,000 km is sufficient automatic flight evidence. Below
-  that threshold, use trustworthy elapsed time and/or a confirmed terrestrial
-  route result. Offline, throttled, cancelled, timed-out, and transient MapKit
-  failures are insufficient evidence, not “no route”.
-- Probe short terrestrial candidates with walking/cycling-capable routing before
-  final Plane classification. A valid terrestrial route prevents a flight label.
+  timestamp. Preserve `VisitPlace.departureDate` when it is authoritative, and
+  never derive a speed from an inferred departure.
+- Automatic `.plane` is decided only by `AutomaticPlaneResolver.isFlight`, from
+  captured fixes alone: more than 1,000 km between the ends, two neighbouring
+  fixes at least 150 km apart at 360 km/h or more, or that speed recorded at two
+  points at least 25 km apart. No route is requested to confirm or reject it.
 - A manual choice, imported declared mode, Health workout mode, or other explicit
   user metadata is authoritative and must not be rewritten by maintenance.
 - Flight merge keeps one canonical `MoveSegment` owned by its absolute departure

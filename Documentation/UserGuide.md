@@ -90,8 +90,9 @@ a drive. A newly recorded train ride therefore appears as a drive until you
 reconstruct that day. A saved train label stays when the tracks cannot be
 loaded.
 
-Two recorded fixes at least 150 km apart that imply more than 360 km/h mark the
-trip as a flight, even when the exact departure time is unknown. When motion
+A trip is a flight when it covers more than 1,000 km, when two recorded fixes at
+least 150 km apart imply 360 km/h or more, or when that speed was recorded at two
+points at least 25 km apart. Nothing is sent to Apple Maps to check this. When motion
 history only shows the takeoff, the flight lasts until the first fix at the
 destination. A stay close to a major airport from Moves' built-in list suggests
 the airport name. A stay there that has no name is titled with the airport

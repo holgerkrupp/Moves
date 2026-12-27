@@ -620,6 +620,16 @@
         }
       }
     },
+    "A trip is a flight when it covers more than 1,000 km, when only an aircraft could connect two of its recorded fixes in time, or when fixes keep showing the speed of an aircraft." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine Strecke gilt als Flug, wenn sie mehr als 1.000 km lang ist, wenn nur ein Flugzeug zwei ihrer aufgezeichneten Standortpunkte rechtzeitig verbinden konnte oder wenn mehrere Standortpunkte die Geschwindigkeit eines Flugzeugs zeigen."
+          }
+        }
+      }
+    },
     "A visit can have a label for that occurrence. A Regular Place is a saved named area, such as Home or Work, that can match visits within its radius." : {
       "localizations" : {
         "de" : {

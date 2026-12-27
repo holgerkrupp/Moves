@@ -188,13 +188,39 @@ enum MotionEvidenceCodec {
     }
 }
 
-/// Combines Core Motion history and GPS fixes into one transport candidate. It
-/// is deterministic from its inputs and shared by live, gap-fill and historical
-/// classification. A `.plane` result is only a candidate:
-/// `AutomaticPlaneResolver` remains the sole plane decision-maker.
+/// The only rule that calls a recorded trip a flight. Pass captured fixes, never re-timed ones.
+enum AutomaticPlaneResolver {
+    static let longDistanceThreshold: CLLocationDistance = 1_000_000
+    static let observedHopMinimumDistance: CLLocationDistance = 150_000
+    /// 360 km/h: faster than any train manages between two arbitrary points.
+    static let observedHopFlightSpeed: CLLocationSpeed = 100
+    private static let sustainedFlightDistance: CLLocationDistance = 25_000
+
+    /// More than 1,000 km apart, two neighbouring fixes that only an aircraft could connect,
+    /// or flight speed recorded at two points at least 25 km apart.
+    static func isFlight(_ captured: [CLLocation]) -> Bool {
+        let fixes = captured.filter { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 2_000 }
+            .sorted { $0.timestamp < $1.timestamp }
+        guard let first = fixes.first, let last = fixes.last else { return false }
+        if first.distance(from: last) > longDistanceThreshold { return true }
+        if zip(fixes, fixes.dropFirst()).contains(where: { previous, next in
+            let distance = next.distance(from: previous)
+            let duration = next.timestamp.timeIntervalSince(previous.timestamp)
+            return distance >= observedHopMinimumDistance && duration >= 60
+                && distance / duration >= observedHopFlightSpeed
+        }) { return true }
+        let fast = fixes.filter { $0.speed >= observedHopFlightSpeed && $0.speed <= 400 }
+        guard let start = fast.first, let end = fast.last else { return false }
+        return start.distance(from: end) >= sustainedFlightDistance
+    }
+}
+
+/// Combines Core Motion history and GPS fixes into one transport mode: what iOS reported for
+/// most of the trip, or else what the speed suggests. One check replaces a mode that the recorded
+/// speed rules out. It never answers `.plane`; `AutomaticPlaneResolver` decides that.
 enum TransportEvidenceResolver {
     struct Decision: Sendable, Equatable {
-        enum Source: String, Sendable { case motion, gps, sustainedWalkingCorrection, speedPlausibility, insufficient }
+        enum Source: String, Sendable { case motion, gps, speedPlausibility, insufficient }
         let mode: TransportMode
         let source: Source
         let motionCoverage: Double   // fraction of the leg with a positive (non-unknown) motion label
@@ -233,66 +259,37 @@ enum TransportEvidenceResolver {
             let time = reliable[mode, default: 0]
             return time >= minimumSupportedActivityDuration && time >= duration * 0.25
         }
-        // Ties must not depend on dictionary ordering.
-        let ranked = scores.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key.rawValue < $1.key.rawValue }
+        // Rest is no way to travel. Ties must not depend on dictionary ordering.
+        let ranked = scores.filter { $0.key != .stationary }
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key.rawValue < $1.key.rawValue }
             .map(\.key)
-
+        // A few steps before a long wait or ride do not name the trip.
+        let reported = ranked.first.flatMap { mode in
+            isSupported(mode) || scores[.stationary, default: 0] < scores[mode, default: 0] ? mode : nil
+        }
         let gps = gpsCandidate(locations: movement)
-        let distance = totalDistance(movement)
-        var mode = ranked.first ?? gps
-        var source: Decision.Source = ranked.isEmpty ? .gps : .motion
-        // Stops inside a leg must not outvote well-supported travel.
-        if mode == .stationary, distance >= minimumDistanceForNonStationaryOverride,
-           let travel = ranked.first(where: { $0 != .stationary && isSupported($0) }) {
-            mode = travel
-        }
+        var mode = reported ?? gps
+        var source: Decision.Source = reported == nil ? .gps : .motion
+        // Two sparse readings cannot tell running from walking or cycling.
+        if reported == nil, mode == .running, speeds.count < 3 { mode = .unknown }
 
-        // Core Motion can report the drive which preceded a walk. A sustained,
-        // well-observed walking-speed trace outweighs that stale label, but not
-        // supported cycling or running: sparse bike fixes look like walking.
-        let mayBeWalking = mode == .automotive
-            || ((mode == .running || mode == .cycling) && !isSupported(mode))
-            || (mode == .stationary && gps == .automotive)
-            || (mode == .unknown && ranked.isEmpty)
-        if mayBeWalking, isSustainedWalking(movement) {
-            mode = .walking
-            source = .sustainedWalkingCorrection
-        } else if mode == .stationary, distance >= minimumDistanceForNonStationaryOverride {
-            source = .gps
-            if gps != .stationary && gps != .unknown {
-                mode = gps
-            } else {
-                switch speeds.max() ?? -1 {
-                case 9...: mode = .automotive
-                case 4.5...: mode = .cycling
-                case 2.0...: mode = .running
-                case 0.8...: mode = .walking
-                default:
-                    let direct = straightLineDistance(movement)
-                    mode = direct >= 1_500 ? .automotive : (direct >= 500 ? .cycling : .walking)
-                }
-            }
-        } else if ranked.isEmpty, mode == .running, speeds.count < 3 {
-            // Two sparse readings cannot tell running from walking or cycling.
-            mode = .unknown
-        }
-
+        // Core Motion can keep reporting the drive before a walk, or steps aboard a vehicle.
+        // Slow but supported cycling or running is no contradiction: sparse bike fixes look like walking.
         var exceedsHumanSpeed = false
-        if source == .motion, mode == .walking || mode == .running,
-           let speed = sustainedSpeedBeyondHumanRange(locations, start: start, end: end) {
-            // Core Motion can keep reporting steps or a walk aboard a vehicle.
+        let isDoubtful = mode == .automotive || mode == .unknown
+            || ((mode == .running || mode == .cycling) && !isSupported(mode))
+        if isDoubtful, isSustainedWalking(movement) {
+            mode = .walking
+            source = .speedPlausibility
+        } else if source == .motion, mode == .walking || mode == .running,
+                  let speed = sustainedSpeedBeyondHumanRange(locations, start: start, end: end) {
             exceedsHumanSpeed = true
             source = .speedPlausibility
             mode = ranked.first {
                 ($0 == .automotive || ($0 == .cycling && speed <= 14)) && reliable[$0, default: 0] >= 60
-            } ?? ([.cycling, .automotive, .train, .plane].contains(gps) ? gps : .unknown)
+            } ?? ([.cycling, .automotive].contains(gps) ? gps : .unknown)
         }
-
-        let refined = refinedLongDistanceCandidate(for: mode, fallback: gps, locations: movement)
-        if refined != mode {
-            mode = refined
-            source = .gps
-        }
+        if mode == .stationary { mode = .unknown }
         return Decision(mode: mode, source: mode == .unknown ? .insufficient : source,
                         motionCoverage: min(covered / duration, 1),
                         excludedSpeedCount: locations.count - speeds.count,
@@ -379,8 +376,7 @@ enum TransportEvidenceResolver {
             return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
         }
         var speeds = ordered.map(\.speed).filter { $0.isFinite && $0 >= 0 && $0 <= 400 }
-        // A solitary implausibly high sensor value does not establish flight.
-        // Real sustained flight still reaches the existing plane resolver.
+        // Ignore a solitary implausibly high sensor value.
         if speeds.filter({ $0 >= 75 }).count == 1, median(derived) < 55 {
             speeds.removeAll { $0 >= 75 }
         }
@@ -407,8 +403,7 @@ enum TransportEvidenceResolver {
         case ..<4.5: return .running
         case ..<9.0: return .cycling
         // Speed cannot tell a car from a train; only the tracks can.
-        case ..<75: return .automotive
-        default: return .plane
+        default: return .automotive
         }
     }
 
@@ -426,52 +421,8 @@ enum TransportEvidenceResolver {
         return (0.7...2.2).contains(median)
     }
 
-    /// September 2026's working live heuristic, now applied independently to
-    /// segmented legs. Motorized results are candidates rather than proof of a
-    /// particular network; optional route evidence may corroborate them later.
-    static func refinedLongDistanceCandidate(
-        for candidate: TransportMode,
-        fallback: TransportMode,
-        locations: [CLLocation]
-    ) -> TransportMode {
-        switch candidate {
-        case .walking, .running, .swimming, .cycling, .train, .plane, .boat:
-            return candidate
-        case .stationary, .automotive, .motorcycle, .unknown:
-            break
-        }
-        let directDistance = straightLineDistance(locations)
-        let averageSpeed = Self.averageSpeed(for: locations)
-        let maxObservedSpeed = Self.maxObservedSpeed(for: locations)
-        let baseline = candidate == .stationary ? fallback : candidate
-        if maxObservedSpeed >= 80 || averageSpeed >= 55 ||
-            (directDistance >= 120_000 && averageSpeed >= 40) {
-            return .plane // candidate only; AutomaticPlaneResolver decides
-        }
-        return candidate
-    }
-
     private static func totalDistance(_ locations: [CLLocation]) -> CLLocationDistance {
         zip(locations, locations.dropFirst()).reduce(0) { $0 + $1.0.distance(from: $1.1) }
-    }
-
-    private static func averageSpeed(for locations: [CLLocation]) -> CLLocationSpeed {
-        let validSpeeds = locations.map(\.speed).filter { $0 >= 0 }
-        if !validSpeeds.isEmpty {
-            return validSpeeds.reduce(0, +) / Double(validSpeeds.count)
-        }
-        guard let first = locations.first, let last = locations.last,
-              last.timestamp > first.timestamp else { return 0 }
-        return first.distance(from: last) / last.timestamp.timeIntervalSince(first.timestamp)
-    }
-
-    private static func maxObservedSpeed(for locations: [CLLocation]) -> CLLocationSpeed {
-        locations.map(\.speed).filter { $0 >= 0 }.max() ?? 0
-    }
-
-    static func straightLineDistance(_ locations: [CLLocation]) -> CLLocationDistance {
-        guard let first = locations.first, let last = locations.last else { return 0 }
-        return first.distance(from: last)
     }
 }
 
@@ -1209,10 +1160,10 @@ final class LocationSampleReconciliation {
                 captured, start: window.startDate, end: window.endDate
             )
             var decision: TransportEvidenceResolver.Decision?
-            let evidence: MotionClassificationEvidence?
+            var mode: TransportMode
             if motion.isEmpty && isLocal {
-                evidence = await motionClassifier.classifyEvidence(
-                    start: window.startDate, end: window.endDate, locations: captured, timingConfidence: .low
+                mode = await motionClassifier.classifyTransport(
+                    start: window.startDate, end: window.endDate, locations: captured
                 )
             } else {
                 // Reuse the segmentation query instead of asking Core Motion again.
@@ -1220,26 +1171,9 @@ final class LocationSampleReconciliation {
                     motion: motion, locations: captured, start: window.startDate, end: window.endDate
                 )
                 decision = resolved
-                evidence = MotionClassificationEvidence(
-                    motionCandidate: resolved.mode, observedSpeeds: locations.map(\.speed),
-                    directDistance: TransportEvidenceResolver.straightLineDistance(locations),
-                    elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low,
-                    observedHopSpeed: AutomaticPlaneResolver.observedHopSpeed(in: captured)
-                )
+                mode = resolved.mode
             }
-            var mode: TransportMode
-            if let evidence {
-                mode = AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: evidence))
-            } else {
-                let candidate = await motionClassifier.classifyTransport(
-                    start: window.startDate, end: window.endDate, locations: captured
-                )
-                let direct = TransportEvidenceResolver.straightLineDistance(locations)
-                mode = AutomaticPlaneResolver.resolve(FlightInferenceEvidence(motion: MotionClassificationEvidence(
-                    motionCandidate: candidate, observedSpeeds: locations.map(\.speed), directDistance: direct,
-                    elapsedTime: window.endDate.timeIntervalSince(window.startDate), timingConfidence: .low
-                )))
-            }
+            if AutomaticPlaneResolver.isFlight(captured) { mode = .plane }
             // A motorized leg is a train only when its fixes lie on railway
             // tracks; otherwise it stays a provisional drive.
             let interval = window.endDate.timeIntervalSince(window.startDate)
