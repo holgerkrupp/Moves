@@ -630,7 +630,15 @@ struct DayTimelinePageContent: View {
             MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
             return
         }
-        let cache = Self.makePresentationCache(for: dayTimeline, source: DayPresentationValueSource(snapshot), mode: request.mode)
+        // Elevation and motion-only walks arrive after the rows. Until they do, keep the
+        // ones already on screen, so a refresh does not blink them out and back in.
+        let keptMotion = MotionOnlyWalks.stillUnexplained(presentationCache.motionOnlyMoves, by: snapshot.moves)
+        var provisional = snapshot
+        provisional.moves += keptMotion
+        let cache = Self.makePresentationCache(
+            for: dayTimeline, source: DayPresentationValueSource(provisional), mode: request.mode,
+            elevationProfile: presentationCache.elevationProfile
+        )
         publish(cache, request: request, persistPreview: false)
         MovesStartupInstrumentation.signposter.endInterval("selectedDayPresentationFetchAndBuild", state)
         MovesStartupInstrumentation.event("selectedDayPresentationEnd")
@@ -649,7 +657,7 @@ struct DayTimelinePageContent: View {
         var supplemented = snapshot
         supplemented.moves += motion
         let final: DayTimelinePresentationCache
-        if motion.isEmpty {
+        if motion.isEmpty, keptMotion.isEmpty {
             var value = cache
             value.elevationProfile = profile
             value.supplementsLoaded = true
@@ -1661,14 +1669,14 @@ struct DayElevationSample: Sendable, Equatable {
     let elevationMeters: Double
 }
 
-struct DayElevationPoint: Identifiable, Sendable, Equatable {
+struct DayElevationPoint: Identifiable, Codable, Sendable, Equatable {
     let timestamp: Date
     let elevationMeters: Double
 
     var id: Date { timestamp }
 }
 
-struct DayElevationSegment: Identifiable, Sendable, Equatable {
+struct DayElevationSegment: Identifiable, Codable, Sendable, Equatable {
     let points: [DayElevationPoint]
 
     var id: String {
@@ -1677,7 +1685,7 @@ struct DayElevationSegment: Identifiable, Sendable, Equatable {
     }
 }
 
-struct DayElevationProfile: Sendable, Equatable {
+struct DayElevationProfile: Codable, Sendable, Equatable {
     let segments: [DayElevationSegment]
     let minimumElevationMeters: Double
     let maximumElevationMeters: Double
@@ -2257,6 +2265,13 @@ private struct DayTimelinePresentationCache: Sendable {
     var formattingLocale = Locale.current
     var formattingTimeZone = TimelineDisplayZone.archiveIdentifier
 
+    var motionOnlyMoves: [TimelineMoveSnapshot] {
+        timelineRows.compactMap { row in
+            guard case .move(let move) = row.entry, move.isMotionOnlyEpisode == true else { return nil }
+            return move
+        }
+    }
+
     func reformattedIfNeeded() -> Self {
         guard formattingLocale != .current || formattingTimeZone != TimelineDisplayZone.archiveIdentifier else { return self }
         var refreshed = self
@@ -2285,6 +2300,7 @@ private struct LastKnownTimelinePresentation: Codable {
     let sampleCount: Int
     let omittedMoveCount: Int
     let hasImportedRouteData: Bool
+    var elevationProfile: DayElevationProfile? = nil
     let map: LastKnownMapPresentation?
 }
 
@@ -2676,6 +2692,7 @@ private actor TimelinePresentationDiskIO {
             sampleCount: timeline?.sampleCount ?? existing?.sampleCount ?? 0,
             omittedMoveCount: timeline?.omittedMoveCount ?? existing?.omittedMoveCount ?? 0,
             hasImportedRouteData: timeline?.hasImportedRouteData ?? existing?.hasImportedRouteData ?? false,
+            elevationProfile: timeline.map(\.elevationProfile) ?? existing?.elevationProfile,
             map: map.map(LastKnownMapPresentation.init) ?? existing?.map
         )
 
@@ -2744,7 +2761,7 @@ private actor TimelinePresentationDiskIO {
                     distanceMeters: metric.distanceMeters
                 )
             },
-            elevationProfile: nil,
+            elevationProfile: archive.elevationProfile,
             latestSample: archive.rows.compactMap { $0.sample }.max { $0.timestamp < $1.timestamp },
             sampleCount: archive.sampleCount,
             omittedMoveCount: archive.omittedMoveCount,

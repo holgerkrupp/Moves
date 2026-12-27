@@ -1909,6 +1909,21 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(episodes[0].end, base.addingTimeInterval(9 * 60))
     }
 
+    func testRefreshKeepsMotionOnlyWalksUntilARecordedMoveReplacesThem() {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        func walk(_ minute: Double) -> TimelineMoveSnapshot {
+            let start = base.addingTimeInterval(minute * 60)
+            return TimelineMoveSnapshot(
+                motionOnly: MotionOnlyEpisode(start: start, end: start.addingTimeInterval(600), mode: .walking),
+                deviceIdentifier: "phone", dayKey: "2027-01-15"
+            )
+        }
+        let walks = [walk(0), walk(60)]
+
+        XCTAssertEqual(MotionOnlyWalks.stillUnexplained(walks, by: []).map(\.id), walks.map(\.id))
+        XCTAssertEqual(MotionOnlyWalks.stillUnexplained(walks, by: [walk(65)]).map(\.id), [walks[0].id])
+    }
+
     func testMotionOnlyWalkNeedsDistanceOrTimeAndRowsCannotBeOpened() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var short = MotionOnlyEpisode(start: start, end: start.addingTimeInterval(240), mode: .walking)

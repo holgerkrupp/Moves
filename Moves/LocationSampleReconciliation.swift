@@ -1664,6 +1664,25 @@ enum MotionOnlyWalks {
         return episode.end.timeIntervalSince(episode.start) >= minimumDurationWithoutDistance
     }
 
+    /// Time that recorded moves account for, with some slack around each one.
+    private static func explainedTime(of moves: [TimelineMoveSnapshot]) -> [DateInterval] {
+        moves.map {
+            DateInterval(start: $0.startDate.addingTimeInterval(-120),
+                         end: max($0.endDate, $0.startDate).addingTimeInterval(120))
+        }
+    }
+
+    /// Walks from an earlier load that no recorded move has replaced since.
+    static func stillUnexplained(
+        _ walks: [TimelineMoveSnapshot], by recorded: [TimelineMoveSnapshot]
+    ) -> [TimelineMoveSnapshot] {
+        let covered = explainedTime(of: recorded)
+        return walks.filter { walk in
+            let episode = DateInterval(start: walk.startDate, end: max(walk.endDate, walk.startDate))
+            return !covered.contains { $0.intersects(episode) }
+        }
+    }
+
     /// Deterministic, so a row keeps its identity from one load to the next.
     static func identifier(for start: Date) -> UUID {
         var bytes = [UInt8](repeating: 0, count: 16)
@@ -1688,8 +1707,7 @@ enum MotionOnlyWalks {
         let classifier = CoreMotionTransportClassifier()
         let intervals = await classifier.activityIntervals(from: window.start, to: end)
         guard !Task.isCancelled else { return [] }
-        let covered = snapshot.moves.map { DateInterval(start: $0.startDate, end: max($0.endDate, $0.startDate)) }
-            .map { DateInterval(start: $0.start.addingTimeInterval(-120), end: $0.end.addingTimeInterval(120)) }
+        let covered = explainedTime(of: snapshot.moves)
         var result: [TimelineMoveSnapshot] = []
         for var episode in candidates(from: intervals, excluding: covered) {
             guard !Task.isCancelled else { return [] }
