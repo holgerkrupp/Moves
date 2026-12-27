@@ -30,8 +30,11 @@ struct MovesRouteTrackingLiveActivityWidget: Widget {
                 }
             }
             .padding()
-            .activityBackgroundTint(Color(.systemBackground))
-            .activitySystemActionForegroundColor(.primary)
+            // The system resolves text and background separately, which can end in white on white.
+            // Dark glass with light text stays readable, also on the dimmed Lock Screen.
+            .environment(\.colorScheme, .dark)
+            .activityBackgroundTint(.black.opacity(0.5))
+            .activitySystemActionForegroundColor(.white)
             .widgetURL(URL(string: "moves://tracking"))
         } dynamicIsland: { context in
             DynamicIsland {
