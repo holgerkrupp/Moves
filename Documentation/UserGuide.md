@@ -295,12 +295,15 @@ fixes, explicit edits, comments, imported geometry, and Health routes. It does n
 request new GPS fixes or rewrite all historical days. **Fill Missing Moves** and
 automatic reconstruction remain conservative around existing history.
 
-Movement and stationary windows use timestamped fixes, observed visits and available
-historical motion evidence. Each supported leg is classified separately. Inferred
-stops describe observed stationary intervals, not verified venue identities or exact
-arrival/departure times. The live mode estimates from the 13 September 2026 baseline (`6d7b73cd`) are
-applied separately to each leg. Unavailable corroborating routes retain a provisional
-motorized estimate; insufficient observations may still leave legs Unknown. Rail estimates use independent geographic evidence. During confirmed reconstruction, Moves can query map areas from OpenStreetMap via Overpass and compare accurate observations against railway tracks. Background capture uses already cached railway evidence without fetching new areas. Requests disclose the queried area to overpass-api.de; for a trip too large for one request these are small areas that roughly show its course. Timestamps and device identifiers are not sent. Unavailable or throttled services leave the trip as a drive, or keep an existing train label. Train geometry keeps the observed anchors unless Draw train trips along the tracks is on; matched points never become raw GPS data. Coarse fixes remain in the evidence but do not become precise route anchors. Long unobserved gaps do not become travel. A slow arrival and nearby later departure can bracket a Possible stay, shown with an approximate duration and a wider location uncertainty; this does not prove a particular venue. Signed-device mixed-mode validation is tracked in #199.
+Each day is split into stays and trips by one rule. A stay is a visit reported by
+iOS, or fixes that remain at one place for ten minutes; five are enough when
+motion history or the recorded speeds show that you rested. Everything between
+two stays is one trip, so shorter stops belong to it. A walk of several minutes
+to or from a car or bicycle is still separated. Each trip takes the transport
+mode iOS reported for most of it, or else one that fits its speed. A long time
+without a change of place, a visit or motion history stays empty: Moves does not
+guess. Inferred stops describe observed stationary intervals, not verified venue
+identities or exact arrival/departure times. Rail estimates use independent geographic evidence. During confirmed reconstruction, Moves can query map areas from OpenStreetMap via Overpass and compare accurate observations against railway tracks. Background capture uses already cached railway evidence without fetching new areas. Requests disclose the queried area to overpass-api.de; for a trip too large for one request these are small areas that roughly show its course. Timestamps and device identifiers are not sent. Unavailable or throttled services leave the trip as a drive, or keep an existing train label. Train geometry keeps the observed anchors unless Draw train trips along the tracks is on; matched points never become raw GPS data. Coarse fixes remain in the evidence but do not become precise route anchors. Signed-device mixed-mode validation is tracked in #199.
 
 Railway evidence © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/). Railway geometry is used as classification evidence and, if you turn that on, to draw train trips; it is not saved as recorded GPS.
 

@@ -20,10 +20,6 @@ struct ReconstructedJourneyWindow: Sendable {
     let transportMode: TransportMode
     let confidence: JourneyWindowConfidence
     var stepCount: Int? = nil
-    /// Travel that only Core Motion saw: both bracketing fixes are at the same
-    /// place, so the window has no recorded geometry of its own.
-    var isMotionOnlyRoundTrip = false
-    var pedometerDistanceMeters: Double? = nil
     /// How the mode was chosen. Diagnostics only; never persisted.
     var evidence: TransportEvidenceResolver.Decision? = nil
     /// The railway tracks were not compared with this leg, so an existing train
@@ -488,351 +484,193 @@ final class RoadTraceEvidence {
     }
 }
 
-/// Bounded, device-separated movement/stay segmentation, independent of routing.
-/// A pair of equal endpoints hours apart does not prove continuous stationarity.
+/// Splits each installation's day into stays and trips, independent of routing.
+///
+/// - Stay: a visit reported by iOS, or fixes that remain at one place for ten minutes, five
+///   when motion history or the recorded speeds show rest.
+/// - Trip: everything between two stays. Within a hop that motion history shows was mostly spent
+///   at rest, only the active part is the trip.
+/// - Unobserved: a long hop without a change of place or motion history. Nothing is claimed.
+///
+/// Walks without any change of place come from motion history alone, see `MotionOnlyWalks`.
 enum JourneyEvidenceSegmentation {
     static let maximumUnobservedInterval: TimeInterval = 45 * 60
     static let minimumStayDuration: TimeInterval = 5 * 60
-    static let maximumStaySampleGap: TimeInterval = 20 * 60
+    static let minimumStayWithoutMotion: TimeInterval = 10 * 60
 
-    /// Every stored fix ends up in a window, but stays and trips are told apart on spaced
-    /// fixes: from one second to the next, even a car hardly seems to move.
     static func windows(
         samples: [TimelineSampleSnapshot],
         visits: [TimelinePlaceSnapshot] = [],
         motion: [MotionActivityInterval] = [],
         evidence: MotionEvidence? = nil
     ) -> [ReconstructedJourneyWindow] {
-        var spaced: [TimelineSampleSnapshot] = []
-        var between: [String: [TimelineSampleSnapshot]] = [:]
-        for (device, deviceSamples) in Dictionary(grouping: samples, by: \.deviceIdentifier) {
-            let split = spacedFixes(deviceSamples)
-            spaced += split.spaced
-            between[device] = split.between
-        }
-        var result = windows(spacedSamples: spaced, visits: visits, motion: motion, evidence: evidence)
-        for (device, fixes) in between where !fixes.isEmpty {
-            let indices = result.indices.filter { result[$0].samples.first?.deviceIdentifier == device }
-            guard let final = indices.last else { continue }
-            var added: [Int: [TimelineSampleSnapshot]] = [:]
-            var position = 0
-            for fix in fixes {
-                while position < indices.count - 1, result[indices[position]].endDate < fix.timestamp { position += 1 }
-                let index = position < indices.count ? indices[position] : final
-                added[index, default: []].append(fix)
-            }
-            for (index, fixes) in added {
-                result[index].samples = (result[index].samples + fixes).sorted { $0.timestamp < $1.timestamp }
-                let window = result[index]
-                // A spaced-out observation can still show a real excursion.
-                if window.isMotionOnlyRoundTrip, let origin = window.routeSamples.first,
-                   fixes.contains(where: {
-                       $0.timestamp >= window.startDate && $0.timestamp <= window.endDate
-                           && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 100
-                           && location(origin).distance(from: location($0))
-                               > max(25, origin.horizontalAccuracy + $0.horizontalAccuracy)
-                   }) {
-                    result[index].isMotionOnlyRoundTrip = false
-                }
-            }
-        }
-        return result
-    }
-
-    private static let evidenceSpacing: CLLocationDistance = 120
-    private static let evidenceInterval: TimeInterval = 5 * 60
-
-    private static func spacedFixes(
-        _ samples: [TimelineSampleSnapshot]
-    ) -> (spaced: [TimelineSampleSnapshot], between: [TimelineSampleSnapshot]) {
-        var spaced: [TimelineSampleSnapshot] = [], between: [TimelineSampleSnapshot] = []
-        let ordered = samples.sorted { $0.timestamp < $1.timestamp }
-        // The first and last fix of an observed stop mark exactly when it began and ended.
-        let stops = stayIntervals(points: ordered.filter {
-            $0.source.isOSLocationFix && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250
-        }, visits: [])
-        let arrivals = Set(stops.map(\.start)), departures = Set(stops.map(\.end))
-        for sample in ordered {
-            let isAccurate = sample.horizontalAccuracy >= 0 && sample.horizontalAccuracy <= 250
-            let here = location(sample)
-            if isAccurate, arrivals.contains(sample.timestamp) || departures.contains(sample.timestamp) {
-                // The approach just before the stop would look like a hop of its own.
-                if spaced.count > 1, let approach = spaced.last, arrivals.contains(sample.timestamp),
-                   !departures.contains(approach.timestamp),
-                   sample.timestamp.timeIntervalSince(approach.timestamp) < evidenceInterval,
-                   location(approach).distance(from: here) <= evidenceSpacing {
-                    spaced.removeLast()
-                    between.append(approach)
-                }
-                spaced.append(sample)
-                continue
-            }
-            let isRepeated = sample.source.isOSLocationFix && !sample.source.preservesRouteResolution
-                && spaced.reversed()
-                    .prefix { sample.timestamp.timeIntervalSince($0.timestamp) < evidenceInterval }
-                    .contains {
-                        (!isAccurate || ($0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 250))
-                            && location($0).distance(from: here) <= evidenceSpacing
-                    }
-            if isRepeated { between.append(sample) } else { spaced.append(sample) }
-        }
-        // A trip ends at its last fix, not up to 120 m before it.
-        if spaced.count > 1, let last = between.max(by: { $0.timestamp < $1.timestamp }), let kept = spaced.last, last.timestamp > kept.timestamp,
-           last.timestamp.timeIntervalSince(kept.timestamp) <= 60,
-           last.horizontalAccuracy >= 0, last.horizontalAccuracy <= max(kept.horizontalAccuracy, 50) {
-            spaced[spaced.count - 1] = last
-            between.removeAll { $0.id == last.id }
-            between.append(kept)
-        }
-        return (spaced, between.sorted { $0.timestamp < $1.timestamp })
-    }
-
-    private static func windows(
-        spacedSamples samples: [TimelineSampleSnapshot],
-        visits: [TimelinePlaceSnapshot],
-        motion: [MotionActivityInterval],
-        evidence: MotionEvidence?
-    ) -> [ReconstructedJourneyWindow] {
-        var result: [ReconstructedJourneyWindow] = []
-        for (device, deviceSamples) in Dictionary(grouping: samples, by: \.deviceIdentifier) {
-            let points = deviceSamples.filter {
+        Dictionary(grouping: samples, by: \.deviceIdentifier).flatMap { device, samples in
+            windows(points: samples.filter {
                 CLLocationCoordinate2DIsValid($0.coordinate)
                     && $0.timestamp.timeIntervalSinceReferenceDate.isFinite
                     && $0.horizontalAccuracy >= 0 && $0.source.isOSLocationFix
-            }.sorted { $0.timestamp < $1.timestamp }
-            guard points.count >= 2 else { continue }
-            let motion = evidence?.intervals(for: device) ?? motion
-            let anchorIndices = points.indices.filter { points[$0].horizontalAccuracy <= 250 }
-            guard anchorIndices.count >= 2 else {
-                let kind: JourneyWindowKind = points[points.count - 1].timestamp.timeIntervalSince(points[0].timestamp) > maximumUnobservedInterval
-                    ? .unobserved : .unknown
-                result.append(ReconstructedJourneyWindow(kind: kind, samples: points,
-                    startDate: points[0].timestamp, endDate: points[points.count - 1].timestamp,
-                    transportMode: .unknown, confidence: .weak))
-                continue
-            }
-            let anchors = anchorIndices.map { points[$0] }
-            let stays = stayIntervals(points: anchors, visits: visits.filter { $0.deviceIdentifier == device })
-            var deviceWindows: [ReconstructedJourneyWindow] = []
-            var runStart = 0
-            var runKind: JourneyWindowKind?
-            var runMode: TransportMode = .unknown
-            var pendingMode: TransportMode?
-            var pendingStart: Int?
-            // Set when travel starts later than the run's first observation.
-            var runStartDate: Date?
-            func appendStay(_ sample: TimelineSampleSnapshot, from start: Date, to end: Date) {
-                deviceWindows.append(ReconstructedJourneyWindow(
-                    kind: .stationary, samples: [sample], startDate: start, endDate: end,
-                    transportMode: .stationary, confidence: .supported
-                ))
-            }
-            func appendRun(through end: Int, endDate: Date? = nil, isMotionOnlyRoundTrip: Bool = false) {
-                guard let kind = runKind, end > runStart else { return }
-                let rawStart = anchorIndices[runStart]
-                let rawEnd = anchorIndices[end]
-                let run = Array(points[rawStart...rawEnd])
-                let anchorRun = Array(anchors[runStart...end])
-                let compactStay = anchorRun.allSatisfy {
-                    location(anchorRun[0]).distance(from: location($0)) <= 180
-                }
-                deviceWindows.append(ReconstructedJourneyWindow(
-                    kind: kind, samples: run,
-                    startDate: runStartDate ?? anchorRun[0].timestamp,
-                    endDate: endDate ?? anchorRun[anchorRun.count - 1].timestamp,
-                    transportMode: kind == .stationary ? .stationary : runMode,
-                    confidence: kind == .stationary && compactStay
-                        && anchorRun[anchorRun.count - 1].timestamp.timeIntervalSince(anchorRun[0].timestamp) <= maximumUnobservedInterval
-                        ? .supported : .weak,
-                    isMotionOnlyRoundTrip: isMotionOnlyRoundTrip
-                ))
-            }
-            for index in 0..<(anchors.count - 1) {
-                let first = anchors[index]
-                let last = anchors[index + 1]
-                let duration = last.timestamp.timeIntervalSince(first.timestamp)
-                guard duration > 0 else { continue }
-                let isStay = stays.contains { $0.start <= first.timestamp && $0.end >= last.timestamp }
-                let activity = dominantActivity(from: first.timestamp, to: last.timestamp, motion: motion)
-                let distance = location(first).distance(from: location(last))
-                let displacement = max(0, distance - first.horizontalAccuracy - last.horizontalAccuracy)
-                let firstQuiet = first.speed >= 0 && first.speed <= 1.5
-                let lastMoving = last.speed >= 4
-                let nearby = distance <= max(350, min(600, first.horizontalAccuracy + last.horizontalAccuracy + 300))
-                let incomingMovement: Bool
-                if index > 0 {
-                    let previous = anchors[index - 1]
-                    let incomingDuration = first.timestamp.timeIntervalSince(previous.timestamp)
-                    let incomingDisplacement = max(0, location(previous).distance(from: location(first))
-                                                   - previous.horizontalAccuracy - first.horizontalAccuracy)
-                    incomingMovement = incomingDuration > 0 && incomingDuration <= 15 * 60
-                        && (previous.speed >= 4 || incomingDisplacement / incomingDuration >= 4)
-                } else { incomingMovement = false }
-                // A slow arrival followed by a nearby fast departure supports a
-                // transfer pause, not travel spread over the whole wait. Its
-                // boundaries remain observed brackets, not exact departures.
-                let transferPause = incomingMovement && firstQuiet && lastMoving && nearby
-                    && duration >= minimumStayDuration && duration <= 30 * 60
-                // A long gap with independently supported arrival and departure
-                // can bracket one possible destination area. It does not prove
-                // uninterrupted occupancy or identify individual activities.
-                let possibleDestinationStay = incomingMovement && firstQuiet && lastMoving
-                    && duration > maximumUnobservedInterval && distance <= 750
-                let quietBeforeDeparture = firstQuiet && lastMoving && nearby
-                    && duration >= minimumStayDuration && !incomingMovement
-                // A long gap which the user mostly spent at rest is a stay, not
-                // part of the following trip. Only the active part is travel.
-                if !isStay, duration >= 2 * minimumStayDuration,
-                   let travel = restingGap(from: first, to: last, activity: activity, motion: motion,
-                                           visits: visits.filter { $0.deviceIdentifier == device }) {
-                    if travel.isLongHop {
-                        // A leg of its own: what follows the arrival is a new trip.
-                        appendRun(through: index)
-                        if travel.start > first.timestamp { appendStay(first, from: first.timestamp, to: travel.start) }
-                        runStart = index; runKind = .movement; runStartDate = travel.start
-                        runMode = travel.mode
-                    } else if travel.start > first.timestamp {
-                        appendRun(through: index)
-                        appendStay(first, from: first.timestamp, to: travel.start)
-                        runStart = index; runKind = .movement; runStartDate = travel.start
-                        runMode = travel.mode
-                    } else if runKind != .movement {
-                        appendRun(through: index)
-                        runStart = index; runKind = .movement; runStartDate = nil
-                        runMode = travel.mode
-                    }
-                    pendingMode = nil; pendingStart = nil
-                    if travel.end < last.timestamp {
-                        appendRun(through: index + 1, endDate: travel.end, isMotionOnlyRoundTrip: travel.isRoundTrip)
-                        appendStay(last, from: travel.end, to: last.timestamp)
-                        runStart = index + 1; runKind = nil; runStartDate = nil
-                    } else if travel.isLongHop {
-                        appendRun(through: index + 1)
-                        runStart = index + 1; runKind = nil; runStartDate = nil
-                    }
-                    continue
-                }
-                let kind: JourneyWindowKind
-                let mode: TransportMode
-                let restingTravel = travelSpan(from: first.timestamp, to: last.timestamp,
-                                               distance: displacement, motion: motion)?.mode
-                let restedInPlace = duration > maximumStaySampleGap && activity?.mode == .stationary
-                    && displacement < 50 && restingTravel != .automotive && restingTravel != .cycling
-                // Sparse fixes bracket a dwell between drives: little net movement,
-                // no sustained travel motion, and no departure at the far end yet.
-                let lingered = duration >= 2 * minimumStayDuration && distance <= 750
-                    && displacement / duration < 0.5 && !lastMoving
-                    && activeTime(of: [.automotive, .cycling], from: first.timestamp, to: last.timestamp, motion: motion) < duration * 0.25
-                    && activeTime(of: [.walking, .running], from: first.timestamp, to: last.timestamp, motion: motion) < duration * 0.5
-                    && (duration <= maximumUnobservedInterval
-                        || observedTime(from: first.timestamp, to: last.timestamp, motion: motion) >= duration * 0.5)
-                // Resting through a gap cannot explain a slow change of position.
-                let unexplainedRelocation = duration > maximumStaySampleGap && activity?.mode == .stationary
-                    && displacement / duration < 5
-                if isStay || transferPause || possibleDestinationStay || restedInPlace || lingered {
-                    kind = .stationary; mode = .stationary
-                } else if unexplainedRelocation || (duration > maximumUnobservedInterval && activity == nil) {
-                    kind = .unobserved; mode = .unknown
-                } else if quietBeforeDeparture || (displacement < 50 && activity == nil) {
-                    kind = .unobserved; mode = .unknown
-                } else {
-                    kind = .movement
-                    mode = activity?.mode == .stationary ? .unknown : (activity?.mode ?? .unknown)
-                }
-                if let current = runKind, current != kind {
-                    appendRun(through: index)
-                    runStartDate = nil
-                    runStart = index; runKind = kind; runMode = mode
-                    pendingMode = nil; pendingStart = nil
-                } else if runKind == nil {
-                    runKind = kind; runMode = mode
-                } else if mode != runMode && mode != .unknown && runMode != .unknown {
-                    if pendingMode != mode { pendingMode = mode; pendingStart = index }
-                    if let boundary = pendingStart,
-                       last.timestamp.timeIntervalSince(anchors[boundary].timestamp) >= 120 {
-                        appendRun(through: boundary)
-                        runStartDate = nil
-                        runStart = boundary; runMode = mode
-                        pendingMode = nil; pendingStart = nil
-                    }
-                } else {
-                    pendingMode = nil; pendingStart = nil
-                    if runMode == .unknown && mode != .unknown { runMode = mode }
-                }
-            }
-            appendRun(through: anchors.count - 1)
-            // Keep coarse leading/trailing observations for atomic evidence
-            // coverage without pretending their geometry or duration is travel.
-            if let first = anchorIndices.first, first > 0 {
-                let raw = Array(points[0...first])
-                deviceWindows.insert(ReconstructedJourneyWindow(kind: .unobserved, samples: raw,
-                    startDate: raw[0].timestamp, endDate: raw[raw.count - 1].timestamp,
-                    transportMode: .unknown, confidence: .weak), at: 0)
-            }
-            if let last = anchorIndices.last, last < points.count - 1 {
-                let raw = Array(points[last...])
-                deviceWindows.append(ReconstructedJourneyWindow(kind: .unobserved, samples: raw,
-                    startDate: raw[0].timestamp, endDate: raw[raw.count - 1].timestamp,
-                    transportMode: .unknown, confidence: .weak))
-            }
-            for window in joiningContiguousStays(deviceWindows) {
-                for piece in splitObservedSpeedRegime(window) {
-                    result.append(contentsOf: splitAtSustainedModeChanges(piece, motion: motion))
-                }
-            }
-        }
-        return result.sorted {
+            }.sorted { $0.timestamp < $1.timestamp },
+                    visits: visits.filter { $0.deviceIdentifier == device },
+                    motion: evidence?.intervals(for: device) ?? motion)
+        }.sorted {
             if $0.startDate != $1.startDate { return $0.startDate < $1.startDate }
             return ($0.samples.first?.deviceIdentifier ?? "") < ($1.samples.first?.deviceIdentifier ?? "")
         }
     }
 
-    /// Splitting a resting gap can leave two halves of one stay next to each
-    /// other. Persist them as one, so neither overwrites the other's boundary.
-    private static func joiningContiguousStays(_ windows: [ReconstructedJourneyWindow]) -> [ReconstructedJourneyWindow] {
-        var result: [ReconstructedJourneyWindow] = []
-        for window in windows {
-            guard window.kind == .stationary, let previous = result.last, previous.kind == .stationary,
-                  previous.endDate == window.startDate,
-                  let first = previous.routeSamples.first, let next = window.routeSamples.first,
-                  location(first).distance(from: location(next)) <= 180 else { result.append(window); continue }
-            let known = Set(previous.samples.map(\.id))
-            result[result.count - 1] = ReconstructedJourneyWindow(
-                kind: .stationary, samples: previous.samples + window.samples.filter { !known.contains($0.id) },
-                startDate: previous.startDate, endDate: window.endDate, transportMode: .stationary,
-                confidence: previous.confidence == .supported || window.confidence == .supported ? .supported : .weak
-            )
-        }
-        return result
+    /// Part of the day between two accurate fixes, given as indices. Neighbours share a fix.
+    private struct Piece {
+        var kind: JourneyWindowKind
+        var start: Date, end: Date
+        var fixes: ClosedRange<Int>
+        /// A flight is a leg of its own, also without a recorded stay at the airports.
+        var isFlight = false
     }
 
-    /// A sustained slow final leg after well-observed motorized travel can be
-    /// separated even when Core Motion history has expired. One braking fix is
-    /// insufficient; require several slow observations across meaningful time.
-    private static func splitObservedSpeedRegime(_ window: ReconstructedJourneyWindow) -> [ReconstructedJourneyWindow] {
-        let anchors = window.routeSamples
-        guard window.kind == .movement, window.transportMode == .unknown, anchors.count >= 5 else { return [window] }
-        var firstSlow = anchors.count
-        for index in anchors.indices.reversed() {
-            let speed = anchors[index].speed
-            guard speed >= 0 && speed <= 7 else { break }
-            firstSlow = index
+    private static func windows(
+        points: [TimelineSampleSnapshot], visits: [TimelinePlaceSnapshot], motion: [MotionActivityInterval]
+    ) -> [ReconstructedJourneyWindow] {
+        guard points.count >= 2 else { return [] }
+        let anchorIndices = points.indices.filter { points[$0].horizontalAccuracy <= 250 }
+        guard anchorIndices.count >= 2 else {
+            let start = points[0].timestamp, end = points[points.count - 1].timestamp
+            return [ReconstructedJourneyWindow(
+                kind: end.timeIntervalSince(start) > maximumUnobservedInterval ? .unobserved : .unknown,
+                samples: points, startDate: start, endDate: end, transportMode: .unknown, confidence: .weak
+            )]
         }
-        guard firstSlow > 0, anchors.count - firstSlow >= 2,
-              let last = anchors.last,
-              last.timestamp.timeIntervalSince(anchors[firstSlow].timestamp) >= 2 * 60,
-              anchors[..<firstSlow].filter({ $0.speed >= 9 }).count >= 2 else { return [window] }
-        let boundary = anchors[firstSlow - 1]
-        guard boundary.timestamp.timeIntervalSince(window.startDate) >= 10 * 60,
-              last.timestamp.timeIntervalSince(boundary.timestamp) >= 3 * 60,
-              let rawBoundary = window.samples.firstIndex(where: { $0.id == boundary.id }),
-              rawBoundary > 0, rawBoundary < window.samples.count - 1 else { return [window] }
-        return [
-            ReconstructedJourneyWindow(kind: .movement, samples: Array(window.samples[...rawBoundary]),
-                startDate: window.startDate, endDate: boundary.timestamp, transportMode: .unknown, confidence: .weak),
-            ReconstructedJourneyWindow(kind: .movement, samples: Array(window.samples[rawBoundary...]),
-                startDate: boundary.timestamp, endDate: window.endDate, transportMode: .unknown, confidence: .weak)
-        ]
+        let anchors = anchorIndices.map { points[$0] }
+        func isSamePlace(_ fixes: ClosedRange<Int>, within radius: CLLocationDistance = 100) -> Bool {
+            let origin = anchors[fixes.lowerBound]
+            return fixes.allSatisfy {
+                location(origin).distance(from: location(anchors[$0]))
+                    <= max(radius, origin.horizontalAccuracy + anchors[$0].horizontalAccuracy)
+            }
+        }
+
+        let stays = stayIntervals(points: anchors, visits: visits, motion: motion)
+        var pieces: [Piece] = []
+        for index in 0..<(anchors.count - 1) {
+            let first = anchors[index], last = anchors[index + 1]
+            guard last.timestamp > first.timestamp else { continue }
+            for piece in split(hop: index, first, last, stays: stays, visits: visits, motion: motion) {
+                if let previous = pieces.last, previous.kind == piece.kind, !previous.isFlight, !piece.isFlight {
+                    pieces[pieces.count - 1].end = piece.end
+                    pieces[pieces.count - 1].fixes = previous.fixes.lowerBound...piece.fixes.upperBound
+                } else {
+                    pieces.append(piece)
+                }
+            }
+        }
+        // Moving about within one place is part of the stay there.
+        var joined: [Piece] = []
+        for var piece in pieces {
+            if piece.kind == .movement, isSamePlace(piece.fixes) {
+                piece.kind = joined.last?.kind == .stationary ? .stationary : .unobserved
+            }
+            if let previous = joined.last, piece.kind == .stationary {
+                if previous.kind == .stationary, isSamePlace(previous.fixes.lowerBound...piece.fixes.upperBound, within: 180) {
+                    joined[joined.count - 1].end = piece.end
+                    joined[joined.count - 1].fixes = previous.fixes.lowerBound...piece.fixes.upperBound
+                    continue
+                }
+                if previous.kind == .unobserved, previous.end.timeIntervalSince(previous.start) < minimumStayWithoutMotion,
+                   isSamePlace(previous.fixes.lowerBound...piece.fixes.upperBound, within: 180) {
+                    piece = Piece(kind: .stationary, start: previous.start, end: piece.end,
+                                  fixes: previous.fixes.lowerBound...piece.fixes.upperBound)
+                    joined.removeLast()
+                }
+            }
+            joined.append(piece)
+        }
+
+        return joined.enumerated().flatMap { offset, piece -> [ReconstructedJourneyWindow] in
+            // Coarse fixes at either end of the day stay with the evidence of the nearest piece.
+            let lower = offset == 0 ? 0 : anchorIndices[piece.fixes.lowerBound]
+            let upper = offset == joined.count - 1 ? points.count - 1 : anchorIndices[piece.fixes.upperBound]
+            let window = ReconstructedJourneyWindow(
+                kind: piece.kind, samples: Array(points[lower...upper]), startDate: piece.start, endDate: piece.end,
+                transportMode: piece.kind == .stationary ? .stationary
+                    : piece.kind == .movement ? movingMode(from: piece.start, to: piece.end, motion: motion) : .unknown,
+                confidence: piece.kind == .stationary && isSamePlace(piece.fixes, within: 180) ? .supported : .weak
+            )
+            return piece.isFlight ? [window] : splitAtSustainedModeChanges(window, motion: motion)
+        }
+    }
+
+    /// Divides the time between two neighbouring fixes into rest and travel.
+    private static func split(
+        hop index: Int, _ first: TimelineSampleSnapshot, _ last: TimelineSampleSnapshot,
+        stays: [DateInterval], visits: [TimelinePlaceSnapshot], motion: [MotionActivityInterval]
+    ) -> [Piece] {
+        func whole(_ kind: JourneyWindowKind) -> [Piece] {
+            [Piece(kind: kind, start: first.timestamp, end: last.timestamp, fixes: index...(index + 1))]
+        }
+        if stays.contains(where: { $0.start <= first.timestamp && $0.end >= last.timestamp }) { return whole(.stationary) }
+
+        let duration = last.timestamp.timeIntervalSince(first.timestamp)
+        let distance = location(first).distance(from: location(last))
+        let displacement = max(0, distance - first.horizontalAccuracy - last.horizontalAccuracy)
+        let isElsewhere = displacement >= 50
+        // iOS reports when a visit ended; that beats any estimate from motion.
+        let departure = visits.compactMap { visit -> Date? in
+            guard let departure = visit.departureDate, departure > first.timestamp, departure < last.timestamp,
+                  CLLocation(latitude: visit.latitude, longitude: visit.longitude).distance(from: location(first))
+                    <= max(100, visit.horizontalAccuracy + first.horizontalAccuracy) else { return nil }
+            return departure
+        }.max()
+        guard departure != nil || duration >= minimumStayDuration else { return whole(.movement) }
+
+        let activity = dominantActivity(from: first.timestamp, to: last.timestamp, motion: motion)
+        let mayRest = activity == nil || activity?.mode == .stationary
+        if isElsewhere, mayRest || departure != nil {
+            let span = travelSpan(from: departure ?? first.timestamp, to: last.timestamp, distance: displacement, motion: motion)
+            if departure != nil || span != nil {
+                var start = departure ?? span?.start ?? first.timestamp
+                var end = mayRest ? span?.end ?? last.timestamp : last.timestamp
+                // Short margins belong to the trip rather than becoming tiny stays.
+                if departure == nil, start.timeIntervalSince(first.timestamp) < minimumStayDuration { start = first.timestamp }
+                if last.timestamp.timeIntervalSince(end) < minimumStayDuration { end = last.timestamp }
+                // Motion often sees only a flight's takeoff: it lasted until the next fix.
+                func speed() -> Double { distance / max(end.timeIntervalSince(start), 1) }
+                if distance >= AutomaticPlaneResolver.observedHopMinimumDistance {
+                    if speed() > 300 { end = last.timestamp }
+                    if speed() > 300 { start = first.timestamp }
+                }
+                var pieces: [Piece] = []
+                if start > first.timestamp {
+                    pieces.append(Piece(kind: .stationary, start: first.timestamp, end: start, fixes: index...index))
+                }
+                pieces.append(Piece(
+                    kind: .movement, start: start, end: end, fixes: index...(index + 1),
+                    isFlight: distance >= AutomaticPlaneResolver.observedHopMinimumDistance
+                        && speed() >= AutomaticPlaneResolver.observedHopFlightSpeed
+                ))
+                if end < last.timestamp {
+                    pieces.append(Piece(kind: .stationary, start: end, end: last.timestamp, fixes: (index + 1)...(index + 1)))
+                }
+                return pieces
+            }
+        }
+        let isObserved = duration <= maximumUnobservedInterval
+            || observedTime(from: first.timestamp, to: last.timestamp, motion: motion) >= duration * 0.5
+        // Slower than any walk: sparse fixes on either side of a stop, such as a car park.
+        let lingered = mayRest && duration >= minimumStayWithoutMotion && distance <= 750 && displacement / duration < 0.5
+        if isObserved, lingered { return whole(.stationary) }
+        // A long way without any trace of when it was travelled is a trip of unknown kind.
+        if duration <= maximumUnobservedInterval || !mayRest || displacement >= 1_000 { return whole(.movement) }
+        return whole(.unobserved)
+    }
+
+    private static func movingMode(from start: Date, to end: Date, motion: [MotionActivityInterval]) -> TransportMode {
+        var active: [TransportMode: TimeInterval] = [:]
+        for interval in motion where interval.confidence >= 2 && interval.mode != .unknown && interval.mode != .stationary {
+            let overlap = min(end, interval.endDate).timeIntervalSince(max(start, interval.startDate))
+            if overlap > 0 { active[interval.mode, default: 0] += overlap }
+        }
+        return active.max {
+            $0.value != $1.value ? $0.value < $1.value : $0.key.rawValue < $1.key.rawValue
+        }?.key ?? .unknown
     }
 
     /// Separates a sustained access or egress walk from the ride or drive it
@@ -842,7 +680,7 @@ enum JourneyEvidenceSegmentation {
     static func splitAtSustainedModeChanges(
         _ window: ReconstructedJourneyWindow, motion: [MotionActivityInterval]
     ) -> [ReconstructedJourneyWindow] {
-        guard window.kind == .movement, !window.isMotionOnlyRoundTrip else { return [window] }
+        guard window.kind == .movement else { return [window] }
         struct Phase {
             var isFoot: Bool
             var start: Date, end: Date
@@ -867,7 +705,7 @@ enum JourneyEvidenceSegmentation {
             let isFoot: Bool
             switch interval.mode {
             case .walking, .running: isFoot = true
-            case .automotive, .cycling: isFoot = false
+            case .automotive, .cycling, .train: isFoot = false
             default: return nil
             }
             let lower = max(window.startDate, interval.startDate), upper = min(window.endDate, interval.endDate)
@@ -931,7 +769,9 @@ enum JourneyEvidenceSegmentation {
         return pieces
     }
 
-    private static func stayIntervals(points: [TimelineSampleSnapshot], visits: [TimelinePlaceSnapshot]) -> [DateInterval] {
+    private static func stayIntervals(
+        points: [TimelineSampleSnapshot], visits: [TimelinePlaceSnapshot], motion: [MotionActivityInterval]
+    ) -> [DateInterval] {
         var intervals = visits.compactMap { visit -> DateInterval? in
             guard let departure = visit.departureDate, departure != .distantFuture,
                   departure > visit.arrivalDate else { return nil }
@@ -939,77 +779,30 @@ enum JourneyEvidenceSegmentation {
         }
         var start = 0
         while start + 1 < points.count {
-            guard points[start].horizontalAccuracy <= 250 else { start += 1; continue }
             var end = start
             while end + 1 < points.count {
                 let next = points[end + 1]
-                let gap = next.timestamp.timeIntervalSince(points[end].timestamp)
                 let radius = max(60, min(180, points[start].horizontalAccuracy + next.horizontalAccuracy))
-                guard next.horizontalAccuracy <= 250, gap > 0, gap <= maximumStaySampleGap,
-                      location(points[start]).distance(from: location(next)) <= radius else { break }
+                guard location(points[start]).distance(from: location(next)) <= radius else { break }
+                let gap = next.timestamp.timeIntervalSince(points[end].timestamp)
+                guard gap <= maximumUnobservedInterval
+                        || observedTime(from: points[end].timestamp, to: next.timestamp, motion: motion) >= gap * 0.5
+                else { break }
                 end += 1
             }
-            if end > start, points[end].timestamp.timeIntervalSince(points[start].timestamp) >= minimumStayDuration {
-                intervals.append(DateInterval(start: points[start].timestamp, end: points[end].timestamp))
-                start = end + 1
-            } else { start += 1 }
+            let from = points[start].timestamp, to = points[end].timestamp
+            let duration = to.timeIntervalSince(from)
+            let fixes = points[start...end]
+            let showsRest = duration >= minimumStayDuration
+                && (dominantActivity(from: from, to: to, motion: motion)?.mode == .stationary
+                    || fixes.filter { (0..<0.5).contains($0.speed) }.count * 5 >= fixes.count * 4)
+            if duration >= minimumStayWithoutMotion || showsRest {
+                intervals.append(DateInterval(start: from, end: to))
+                start = end
+            }
+            start += 1
         }
         return intervals
-    }
-
-    /// Locates the travel inside a sparse gap that was otherwise spent at rest.
-    /// A real visit departure wins over motion history. Returns nil when the
-    /// gap does not demonstrably contain both a rest and a change of position.
-    private static func restingGap(
-        from first: TimelineSampleSnapshot, to last: TimelineSampleSnapshot,
-        activity: MotionActivityInterval?, motion: [MotionActivityInterval], visits: [TimelinePlaceSnapshot]
-    ) -> (start: Date, end: Date, mode: TransportMode, isRoundTrip: Bool, isLongHop: Bool)? {
-        let displacement = max(0, location(first).distance(from: location(last))
-                               - first.horizontalAccuracy - last.horizontalAccuracy)
-        guard displacement >= 50 else {
-            // Back where it started: sustained travel motion inside an otherwise
-            // resting gap is an out-and-back trip that no fix observed.
-            guard activity?.mode == .stationary,
-                  let span = travelSpan(from: first.timestamp, to: last.timestamp, distance: 0, motion: motion),
-                  span.start.timeIntervalSince(first.timestamp) >= minimumStayDuration,
-                  last.timestamp.timeIntervalSince(span.end) >= minimumStayDuration else { return nil }
-            let running = span.mode == .walking
-                && activeTime(of: [.running], from: span.start, to: span.end, motion: motion)
-                    > activeTime(of: [.walking], from: span.start, to: span.end, motion: motion)
-            return (span.start, span.end, running ? .running : span.mode, true, false)
-        }
-        let departure = visits.compactMap { visit -> Date? in
-            guard let departure = visit.departureDate,
-                  departure > first.timestamp, departure < last.timestamp,
-                  CLLocation(latitude: visit.latitude, longitude: visit.longitude).distance(from: location(first))
-                    <= max(100, visit.horizontalAccuracy + first.horizontalAccuracy) else { return nil }
-            return departure
-        }.max()
-        // Unclassified motion still locates a drive; only clear travel elsewhere
-        // in the gap means the user was not resting.
-        let resting = activity == nil || activity?.mode == .stationary
-        let span = resting || departure != nil
-            ? travelSpan(from: first.timestamp, to: last.timestamp, distance: displacement, motion: motion)
-            : nil
-        guard departure != nil || (resting && span != nil) else { return nil }
-        var start = departure ?? span?.start ?? first.timestamp
-        var end = last.timestamp
-        if let span, resting, span.end > start { end = span.end }
-        // Short margins belong to the trip rather than becoming tiny stays.
-        if start.timeIntervalSince(first.timestamp) < minimumStayDuration { start = first.timestamp }
-        if last.timestamp.timeIntervalSince(end) < minimumStayDuration { end = last.timestamp }
-        // Motion often sees only a flight's takeoff. A burst too short to cover
-        // the distance is not the whole trip: it lasted until the next fix.
-        let distance = location(first).distance(from: location(last))
-        func isImpossiblyFast() -> Bool {
-            distance >= 150_000
-                && distance / max(end.timeIntervalSince(start), 1) > 300
-        }
-        let isLongHop = isImpossiblyFast()
-        if isLongHop { end = last.timestamp }
-        if isImpossiblyFast() { start = first.timestamp }
-        guard isLongHop || start > first.timestamp || end < last.timestamp else { return nil }
-        return (start, end, span?.mode ?? .unknown, false, isLongHop)
     }
 
     /// The longest burst of vehicle activity in the interval, or else the latest
@@ -1017,26 +810,23 @@ enum JourneyEvidenceSegmentation {
     /// misdetections far from the trip do not count.
     private static func travelSpan(
         from start: Date, to end: Date, distance: CLLocationDistance, motion: [MotionActivityInterval]
-    ) -> (start: Date, end: Date, mode: TransportMode)? {
+    ) -> (start: Date, end: Date)? {
         let moving = motion.filter {
             $0.confidence >= 2 && $0.mode != .unknown && $0.mode != .stationary
                 && min(end, $0.endDate) > max(start, $0.startDate)
         }.sorted { $0.startDate < $1.startDate }
-        var bursts: [(start: Date, end: Date, automotive: TimeInterval, cycling: TimeInterval)] = []
+        var bursts: [(start: Date, end: Date, active: TimeInterval)] = []
         for interval in moving where interval.mode == .automotive || interval.mode == .cycling {
             let lower = max(start, interval.startDate), upper = min(end, interval.endDate)
             let active = upper.timeIntervalSince(lower)
-            let automotive = interval.mode == .automotive ? active : 0
             if let last = bursts.last, lower.timeIntervalSince(last.end) < 15 * 60 {
-                bursts[bursts.count - 1] = (last.start, max(last.end, upper),
-                                            last.automotive + automotive, last.cycling + active - automotive)
+                bursts[bursts.count - 1] = (last.start, max(last.end, upper), last.active + active)
             } else {
-                bursts.append((lower, upper, automotive, active - automotive))
+                bursts.append((lower, upper, active))
             }
         }
-        if let burst = bursts.max(by: { $0.automotive + $0.cycling < $1.automotive + $1.cycling }),
-           burst.automotive + burst.cycling >= 2 * 60 {
-            return (burst.start, burst.end, burst.cycling > burst.automotive ? .cycling : .automotive)
+        if let burst = bursts.max(by: { $0.active < $1.active }), burst.active >= 2 * 60 {
+            return (burst.start, burst.end)
         }
         var walks: [(start: Date, end: Date, active: TimeInterval)] = []
         for interval in moving {
@@ -1048,15 +838,7 @@ enum JourneyEvidenceSegmentation {
             }
         }
         return walks.last { $0.active >= max(2 * 60, distance / 2.5) }
-            .map { ($0.start, $0.end, .walking) }
-    }
-
-    private static func activeTime(
-        of modes: Set<TransportMode>, from start: Date, to end: Date, motion: [MotionActivityInterval]
-    ) -> TimeInterval {
-        motion.filter { $0.confidence >= 2 && modes.contains($0.mode) }.reduce(0) {
-            $0 + max(0, min(end, $1.endDate).timeIntervalSince(max(start, $1.startDate)))
-        }
+            .map { ($0.start, $0.end) }
     }
 
     /// Time for which Core Motion has any record, classified or not.
@@ -1138,20 +920,6 @@ final class LocationSampleReconciliation {
             // The pedometer and live motion history only describe this device.
             let isLocal = archived?.isLocal(device) ?? true
             let motion = archived?.intervals(for: device) ?? history
-            if window.isMotionOnlyRoundTrip {
-                // The bracketing fixes are both at the origin; classifying them
-                // would only measure the stay. Core Motion already named the mode.
-                var roundTrip = window
-                let isLocalRoundTrip = archived?.isLocal(device)
-                    ?? (device.isEmpty || device == DeviceIdentityStore.currentIdentifier)
-                if isLocalRoundTrip, window.transportMode == .walking || window.transportMode == .running {
-                    let stats = await motionClassifier.pedometerStats(start: window.startDate, end: window.endDate)
-                    roundTrip.stepCount = stats.steps
-                    roundTrip.pedometerDistanceMeters = stats.distanceMeters
-                }
-                result.append(roundTrip)
-                continue
-            }
             // Keep capture times: a boundary fix observed during the adjoining
             // stay is geometry, not a movement speed. `locations` times it at
             // the leg boundary so the stay does not dilute derived speed.
@@ -1262,8 +1030,9 @@ struct MotionOnlyEpisode: Sendable, Equatable {
 }
 
 enum MotionOnlyWalks {
-    /// Pauses at a crossing do not end a walk.
-    static let maximumGap: TimeInterval = 5 * 60
+    /// A ride to school and back is one trip, although motion history shows it in short pieces.
+    static let maximumGap: TimeInterval = 10 * 60
+    static let minimumActiveTime: TimeInterval = 2 * 60
     static let minimumDistance: CLLocationDistance = 200
     static let minimumDurationWithoutDistance: TimeInterval = 5 * 60
 
@@ -1272,7 +1041,7 @@ enum MotionOnlyWalks {
     static func candidates(
         from intervals: [MotionActivityInterval], excluding covered: [DateInterval]
     ) -> [MotionOnlyEpisode] {
-        let moving: Set<TransportMode> = [.walking, .running, .cycling]
+        let moving: Set<TransportMode> = [.walking, .running, .cycling, .automotive]
         let relevant = intervals
             .filter { moving.contains($0.mode) && $0.confidence >= 2 && $0.endDate > $0.startDate }
             .sorted { $0.startDate < $1.startDate }
@@ -1290,7 +1059,8 @@ enum MotionOnlyWalks {
             guard !covered.contains(where: { $0.intersects(episode) }) else { return nil }
             var seconds: [TransportMode: TimeInterval] = [:]
             for interval in group { seconds[interval.mode, default: 0] += interval.endDate.timeIntervalSince(interval.startDate) }
-            guard let mode = seconds.max(by: { $0.value < $1.value })?.key else { return nil }
+            guard seconds.values.reduce(0, +) >= minimumActiveTime,
+                  let mode = seconds.max(by: { $0.value < $1.value })?.key else { return nil }
             return MotionOnlyEpisode(start: first.startDate, end: end, mode: mode)
         }
     }

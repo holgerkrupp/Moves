@@ -1298,7 +1298,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertFalse(move.allowsRouteMatching)
     }
 
-    func testAutomaticJourneyReplayKeepsTrailingFixBeyondDriveEnd() async throws {
+    func testAutomaticJourneyReplayEndsTheDriveAtItsTrailingFix() async throws {
         let context = ModelContext(try makeInMemoryContainer())
         let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
         let assembler = DefaultTimelineAssembler(
@@ -1307,14 +1307,14 @@ final class TimelineAssemblerTests: XCTestCase {
             automaticallyFillsVisitGaps: { true }
         )
         let start = Date(timeIntervalSince1970: 1_710_072_000)
-        let end = start.addingTimeInterval(90)
+        let end = start.addingTimeInterval(210)
         let dayKey = DayTimeline.makeDayKey(for: start)
         let drive = stride(from: 0.0, through: 90, by: 10).map { seconds in
             makeLocation(latitude: 52.5 + seconds * 20 / 111_195, longitude: 13.4,
                          speed: 20, timestamp: start.addingTimeInterval(seconds))
         }
         let trailingFix = makeLocation(latitude: 52.5 + 1_805 / 111_195, longitude: 13.4,
-                                       speed: 0, timestamp: end.addingTimeInterval(120))
+                                       speed: 0, timestamp: end)
         assembler.ingestLocations(drive, source: .routeTracking)
         assembler.ingestLocations([trailingFix], source: .significantChange)
 
@@ -1323,7 +1323,6 @@ final class TimelineAssemblerTests: XCTestCase {
         let window = try XCTUnwrap(windows.last)
         XCTAssertEqual(window.endDate, end)
         XCTAssertEqual(window.samples.last?.timestamp, trailingFix.timestamp)
-        XCTAssertGreaterThan(trailingFix.timestamp, window.endDate)
         let originals = Dictionary(uniqueKeysWithValues: evidence.samples.map { ($0.dedupeKey, $0.timestamp) })
 
         try await waitUntil("the automatic reconstruction saves the drive") {

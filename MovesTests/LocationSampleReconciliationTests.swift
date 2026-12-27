@@ -349,7 +349,7 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertNil(JourneyEvidenceSegmentation.dominantActivity(from: start, to: end, motion: history))
     }
 
-    func testSparseQualityAlternationKeepsJourneyBranchesAndApproximateStay() throws {
+    func testSparseQualityAlternationKeepsJourneyBranchesAroundUnknownTime() throws {
         let evidence = SanitizedSparseJourneyFixture.snapshots()
         let original = evidence
         let windows = JourneyEvidenceSegmentation.windows(samples: evidence)
@@ -358,12 +358,11 @@ final class LocationSampleReconciliationTests: XCTestCase {
             window.samples.compactMap { Int($0.dedupeKey.replacingOccurrences(of: "sparse-", with: "")) }
         }
         let boundaries = movement.map { [indices($0).first!, indices($0).last!] }
-        XCTAssertEqual(boundaries, [[7, 10], [11, 23], [24, 37], [37, 40]],
+        XCTAssertEqual(boundaries, [[7, 10], [11, 23], [24, 40]],
                        "Waits and coarse-fix alternation must not become cycling averages or tiny Unknown moves")
         XCTAssertFalse(windows.contains { $0.kind == .unknown })
         let longGap = try XCTUnwrap(windows.first { indices($0).first == 23 && indices($0).last == 24 })
-        XCTAssertEqual(longGap.kind, .stationary)
-        XCTAssertEqual(longGap.confidence, .weak)
+        XCTAssertEqual(longGap.kind, .unobserved, "Unknown time is shown as unknown")
         XCTAssertGreaterThan(longGap.endDate.timeIntervalSince(longGap.startDate), 3 * 60 * 60)
         XCTAssertFalse(movement.contains {
             $0.startDate < evidence[24].timestamp && $0.endDate > evidence[23].timestamp
@@ -384,34 +383,12 @@ final class LocationSampleReconciliationTests: XCTestCase {
         let returning = try XCTUnwrap(windows.first { $0.kind == .movement && $0.startDate == evidence[24].timestamp })
         XCTAssertEqual(outbound.samples.count, 13)
         XCTAssertEqual(outbound.routeSamples.count, 6)
-        XCTAssertEqual(returning.samples.count, 14)
-        XCTAssertEqual(returning.routeSamples.count, 9)
+        XCTAssertEqual(returning.samples.count, 17)
+        XCTAssertEqual(returning.routeSamples.count, 12)
         XCTAssertTrue(outbound.routeSamples.allSatisfy { $0.horizontalAccuracy <= 250 })
         XCTAssertTrue(returning.routeSamples.allSatisfy { $0.horizontalAccuracy <= 250 })
         XCTAssertTrue(outbound.samples.contains { $0.horizontalAccuracy > 1_000 })
         XCTAssertTrue(returning.samples.contains { $0.horizontalAccuracy > 1_000 })
-    }
-
-    func testSparseSlowArrivalAndFastDepartureBracketOneApproximateDestinationStay() throws {
-        let evidence = SanitizedSparseJourneyFixture.snapshots()
-        let windows = JourneyEvidenceSegmentation.windows(samples: evidence)
-        let stay = try XCTUnwrap(windows.first {
-            $0.startDate == evidence[23].timestamp && $0.endDate == evidence[24].timestamp
-        })
-        XCTAssertEqual(stay.kind, .stationary)
-        XCTAssertEqual(stay.confidence, .weak, "Only an approximate area/time bracket is supported")
-        XCTAssertEqual(stay.samples.map(\.id), Array(evidence[23...24]).map(\.id))
-        let destinationStays = windows.filter {
-            $0.kind == .stationary && $0.endDate.timeIntervalSince($0.startDate) > 45 * 60
-        }
-        XCTAssertEqual(destinationStays.count, 1, "Do not invent separate venue or meal timestamps")
-        XCTAssertTrue(windows.contains {
-            $0.kind == .movement && $0.startDate == evidence[11].timestamp && $0.endDate == evidence[23].timestamp
-        })
-        XCTAssertTrue(windows.contains {
-            $0.kind == .movement && $0.startDate == evidence[24].timestamp && $0.endDate == evidence[37].timestamp
-        })
-        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)))
     }
 
     /// Issue #206: an overnight stay followed by an early-afternoon errand.
@@ -438,33 +415,18 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(windows.map(\.endDate), [at(13), at(13.4), at(15.85)])
     }
 
-    func testLongGapWithoutObservedDepartureCueRemainsUnobserved() throws {
+    func testNearbyEndpointsOfALongGapAreNoStayWithoutMotionHistory() {
         let original = SanitizedSparseJourneyFixture.snapshots()
-        let evidence = original.enumerated().map { index, sample in
-            guard index == 24 else { return sample }
-            return TimelineSampleSnapshot(dedupeKey: sample.dedupeKey, deviceIdentifier: sample.deviceIdentifier,
-                timestamp: sample.timestamp, latitude: sample.latitude, longitude: sample.longitude,
-                altitude: sample.altitude, horizontalAccuracy: sample.horizontalAccuracy,
-                speed: 0, sourceRawValue: sample.sourceRawValue, moveID: sample.moveID)
-        }
-        let windows = JourneyEvidenceSegmentation.windows(samples: evidence)
-        let gap = try XCTUnwrap(windows.first {
-            $0.startDate == evidence[23].timestamp && $0.endDate == evidence[24].timestamp
-        })
-        XCTAssertEqual(gap.kind, .unobserved,
-                       "Nearby endpoints alone cannot establish continuous travel or a destination stay")
-        XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(evidence.map(\.id)))
-        let arrival = original[23]
-        let departure = original[24]
-        let identicalDeparture = TimelineSampleSnapshot(
+        let (arrival, departure) = (original[23], original[24])
+        let same = TimelineSampleSnapshot(
             dedupeKey: departure.dedupeKey, deviceIdentifier: departure.deviceIdentifier,
             timestamp: departure.timestamp, latitude: arrival.latitude, longitude: arrival.longitude,
             altitude: departure.altitude, horizontalAccuracy: departure.horizontalAccuracy,
             speed: departure.speed, sourceRawValue: departure.sourceRawValue, moveID: nil
         )
-        let onlyTwoEndpoints = JourneyEvidenceSegmentation.windows(samples: [arrival, identicalDeparture])
-        XCTAssertEqual(onlyTwoEndpoints.first?.kind, .unobserved,
-                       "Even equal endpoints and a fast departure need independent incoming evidence")
+        XCTAssertEqual(JourneyEvidenceSegmentation.windows(samples: [arrival, same]).map(\.kind), [.unobserved])
+        let rest = MotionActivityInterval(startDate: arrival.timestamp, endDate: same.timestamp, mode: .stationary, confidence: 3)
+        XCTAssertEqual(JourneyEvidenceSegmentation.windows(samples: [arrival, same], motion: [rest]).map(\.kind), [.stationary])
     }
 
     // MARK: - Transport evidence (#208)
@@ -583,18 +545,22 @@ final class LocationSampleReconciliationTests: XCTestCase {
             MotionActivityInterval(startDate: walkStart, endDate: walkEnd, mode: .walking, confidence: 3),
             MotionActivityInterval(startDate: walkEnd, endDate: end, mode: .stationary, confidence: 3)
         ]
-        func windows(motion: [MotionActivityInterval], distance: Double?, localDevice: String = DeviceIdentityStore.currentIdentifier) async
-            -> [ReconstructedJourneyWindow] {
+        func windows(motion: [MotionActivityInterval]) async -> [ReconstructedJourneyWindow] {
             await service.reconstruct(
-                samples: samples, visits: [], motionClassifier: MotionOnlyRoundTripClassifier(motion: motion, distance: distance),
+                samples: samples, visits: [], motionClassifier: MotionOnlyRoundTripClassifier(motion: motion, distance: nil),
                 allowsRouteCorroboration: false,
                 motionArchive: { history, _, _ in
-                    MotionEvidence(byDevice: [device: history], localDeviceIdentifier: localDevice)
+                    MotionEvidence(byDevice: [device: history], localDeviceIdentifier: device)
                 }
             )
         }
-        let unavailable = await windows(motion: motion, distance: nil)
-        let initial = try repository.reconcileJourney(windows: unavailable, onDayWithKey: dayKey, replacingExisting: false)
+        let observed = await windows(motion: motion)
+        XCTAssertEqual(observed.map(\.kind), [.stationary], "A walk without a change of place is no recorded trip")
+        var episode = try XCTUnwrap(MotionOnlyWalks.candidates(from: motion, excluding: []).first)
+        episode.stepCount = 500
+        let day = DateInterval(start: start, end: end)
+        try repository.updateMotionOnlyWalks(in: day, adding: [episode])
+        let initial = try context.fetch(FetchDescriptor<MoveSegment>())
         let move = try XCTUnwrap(initial.first)
         XCTAssertTrue(move.isMotionOnlyRoundTrip)
         XCTAssertEqual(move.startDate, walkStart)
@@ -610,17 +576,13 @@ final class LocationSampleReconciliationTests: XCTestCase {
                        "500 steps   \(String(localized: "From motion data, no GPS route"))")
         XCTAssertFalse(noDistanceEntry.subtitleText.contains(MovesMeasurementFormatter.distance(meters: 0)))
 
-        let remote = await windows(motion: motion, distance: 350, localDevice: "different-device")
-        XCTAssertNil(remote.first(where: \.isMotionOnlyRoundTrip)?.pedometerDistanceMeters)
-        let measured = await windows(motion: motion, distance: 350)
-        let updated = try repository.reconcileJourney(windows: measured, onDayWithKey: dayKey, replacingExisting: false)
-        XCTAssertEqual(updated.map(\.id), [move.id], "A distance-only change must be saved")
-        XCTAssertEqual(move.distanceMeters, 350)
-
-        let noNewDistance = try repository.reconcileJourney(windows: unavailable, onDayWithKey: dayKey, replacingExisting: false)
-        XCTAssertTrue(noNewDistance.isEmpty)
-        let expired = await windows(motion: [], distance: nil)
-        _ = try repository.reconcileJourney(windows: expired, onDayWithKey: dayKey, replacingExisting: true)
+        move.distanceMeters = 350
+        try context.save()
+        for history in [motion, []] {
+            _ = try repository.reconcileJourney(
+                windows: await windows(motion: history), onDayWithKey: dayKey, replacingExisting: true
+            )
+        }
         XCTAssertEqual(try context.fetch(FetchDescriptor<MoveSegment>()).map(\.id), [move.id])
         XCTAssertEqual(move.distanceMeters, 350)
         XCTAssertEqual(move.stepCount, 500)
@@ -632,7 +594,6 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(move.distanceMeters, 350, "Opening the move must not recalculate its distance from GPS")
         XCTAssertNil(TimelineExporter.makePayload(move: move, format: .gpx, fileStem: "motion-only"))
         XCTAssertNil(TimelineExporter.makePayload(move: move, format: .geoJSON, fileStem: "motion-only"))
-        XCTAssertNotNil(TimelineExporter.makePayload(move: move, format: .rawFixesCSV, fileStem: "motion-only"))
 
         // Both resting fixes are at the same spot, so the map marks only the closer one.
         let nearby = NearbyKnownLocations(around: move)
@@ -1970,17 +1931,16 @@ final class SparseSignificantChangeDayTests: XCTestCase {
         let windows = JourneyEvidenceSegmentation.windows(samples: Self.snapshots(), motion: Self.motionIntervals())
         let plan = windows.map { "\($0.kind) \(clock($0.startDate))-\(clock($0.endDate))" }
         XCTAssertEqual(plan, [
-            "stationary 00:05-07:49",   // home overnight
-            "movement 07:49-08:04",     // kindergarten run, seen only by Core Motion
-            "stationary 08:04-10:38",   // home again
+            "stationary 00:05-10:38",   // home overnight, and around the kindergarten run
             "movement 10:38-10:45",     // drive to the supermarket
             "stationary 10:45-11:22",   // shopping
             "movement 11:22-11:30",     // drive home
             "stationary 11:30-12:43",   // home
         ], describe(windows))
-        XCTAssertEqual(windows[1].transportMode, .cycling)
-        XCTAssertTrue(windows[1].isMotionOnlyRoundTrip)
-        XCTAssertFalse(windows[3].isMotionOnlyRoundTrip)
+        // The kindergarten run left no fix; motion history alone shows it.
+        let trips = windows.filter { $0.kind == .movement }.map { DateInterval(start: $0.startDate, end: $0.endDate) }
+        let runs = MotionOnlyWalks.candidates(from: Self.motionIntervals(), excluding: trips)
+        XCTAssertEqual(runs.map { "\($0.mode.rawValue) \(clock($0.start))-\(clock($0.end))" }, ["cycling 07:49-08:04"])
         XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.id)), Set(Self.snapshots().map(\.id)))
     }
 

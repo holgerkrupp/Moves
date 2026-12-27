@@ -5378,6 +5378,16 @@
         }
       }
     },
+    "Moves splits a day into stays and trips. A stay is a visit reported by the system, or ten minutes at one place; five are enough when motion history or the recorded speeds show that you rested. Everything between two stays is one trip, including shorter stops. When a long time has neither a change of place nor motion history, the timeline stays empty instead of guessing." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moves teilt einen Tag in Aufenthalte und Strecken. Ein Aufenthalt ist ein vom System gemeldeter Besuch oder zehn Minuten an einem Ort; fünf genügen, wenn der Bewegungsverlauf oder die aufgezeichneten Geschwindigkeiten zeigen, dass du dich nicht bewegt hast. Alles zwischen zwei Aufenthalten ist eine Strecke, auch mit kürzeren Stopps. Gibt es für eine längere Zeit weder einen Ortswechsel noch einen Bewegungsverlauf, bleibt die Timeline leer, statt zu raten."
+          }
+        }
+      }
+    },
     "Moves · %@" : {
       "localizations" : {
         "de" : {

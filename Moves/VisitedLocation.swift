@@ -3343,7 +3343,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     }
 
     private func isReplaceableMotionOnlyWalk(_ move: MoveSegment) -> Bool {
-        move.dedupeKey.hasPrefix(MotionOnlyWalks.dedupePrefix) && isEligibleForAutomaticContainmentReconciliation(move)
+        move.isMotionOnlyRoundTrip && isEligibleForAutomaticContainmentReconciliation(move)
     }
 
     /// Replay is scoped to a selected day, not a fixed record count. Database
@@ -3512,18 +3512,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         }
         let evidenceKeys = Set(ordered.flatMap(\.samples).map(Self.journeySampleKey))
         let replaceable = existingMoves.filter { move in
-            guard isEligibleForJourneyReconstruction(move), !move.samples.isEmpty,
+            guard !move.isMotionOnlyRoundTrip, isEligibleForJourneyReconstruction(move), !move.samples.isEmpty,
                   move.samples.allSatisfy({ evidenceKeys.contains(Self.journeySampleKey($0)) }) else { return false }
-            // Keep established motion-only history when a new pass no longer
-            // has activity intervals. A replacement needs fresh motion or
-            // observations showing travel during this move.
-            if move.isMotionOnlyRoundTrip, !ordered.contains(where: { window in
-                window.kind == .movement && window.samples.first?.deviceIdentifier == move.deviceIdentifier
-                    && window.startDate < move.endDate && window.endDate > move.startDate
-                    && (window.isMotionOnlyRoundTrip || Self.hasMeaningfulJourneyExcursion(
-                        window.routeSamples.filter { $0.timestamp >= move.startDate && $0.timestamp <= move.endDate }
-                    ))
-            }) { return false }
             return move.dedupeKey.hasPrefix("journey-v2|") || replacingExisting
         }
         let originalKeysByMoveID = Dictionary(uniqueKeysWithValues: replaceable.map {
@@ -3545,7 +3535,8 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             return !protectedMoves.contains {
                 $0.deviceIdentifier == device && $0.startDate < window.endDate && $0.endDate > window.startDate
             } && !window.samples.contains { snapshot in
-                guard let owner = samplesByKey[Self.journeySampleKey(snapshot)]?.moveSegment else { return false }
+                guard let owner = samplesByKey[Self.journeySampleKey(snapshot)]?.moveSegment,
+                      !isReplaceableMotionOnlyWalk(owner) else { return false }
                 return !replaceableIDs.contains(owner.id)
             }
         }
@@ -3567,7 +3558,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
         }
         func hasExcursion(_ window: ReconstructedJourneyWindow) -> Bool {
             (window.kind == .movement || window.kind == .unknown)
-                && (window.isMotionOnlyRoundTrip || Self.hasMeaningfulJourneyExcursion(window.routeSamples))
+                && Self.hasMeaningfulJourneyExcursion(window.routeSamples)
         }
         // A protected leg is never rewritten, but an endpoint it never had may
         // still be filled (for example after it was linked to a saved place).
@@ -3745,30 +3736,16 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                     guard claimedSampleKeys.insert(sampleKey).inserted else { return nil }
                     return samplesByKey[sampleKey]
                 }
-                let anchors: Data
-                let distance: Double
-                if window.isMotionOnlyRoundTrip {
-                    anchors = MoveSegment.motionOnlyReconstructionAnchors
-                    let previous = equivalent.flatMap { move in
-                        move.isMotionOnlyRoundTrip && move.transportMode == window.transportMode
-                            && abs(move.startDate.timeIntervalSince(window.startDate)) < 1
-                            && abs(move.endDate.timeIntervalSince(window.endDate)) < 1
-                            ? move.distanceMeters : nil
-                    }
-                    distance = [window.pedometerDistanceMeters, previous]
-                        .compactMap { $0 }.first { $0.isFinite && $0 > 0 } ?? 0
-                } else {
-                    let coordinates = window.routeSamples.map(\.coordinate)
-                    // Compared with the stored bytes below, so key order must be stable.
-                    let encoder = JSONEncoder()
-                    encoder.outputFormatting = .sortedKeys
-                    // A tracked leg draws its own dense samples; only its ends may belong to a neighbour.
-                    let isTracked = window.samples.contains { $0.source.isRouteTrack }
-                    anchors = try encoder.encode((isTracked ? [first.coordinate, last.coordinate] : coordinates)
-                        .map(RouteCoordinateStoragePoint.init))
-                    distance = zip(coordinates, coordinates.dropFirst()).reduce(0.0) {
-                        $0 + Self.distanceMeters(from: $1.0, to: $1.1)
-                    }
+                let coordinates = window.routeSamples.map(\.coordinate)
+                // Compared with the stored bytes below, so key order must be stable.
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                // A tracked leg draws its own dense samples; only its ends may belong to a neighbour.
+                let isTracked = window.samples.contains { $0.source.isRouteTrack }
+                let anchors = try encoder.encode((isTracked ? [first.coordinate, last.coordinate] : coordinates)
+                    .map(RouteCoordinateStoragePoint.init))
+                let distance = zip(coordinates, coordinates.dropFirst()).reduce(0.0) {
+                    $0 + Self.distanceMeters(from: $1.0, to: $1.1)
                 }
                 let startPlace = try departureOrigin(for: window, first: first)
                 var endPlace = journeyEndpoint(near: last, at: window.endDate, isDeparture: false, places: places)
@@ -3805,7 +3782,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                         $0.deviceIdentifier == first.deviceIdentifier && $0.transportMode == mode
                             && $0.startDate < window.endDate && $0.endDate > window.startDate
                     })?.transportModeConfidenceRawValue
-                if window.kind == .movement, !window.isMotionOnlyRoundTrip,
+                if window.kind == .movement,
                    let learned = try learnedTransportMode(
                        replacing: mode, from: first.coordinate, to: last.coordinate,
                        distanceMeters: distance, startDate: window.startDate, endDate: window.endDate
@@ -3821,7 +3798,6 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 let changed = replacingExisting || equivalent == nil || move.startDate != window.startDate || move.endDate != window.endDate
                     || move.transportMode != mode || move.reconstructionAnchorsData != anchors
                     || move.startPlace?.id != startPlace?.id || move.endPlace?.id != endPlace?.id || oldKeys != newKeys
-                    || (window.isMotionOnlyRoundTrip && move.distanceMeters != distance)
                     || (window.stepCount != nil && move.stepCount != window.stepCount)
                 if changed {
                     move.dedupeKey = key

@@ -109,6 +109,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                 ]),
                 .init("Visits and moves", paragraphs: [
                     "A visit represents time associated with a place. A move represents travel between places. Sparse system observations are not exact departure or arrival times, so inferred move timing can be approximate.",
+                    "Moves splits a day into stays and trips. A stay is a visit reported by the system, or ten minutes at one place; five are enough when motion history or the recorded speeds show that you rested. Everything between two stays is one trip, including shorter stops. When a long time has neither a change of place nor motion history, the timeline stays empty instead of guessing.",
                     "If a visit is still open when a later trip clearly starts there, Moves closes it at the start of that trip and shows it as an approximate stay. A departure reported later by the system replaces the estimate. Transport estimates weigh the recorded motion activity, so a few slow or stopped location fixes do not turn a bicycle ride into a walk.",
                     "A trip is not labelled as walking or running when accurate location fixes show sustained movement faster than a person on foot.",
                     "A walk of several minutes to or from a car or bicycle can appear as its own trip when motion history shows it and a location fix was recorded near the changeover.",
