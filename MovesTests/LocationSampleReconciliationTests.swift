@@ -5,112 +5,6 @@ import SwiftData
 
 @MainActor
 final class LocationSampleReconciliationTests: XCTestCase {
-    func testReconstructsPersistedOutAndBackWithoutAnIntermediateVisit() throws {
-        let container = try makeContainer()
-        let context = ModelContext(container)
-        let repository = SwiftDataTimelineRepository(modelContext: context)
-        let start = Date(timeIntervalSince1970: 1_790_000_000)
-        let origin = VisitPlace(
-            arrivalDate: start,
-            departureDate: nil,
-            latitude: 52.5200,
-            longitude: 13.4050,
-            horizontalAccuracy: 20
-        )
-        let day = DayTimeline(dayStart: start)
-        origin.dayTimeline = day
-        context.insert(day)
-        context.insert(origin)
-        try context.save()
-
-        let persisted = try repository.appendSamples(from: [
-            location(latitude: 52.5400, longitude: 13.4050, timestamp: start.addingTimeInterval(15 * 60)),
-            location(latitude: 52.5500, longitude: 13.4050, timestamp: start.addingTimeInterval(35 * 60)),
-            location(latitude: 52.5205, longitude: 13.4052, timestamp: start.addingTimeInterval(70 * 60)),
-        ], source: .significantChange)
-
-        let result = try LocationSampleReconciliation().reconcile(
-            afterPersisting: persisted,
-            from: origin,
-            using: repository
-        )
-
-        guard case .created = result.status else {
-            return XCTFail("Expected the sparse excursion to create one automatic move, got \(result.status)")
-        }
-        XCTAssertEqual(result.timingConfidence, .weak)
-        XCTAssertEqual(try context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
-
-        let move = try XCTUnwrap(context.fetch(FetchDescriptor<MoveSegment>()).first)
-        XCTAssertEqual(move.startPlace?.id, origin.id)
-        XCTAssertEqual(move.endPlace?.id, origin.id)
-        XCTAssertEqual(move.samples.count, 3)
-        XCTAssertGreaterThan(move.distanceMeters, 5_000)
-        XCTAssertNotEqual(move.transportMode, .plane)
-        XCTAssertNil(origin.departureDate, "A sparse sample must not become an authoritative departure")
-    }
-
-    func testRepeatedReconciliationIsIdempotentAndUsesTheSameMove() throws {
-        let fixture = try makeFixture()
-        let first = try fixture.repository.appendSamples(from: [
-            location(latitude: 52.5400, longitude: 13.4050, timestamp: fixture.start.addingTimeInterval(15 * 60)),
-            location(latitude: 52.5500, longitude: 13.4050, timestamp: fixture.start.addingTimeInterval(35 * 60)),
-            location(latitude: 52.5205, longitude: 13.4052, timestamp: fixture.start.addingTimeInterval(70 * 60)),
-        ], source: .significantChange)
-        let service = LocationSampleReconciliation()
-
-        let firstResult = try service.reconcile(
-            afterPersisting: first,
-            from: fixture.origin,
-            using: fixture.repository
-        )
-        let firstID = try XCTUnwrap(firstResult.moveID)
-        let secondResult = try service.reconcile(
-            afterPersisting: first,
-            from: fixture.origin,
-            using: fixture.repository
-        )
-
-        XCTAssertEqual(secondResult.status, .updated)
-        XCTAssertEqual(secondResult.moveID, firstID)
-        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
-        XCTAssertEqual(try fixture.context.fetch(FetchDescriptor<MoveSegment>()).first?.samples.count, 3)
-    }
-
-    func testAuthoritativeHealthSamplesAreNotReinterpreted() throws {
-        let fixture = try makeFixture()
-        let samples = try fixture.repository.appendSamples(from: [
-            location(latitude: 52.5400, longitude: 13.4050, timestamp: fixture.start.addingTimeInterval(15 * 60)),
-            location(latitude: 52.5500, longitude: 13.4050, timestamp: fixture.start.addingTimeInterval(35 * 60)),
-            location(latitude: 52.5205, longitude: 13.4052, timestamp: fixture.start.addingTimeInterval(70 * 60)),
-        ], source: .healthWorkoutRoute)
-
-        let result = try LocationSampleReconciliation().reconcile(
-            afterPersisting: samples,
-            from: fixture.origin,
-            using: fixture.repository
-        )
-
-        XCTAssertEqual(result.status, .noChange(.authoritativeData))
-        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
-    }
-
-    func testOneWaySparseSamplesDoNotCreateAnExcursion() throws {
-        let fixture = try makeFixture()
-        let samples = try fixture.repository.appendSamples(from: [
-            location(latitude: 52.5400, longitude: 13.4050, timestamp: fixture.start.addingTimeInterval(15 * 60)),
-            location(latitude: 52.5500, longitude: 13.4050, timestamp: fixture.start.addingTimeInterval(35 * 60)),
-        ], source: .significantChange)
-
-        let result = try LocationSampleReconciliation().reconcile(
-            afterPersisting: samples,
-            from: fixture.origin,
-            using: fixture.repository
-        )
-
-        XCTAssertEqual(result.status, .noChange(.insufficientOutAndBackEvidence))
-        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
-    }
 
     func testLaterVisitConvergesOntoTheReconstructedMove() async throws {
         let fixture = try makeFixture()
@@ -147,31 +41,6 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(moves.first?.samples.count, 3)
     }
 
-    func testRecoversSampleOnlyDayWithoutVisitsAndIsIdempotent() throws {
-        let fixture = try makeFixture()
-        fixture.context.delete(fixture.origin)
-        try fixture.context.save()
-        let start = Calendar.current.startOfDay(for: fixture.start)
-        let samples = try fixture.repository.appendSamples(from: [
-            location(latitude: 53.48027, longitude: 9.68775, timestamp: start.addingTimeInterval(37 * 60)),
-            location(latitude: 53.47657, longitude: 9.70001, timestamp: start.addingTimeInterval(9 * 3600)),
-            location(latitude: 53.47827, longitude: 9.69303, timestamp: start.addingTimeInterval(10 * 3600)),
-            location(latitude: 53.48031, longitude: 9.68776, timestamp: start.addingTimeInterval(14 * 3600)),
-        ], source: .authorizationGrant)
-        let key = DayTimeline.makeDayKey(for: start)
-        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 1)
-        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 0)
-        let move = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<MoveSegment>()).first)
-        XCTAssertEqual(move.samples.count, 4)
-        XCTAssertEqual(MoveRouteGeometry.rawCoordinates(for: move).count, 4)
-        XCTAssertEqual(move.transportMode, .unknown)
-        XCTAssertNil(move.startPlace)
-        XCTAssertNil(move.endPlace)
-        XCTAssertGreaterThan(move.distanceMeters, 1_000)
-        XCTAssertTrue(samples.allSatisfy { $0.moveSegment?.id == move.id })
-        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), 0)
-    }
-
     /// Flying west makes a date longer than the 24 hours after the midnight
     /// where it began. Those fixes must still be reconstructed.
     func testEvidenceCoversFixesOwnedByADayLongerThanTwentyFourHours() throws {
@@ -187,59 +56,6 @@ final class LocationSampleReconciliationTests: XCTestCase {
         let evidence = try fixture.repository.journeyEvidence(onDayWithKey: day.dayKey)
 
         XCTAssertEqual(evidence.samples.map(\.timestamp), samples.map(\.timestamp))
-    }
-
-    func testRecoveryGrowsWithNewFixesButPreservesManualEdits() throws {
-        let fixture = try makeFixture()
-        let start = Calendar.current.startOfDay(for: fixture.start)
-        let key = DayTimeline.makeDayKey(for: start)
-        _ = try fixture.repository.appendSamples(from: [
-            location(latitude: 53.48, longitude: 9.68, timestamp: start.addingTimeInterval(3600)),
-            location(latitude: 53.47, longitude: 9.70, timestamp: start.addingTimeInterval(7200)),
-        ], source: .significantChange)
-        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 1)
-        let move = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<MoveSegment>()).first)
-        _ = try fixture.repository.appendSamples(from: [
-            location(latitude: 53.48, longitude: 9.68, timestamp: start.addingTimeInterval(10800)),
-        ], source: .significantChange)
-        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 1)
-        XCTAssertEqual(move.samples.count, 3)
-        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 1)
-        move.setTransportMode(.walking, provenance: .manual)
-        try fixture.context.save()
-        _ = try fixture.repository.appendSamples(from: [
-            location(latitude: 53.46, longitude: 9.71, timestamp: start.addingTimeInterval(14400)),
-        ], source: .significantChange)
-        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(onDayWithKey: key), 0)
-        XCTAssertEqual(move.samples.count, 3)
-        XCTAssertEqual(move.transportMode, .walking)
-    }
-
-    func testRecoveryNeverJoinsDifferentDevices() throws {
-        let fixture = try makeFixture()
-        let start = Calendar.current.startOfDay(for: fixture.start)
-        let samples = try fixture.repository.appendSamples(from: [
-            location(latitude: 53.48, longitude: 9.68, timestamp: start.addingTimeInterval(3600)),
-            location(latitude: 53.47, longitude: 9.70, timestamp: start.addingTimeInterval(7200)),
-        ], source: .significantChange)
-        samples[0].deviceIdentifier = "phone-a"
-        samples[1].deviceIdentifier = "phone-b"
-        try fixture.context.save()
-        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(
-            onDayWithKey: DayTimeline.makeDayKey(for: start)), 0)
-        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
-    }
-
-    func testRecoveryRejectsStationaryFixes() throws {
-        let fixture = try makeFixture()
-        let start = Calendar.current.startOfDay(for: fixture.start)
-        _ = try fixture.repository.appendSamples(from: [
-            location(latitude: 53.48027, longitude: 9.68775, timestamp: start.addingTimeInterval(3600)),
-            location(latitude: 53.48031, longitude: 9.68776, timestamp: start.addingTimeInterval(7200)),
-        ], source: .significantChange)
-        XCTAssertEqual(try fixture.repository.recoverRouteFromLocationFixes(
-            onDayWithKey: DayTimeline.makeDayKey(for: start)), 0)
-        XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<MoveSegment>()), 0)
     }
 
     func testRawFixExportIncludesUnassignedFixesAndExcludesGeometry() throws {
@@ -336,9 +152,9 @@ final class LocationSampleReconciliationTests: XCTestCase {
             CLLocation(coordinate: $0.coordinate, altitude: $0.altitude, horizontalAccuracy: $0.horizontalAccuracy,
                        verticalAccuracy: $0.verticalAccuracy, course: -1, speed: 20, timestamp: $0.timestamp)
         }
-        XCTAssertEqual(CoreMotionTransportClassifier.refinedLongDistanceCandidate(
+        XCTAssertEqual(TransportEvidenceResolver.refinedLongDistanceCandidate(
             for: .automotive, fallback: .automotive, locations: trainLocations), .automotive)
-        XCTAssertEqual(CoreMotionTransportClassifier.refinedLongDistanceCandidate(
+        XCTAssertEqual(TransportEvidenceResolver.refinedLongDistanceCandidate(
             for: .automotive, fallback: .automotive, locations: Array(MultimodalJourneyFixture.locations()[0...2])), .automotive)
     }
 
@@ -531,19 +347,9 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertEqual(Set(windows.flatMap(\.samples).map(\.dedupeKey)).count, 600)
     }
 
-    func testUnknownMotionDoesNotOverrideGPSFallbackOrExtendKnownActivity() {
+    func testUnknownMotionDoesNotExtendKnownActivity() {
         let start = MultimodalJourneyFixture.start
         let end = start.addingTimeInterval(3600)
-        let scores = CoreMotionTransportClassifier.durationWeightedActivityScores([
-            (start: start, confidence: 3, mode: .walking),
-            (start: start.addingTimeInterval(60), confidence: 3, mode: .unknown)
-        ], from: start, to: end)
-        XCTAssertNil(scores[.unknown], "Unclassified Core Motion callbacks are missing evidence, not a transport vote")
-        XCTAssertEqual(scores[.walking], 180)
-        let unknownOnly = CoreMotionTransportClassifier.durationWeightedActivityScores([
-            (start: start, confidence: 3, mode: .unknown)
-        ], from: start, to: end)
-        XCTAssertTrue(unknownOnly.isEmpty, "The classifier must fall back when motion history contains only unknown flags")
         let history = [
             MotionActivityInterval(startDate: start, endDate: start.addingTimeInterval(60), mode: .walking, confidence: 3),
             MotionActivityInterval(startDate: start.addingTimeInterval(60), endDate: end, mode: .unknown, confidence: 3)

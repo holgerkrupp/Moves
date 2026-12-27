@@ -680,31 +680,6 @@ final class CoreMotionTransportClassifier: MotionClassifier {
         }
     }
 
-    /// CMMotionActivity entries are state transitions. Count the covered time
-    /// (weighted by confidence), rather than treating each callback as one vote.
-    /// Kept pure so sparse and mixed timelines can be regression tested.
-    static func durationWeightedActivityScores(
-        _ activities: [(start: Date, confidence: Int, mode: TransportMode)],
-        from start: Date,
-        to end: Date
-    ) -> [TransportMode: TimeInterval] {
-        guard end > start else { return [:] }
-        let ordered = activities.sorted { $0.start < $1.start }
-        var scores: [TransportMode: TimeInterval] = [:]
-        for index in ordered.indices {
-            let intervalStart = max(start, ordered[index].start)
-            let intervalEnd = index + 1 < ordered.count
-                ? min(end, ordered[index + 1].start)
-                : end
-            let duration = intervalEnd.timeIntervalSince(intervalStart)
-            // September's classifier did not vote for an unclassified activity.
-            // Keep its boundary, but let missing motion fall back to GPS evidence.
-            guard duration > 0, ordered[index].mode != .unknown else { continue }
-            scores[ordered[index].mode, default: 0] += duration * Double(max(ordered[index].confidence, 1))
-        }
-        return scores
-    }
-
     private static func mode(for activity: CMMotionActivity) -> TransportMode {
         if activity.automotive { return .automotive }
         if activity.cycling { return .cycling }
@@ -712,18 +687,6 @@ final class CoreMotionTransportClassifier: MotionClassifier {
         if activity.walking { return .walking }
         if activity.stationary { return .stationary }
         return .unknown
-    }
-
-    static func gpsFallbackCandidate(locations: [CLLocation]) -> TransportMode {
-        TransportEvidenceResolver.gpsCandidate(locations: locations)
-    }
-
-    static func refinedLongDistanceCandidate(
-        for candidate: TransportMode,
-        fallback: TransportMode,
-        locations: [CLLocation]
-    ) -> TransportMode {
-        TransportEvidenceResolver.refinedLongDistanceCandidate(for: candidate, fallback: fallback, locations: locations)
     }
 }
 

@@ -11,79 +11,6 @@ import SwiftData
 import UIKit
 #endif
 
-// LocationChange.swift is excluded from macOS builds because it owns the iOS
-// location-capture service. The maintenance pass below still needs the same
-// conservative terrestrial-route evidence, so provide that platform's shared
-// routing contract here without bringing capture code into the Mac app.
-#if os(macOS)
-enum TerrestrialRouteEvidence: Equatable, Sendable {
-    case routeFound(mode: TransportMode, distance: CLLocationDistance, expectedTravelTime: TimeInterval?)
-    case confirmedNoRoute
-    case unavailableOrTransientFailure
-    case notChecked
-}
-
-protocol TerrestrialRouteFeasibilityProber: Sendable {
-    func probe(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D, directDistance: CLLocationDistance) async -> TerrestrialRouteEvidence
-}
-
-struct MapKitTerrestrialRouteProbe: TerrestrialRouteFeasibilityProber, Sendable {
-    func probe(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D, directDistance: CLLocationDistance) async -> TerrestrialRouteEvidence {
-        let modes: [MKDirectionsTransportType]
-        if directDistance <= 10_000 {
-            modes = [.walking, .automobile]
-        } else if directDistance <= 80_000 {
-            modes = [.automobile, .walking]
-        } else {
-            modes = [.automobile, .transit]
-        }
-
-        var sawConfirmedNoRoute = false
-        for mode in modes {
-            let request = MKDirections.Request()
-            request.source = MKMapItem(
-                location: CLLocation(latitude: from.latitude, longitude: from.longitude),
-                address: nil
-            )
-            request.destination = MKMapItem(
-                location: CLLocation(latitude: to.latitude, longitude: to.longitude),
-                address: nil
-            )
-            request.transportType = mode
-            request.requestsAlternateRoutes = false
-
-            do {
-                let response = try await MKDirections(request: request).calculate()
-                if let route = response.routes.first {
-                    return .routeFound(
-                        mode: Self.transportMode(for: mode),
-                        distance: route.distance,
-                        expectedTravelTime: route.expectedTravelTime
-                    )
-                }
-                sawConfirmedNoRoute = true
-            } catch let error as MKError {
-                if error.code == .directionsNotFound {
-                    sawConfirmedNoRoute = true
-                    continue
-                }
-                return .unavailableOrTransientFailure
-            } catch {
-                return .unavailableOrTransientFailure
-            }
-        }
-
-        return sawConfirmedNoRoute ? .confirmedNoRoute : .unavailableOrTransientFailure
-    }
-
-    private static func transportMode(for type: MKDirectionsTransportType) -> TransportMode {
-        if type == .walking { return .walking }
-        if type == .transit { return .train }
-        return .automotive
-    }
-}
-#endif
-
 protocol PlaceNameResolver {
     func resolveName(for coordinate: CLLocationCoordinate2D) async -> String?
 }
@@ -1269,83 +1196,6 @@ final class FlightMergeService {
         zip(coordinates, coordinates.dropFirst()).reduce(0) { partial, pair in
             partial + RouteCoordinateOps.distanceMeters(from: pair.0, to: pair.1)
         }
-    }
-}
-
-struct AutomaticPlaneMaintenanceReport: Sendable, Equatable {
-    let inspectedCount: Int
-    let changedMoveIDs: [UUID]
-    let checkpoint: String
-}
-
-/// A bounded, idempotent repair pass for planes created by the old sparse-speed
-/// heuristic. It deliberately skips every move with explicit provenance.
-@MainActor
-final class AutomaticPlaneMaintenance {
-    static let version = "automatic-plane-repair-v1"
-
-    private let modelContext: ModelContext
-    private let routeProber: TerrestrialRouteFeasibilityProber
-
-    init(
-        modelContext: ModelContext,
-        routeProber: TerrestrialRouteFeasibilityProber = MapKitTerrestrialRouteProbe()
-    ) {
-        self.modelContext = modelContext
-        self.routeProber = routeProber
-    }
-
-    func reEvaluateSuspiciousMoves(limit: Int = 64) async throws -> AutomaticPlaneMaintenanceReport {
-        var descriptor = FetchDescriptor<MoveSegment>(
-            predicate: #Predicate { move in move.transportModeRawValue == "plane" },
-            sortBy: [SortDescriptor(\MoveSegment.startDate, order: .forward)]
-        )
-        descriptor.fetchLimit = max(limit, 1)
-        let candidates = try modelContext.fetch(descriptor).filter { move in
-            move.transportModeProvenance == .automatic
-                && !move.usesImportedRoute
-                && !move.usesHealthWorkoutRoute
-                && (move.timelineDuration < 60 || Self.directDistance(for: move) < 50_000)
-        }
-
-        var changed: [UUID] = []
-        for move in candidates {
-            guard let start = move.startPlace?.coordinate,
-                  let end = move.endPlace?.coordinate else {
-                move.setTransportMode(.unknown, provenance: .automatic)
-                changed.append(move.id)
-                continue
-            }
-
-            let distance = Self.directDistance(for: move)
-            let evidence = await routeProber.probe(from: start, to: end, directDistance: distance)
-            switch evidence {
-            case .routeFound(let mode, _, _):
-                move.setTransportMode(mode, provenance: .automatic)
-                changed.append(move.id)
-            case .confirmedNoRoute:
-                break
-            case .unavailableOrTransientFailure, .notChecked:
-                move.setTransportMode(.unknown, provenance: .automatic)
-                changed.append(move.id)
-            }
-        }
-
-        if !changed.isEmpty {
-            try modelContext.save()
-            NotificationCenter.default.post(name: .movesMoveDataDidChange, object: nil)
-        }
-        return AutomaticPlaneMaintenanceReport(
-            inspectedCount: candidates.count,
-            changedMoveIDs: changed,
-            checkpoint: Self.version
-        )
-    }
-
-    private static func directDistance(for move: MoveSegment) -> CLLocationDistance {
-        guard let start = move.startPlace?.coordinate,
-              let end = move.endPlace?.coordinate else { return 0 }
-        return RouteCoordinateOps.distanceMeters(from: start, to: end)
     }
 }
 
@@ -2580,7 +2430,6 @@ protocol TimelineRepository {
     ) throws -> [LocationSample]
     func latestPlace(before date: Date, excluding placeID: UUID?) throws -> VisitPlace?
     func placesForGapFilling(onDayWithKey dayKey: String) throws -> [VisitPlace]
-    func recoverRouteFromLocationFixes(onDayWithKey dayKey: String) throws -> Int
     func journeyEvidence(onDayWithKey dayKey: String) throws -> JourneyReconstructionEvidence
     func reconcileJourney(windows: [ReconstructedJourneyWindow], onDayWithKey dayKey: String, replacingExisting: Bool) throws -> [MoveSegment]
     func samples(from startDate: Date, to endDate: Date) throws -> [LocationSample]
@@ -4160,76 +4009,6 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                       || agrees(origin, $0.coordinate, $0.horizontalAccuracy)
               }) else { return nil }
         return origin
-    }
-
-    /// Recovers sample-only days without inventing visits, departure times, or GPS points.
-    /// Only our own untouched recovery move may grow when later fixes arrive.
-    func recoverRouteFromLocationFixes(onDayWithKey dayKey: String) throws -> Int {
-        var dayDescriptor = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
-        dayDescriptor.fetchLimit = 1
-        guard let day = try modelContext.fetch(dayDescriptor).first else { return 0 }
-        let span = try evidenceInterval(of: day)
-        let start = span.start, end = span.end
-        var descriptor = FetchDescriptor<LocationSample>(
-            predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end },
-            sortBy: [SortDescriptor(\.timestamp)]
-        )
-        descriptor.fetchLimit = 4_001
-        let fetched = try modelContext.fetch(descriptor)
-        guard fetched.count <= 4_000 else { return 0 }
-        let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>(
-            predicate: #Predicate { $0.startDate < end && $0.endDate >= start }
-        ))
-        var recovered = 0
-        // Never join observations from different installations.
-        for (device, observations) in Dictionary(grouping: fetched, by: \.deviceIdentifier) {
-            let key = "sample-recovery|\(dayKey)|\(device)"
-            let existing = moves.first { $0.dedupeKey == key }
-            guard !moves.contains(where: { $0.deviceIdentifier == device && $0.id != existing?.id }) else { continue }
-            if let existing {
-                guard existing.transportModeProvenance == .automatic,
-                      existing.transportMode == .unknown,
-                      existing.manualRouteCoordinatesData == nil,
-                      existing.importedRouteData == nil,
-                      existing.comment == nil,
-                      !existing.isExcludedFromConnectionStatistics else { continue }
-            }
-            let samples = observations.filter { sample in
-                guard CLLocationCoordinate2DIsValid(sample.coordinate),
-                      sample.horizontalAccuracy >= 0, sample.horizontalAccuracy <= 250,
-                      sample.moveSegment == nil || sample.moveSegment?.id == existing?.id else { return false }
-                switch sample.source {
-                case .fileRouteImport, .healthWorkoutRoute, .manualPreciseCapture: return false
-                default: return true
-                }
-            }
-            guard let first = samples.first, let last = samples.last,
-                  last.timestamp > first.timestamp,
-                  samples.contains(where: {
-                      first.asLocation.distance(from: $0.asLocation) > max(100, first.horizontalAccuracy + $0.horizontalAccuracy)
-                  }) else { continue }
-            if let existing, existing.samples.count == samples.count,
-               existing.startDate == first.timestamp, existing.endDate == last.timestamp { continue }
-            let distance = zip(samples, samples.dropFirst()).reduce(0.0) {
-                $0 + $1.0.asLocation.distance(from: $1.1.asLocation)
-            }
-            let move = existing ?? MoveSegment(
-                dedupeKey: key, startDate: first.timestamp, endDate: last.timestamp,
-                transportMode: .unknown, distanceMeters: distance, stepCount: nil
-            )
-            if existing == nil { modelContext.insert(move) }
-            move.deviceIdentifier = device
-            move.dayTimeline = day
-            move.startDate = first.timestamp
-            move.endDate = last.timestamp
-            move.distanceMeters = distance
-            move.routeCacheSignature = nil
-            move.routeCacheCoordinatesData = nil
-            for sample in samples { sample.moveSegment = move }
-            recovered += 1
-        }
-        if recovered > 0 { try modelContext.save() }
-        return recovered
     }
 
     func hasAutomaticMoveContaining(

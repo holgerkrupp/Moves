@@ -2550,22 +2550,6 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(mode, .automotive)
     }
 
-    func testMotionActivityEvidenceIsWeightedByCoveredDurationAndConfidence() {
-        let start = Date(timeIntervalSince1970: 1_710_000_000)
-        let scores = CoreMotionTransportClassifier.durationWeightedActivityScores(
-            [
-                (start: start, confidence: 3, mode: .walking),
-                (start: start.addingTimeInterval(54 * 60), confidence: 3, mode: .automotive)
-            ],
-            from: start,
-            to: start.addingTimeInterval(60 * 60)
-        )
-
-        XCTAssertEqual(scores[.walking], 54 * 60 * 3)
-        XCTAssertEqual(scores[.automotive], 6 * 60 * 3)
-        XCTAssertEqual(scores.max(by: { $0.value < $1.value })?.key, .walking)
-    }
-
     func testFortWayneFoxIslandSparseAndDenseEvidenceRemainDistinct() {
         let start = Date(timeIntervalSince1970: 1_710_000_000)
         let sparse = [
@@ -4756,7 +4740,7 @@ final class TimelineAssemblerTests: XCTestCase {
 
     func testGPSFallbackKeepsSparseCarMotorizedDespiteStoppedSamples() {
         let leg = Array(SanitizedSparseJourneyFixture.locations()[7...10])
-        XCTAssertEqual(CoreMotionTransportClassifier.gpsFallbackCandidate(locations: leg), .automotive,
+        XCTAssertEqual(TransportEvidenceResolver.gpsCandidate(locations: leg), .automotive,
                        "A precise fast reading corroborated by the traveled coordinates must not be diluted into Cycling")
     }
 
@@ -4764,14 +4748,14 @@ final class TimelineAssemblerTests: XCTestCase {
         let outbound = Array(SanitizedSparseJourneyFixture.locations()[11...23])
         let inbound = Array(SanitizedSparseJourneyFixture.locations()[24...37])
         for leg in [outbound, inbound] {
-            let mode = CoreMotionTransportClassifier.gpsFallbackCandidate(locations: leg)
+            let mode = TransportEvidenceResolver.gpsCandidate(locations: leg)
             XCTAssertEqual(mode, .automotive, "This remains a provisional motorized candidate without independent rail evidence")
         }
     }
 
     func testGPSFallbackLeavesSlowReturnConnectionAmbiguous() {
         let leg = Array(SanitizedSparseJourneyFixture.locations()[37...40])
-        XCTAssertEqual(CoreMotionTransportClassifier.gpsFallbackCandidate(locations: leg), .unknown,
+        XCTAssertEqual(TransportEvidenceResolver.gpsCandidate(locations: leg), .unknown,
                        "Sparse covered movement cannot distinguish slow road travel from running or cycling")
     }
 
@@ -4782,7 +4766,7 @@ final class TimelineAssemblerTests: XCTestCase {
                          speed: index == 2 ? 150 : 1.2,
                          timestamp: start.addingTimeInterval(Double(index) * 120))
         }
-        XCTAssertEqual(CoreMotionTransportClassifier.gpsFallbackCandidate(locations: walking), .walking)
+        XCTAssertEqual(TransportEvidenceResolver.gpsCandidate(locations: walking), .walking)
         let mode = await CoreMotionTransportClassifier().classifyTransport(start: start, end: start.addingTimeInterval(480), locations: walking)
         XCTAssertEqual(mode, .walking)
     }
