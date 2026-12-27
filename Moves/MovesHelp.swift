@@ -112,7 +112,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "If a visit is still open when a later trip clearly starts there, Moves closes it at the start of that trip and shows it as an approximate stay. A departure reported later by the system replaces the estimate. Transport estimates weigh the recorded motion activity, so a few slow or stopped location fixes do not turn a bicycle ride into a walk.",
                     "A trip is not labelled as walking or running when accurate location fixes show sustained movement faster than a person on foot.",
                     "A walk of several minutes to or from a car or bicycle can appear as its own trip when motion history shows it and a location fix was recorded near the changeover.",
-                    "When motion history shows a walk, run or ride that returned to the same place without recording a route, Moves can save a motion-only trip. For walks and runs it shows the distance and steps measured by the pedometer when available. You can open the saved trip, and there is no recorded route to show.",
+                    "When motion history shows a walk, run or ride that returned to the same place without recording a route, Moves can save a motion-only trip. For walks and runs it shows the distance and steps measured by the pedometer when available. You can open the saved trip. It has no recorded route, so its map marks the closest known location before and after it instead.",
                     "Recent motion history can also show a temporary “location unknown” entry for an otherwise unrecorded trip of about 200 m or more. These entries cannot be opened or edited. iOS keeps motion history for about seven days.",
                     "Only trips whose fixes lie on railway tracks are identified as train rides. Reconstruct from Recorded Fixes loads the tracks from OpenStreetMap: the area around a trip, or for a long one small areas around some of its positions. A trip that also follows the driving route from Apple Maps, which receives its start and end, is shown as a drive. A saved train label stays when the tracks cannot be loaded.",
                     "Two recorded fixes far apart that only an aircraft could connect mark a trip as a flight.",
@@ -457,7 +457,7 @@ private enum MovesHelpMappingRule {
     static func text(for mode: TransportMode) -> String {
         let key: String = switch mode {
         case .stationary: "No network matching; recorded coordinates are shown when available."
-        case .walking, .running: "Try MapKit walking directions. If no candidate fits the recorded samples, keep the recorded route."
+        case .walking, .running: "Try MapKit walking directions along streets and paths. In a walk with route tracking, only stretches without recorded positions follow them. If no candidate fits, keep the recorded route."
         case .swimming: "No network matching; keep the recorded GPS route."
         case .cycling: "Try cycling directions, then walking directions where cycling routing is unavailable. Keep the recorded route if neither candidate fits."
         case .automotive, .motorcycle: "Try driving directions, with walking directions as a fallback near endpoints that roads cannot reach. Keep the recorded route if no candidate fits."

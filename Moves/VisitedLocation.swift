@@ -529,14 +529,37 @@ extension Array where Element == LocationSample {
 }
 
 enum RouteDisplaySamples {
-    /// Live tracking covered only part of this move; the rest has ordinary, sparse fixes.
-    static func isPartlyTracked<Sample>(
+    /// The length from which a hop in a tracked move was not recorded and may follow roads or
+    /// paths. `nil` when live tracking covered the whole move, so its shape must not change.
+    static func trackGapDistance<Sample>(
         _ samples: [Sample],
+        mode: TransportMode,
         source: (Sample) -> LocationSampleSource,
-        timestamp: (Sample) -> Date
-    ) -> Bool {
-        samples.contains { source($0).isRouteTrack }
-            && preferred(samples, source: source, timestamp: timestamp).contains { !source($0).isRouteTrack }
+        timestamp: (Sample) -> Date,
+        coordinate: (Sample) -> CLLocationCoordinate2D
+    ) -> CLLocationDistance? {
+        let tracks = samples.lazy.map(source).filter(\.isRouteTrack)
+        guard mode != .train, !tracks.isEmpty,
+              tracks.allSatisfy({ [.routeTracking, .watchRouteTracking].contains($0) }) else { return nil }
+        let displayed = preferred(samples, source: source, timestamp: timestamp)
+        let isPartlyTracked = displayed.contains { !source($0).isRouteTrack }
+        guard mode == .walking || mode == .running else { return isPartlyTracked ? 500 : nil }
+
+        // On foot a short hop can already cut across blocks, so time tells whether it was recorded.
+        // Thinned tracks (`RawDataRetention.shapePoints`) keep hops within 250 m and four minutes.
+        var hasGap = isPartlyTracked
+        var longestRecordedHop: CLLocationDistance = 0
+        let ordered = displayed.sorted { timestamp($0) < timestamp($1) }
+        for (from, to) in zip(ordered, ordered.dropFirst()) where source(from).isRouteTrack && source(to).isRouteTrack {
+            let distance = RouteCoordinateOps.distanceMeters(from: coordinate(from), to: coordinate(to))
+            if timestamp(to).timeIntervalSince(timestamp(from)) <= 4 * 60 {
+                longestRecordedHop = max(longestRecordedHop, distance)
+            } else if distance >= 50 {
+                hasGap = true
+            }
+        }
+        // The margin covers points that are merged with a neighbour before drawing.
+        return hasGap ? min(max(longestRecordedHop + 10, 50), 260) : nil
     }
 
     /// Bounds a move for the map. Ordinary fixes always stay: they may be the only evidence of
@@ -2116,14 +2139,14 @@ final class MoveSegment {
         samples.contains { $0.source.isRouteTrack }
     }
 
-    /// Long hops outside the tracked part may follow roads; the tracked part never changes.
-    var hasPartialRouteTrack: Bool {
-        transportMode != .train
-            && RouteDisplaySamples.isPartlyTracked(samples, source: \.source, timestamp: \.timestamp)
+    /// Hops of at least this length may follow roads or paths; the tracked part never changes.
+    var trackGapDistance: CLLocationDistance? {
+        RouteDisplaySamples.trackGapDistance(samples, mode: transportMode, source: \.source,
+                                             timestamp: \.timestamp, coordinate: \.coordinate)
     }
 
     var allowsRouteMatching: Bool {
-        !isMotionOnlyRoundTrip && (!usesHighAccuracyRouteTracking || hasPartialRouteTrack)
+        !isMotionOnlyRoundTrip && (!usesHighAccuracyRouteTracking || trackGapDistance != nil)
     }
 
     var usesHealthWorkoutRoute: Bool {

@@ -4498,6 +4498,16 @@
         }
       }
     },
+    "Last known at %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zuletzt bekannt um %@"
+          }
+        }
+      }
+    },
     "Last scan: %@" : {
       "localizations" : {
         "de" : {
@@ -5712,6 +5722,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Nächsten Tag"
+          }
+        }
+      }
+    },
+    "Next known at %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wieder bekannt um %@"
           }
         }
       }
@@ -8633,6 +8653,16 @@
         }
       }
     },
+    "The map shows the closest known location, not the path walked." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Karte zeigt den nächstgelegenen bekannten Ort, nicht den gegangenen Weg."
+          }
+        }
+      }
+    },
     "The menu bar item shows the current and upcoming files, progress, the estimated completion time, and controls to pause or stop an import." : {
       "localizations" : {
         "de" : {
@@ -9250,18 +9280,12 @@
         }
       }
     },
-    "Try MapKit walking directions. If no candidate fits the recorded samples, keep the recorded route." : {
+    "Try MapKit walking directions along streets and paths. In a walk with route tracking, only stretches without recorded positions follow them. If no candidate fits, keep the recorded route." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Wegbeschreibungen zu Fuß mit MapKit ausprobieren. Wenn kein Kandidat zu den aufgezeichneten Stichproben passt, die aufgezeichnete Route beibehalten."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Try MapKit walking directions. If no candidate fits the recorded samples, keep the recorded route."
+            "state" : "translated",
+            "value" : "Wegbeschreibungen zu Fuß von MapKit entlang von Straßen und Wegen ausprobieren. Bei einem Weg mit Routenaufzeichnung folgen ihnen nur Abschnitte ohne aufgezeichnete Positionen. Passt kein Kandidat, bleibt die aufgezeichnete Route erhalten."
           }
         }
       }

@@ -146,7 +146,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
     let usesImportedRoute: Bool
     let usesHealthWorkoutRoute: Bool
     let usesRouteTracking: Bool
-    var hasPartialRouteTrack = false
+    var trackGapDistance: Double? = nil
     let startPlace: TimelinePlaceSnapshot?
     let endPlace: TimelinePlaceSnapshot?
     var startRegularPlaceName: String? = nil
@@ -247,8 +247,9 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
         self.usesImportedRoute = usesImportedRoute || move.importedRouteData != nil
         self.usesHealthWorkoutRoute = usesHealthWorkoutRoute
         self.usesRouteTracking = usesRouteTracking
-        hasPartialRouteTrack = usesRouteTracking && move.transportMode != .train
-            && RouteDisplaySamples.isPartlyTracked(samples, source: \.source, timestamp: \.timestamp)
+        trackGapDistance = RouteDisplaySamples.trackGapDistance(
+            samples, mode: move.transportMode, source: \.source, timestamp: \.timestamp, coordinate: \.coordinate
+        )
         self.startPlace = startPlace
         self.endPlace = endPlace
         // Labels describe actual endpoint observations, never synthetic VisitPlace models.
@@ -283,6 +284,7 @@ struct TimelineMoveSnapshot: Identifiable, Sendable, Hashable, Codable {
 /// deduplication are intentionally deferred by the staged snapshot API.
 struct TimelineMoveRouteGeometryInput: Sendable, Hashable {
     let moveID: UUID
+    var transportMode: TransportMode = .unknown
     let importedRouteData: Data?
     var reconstructionAnchorsData: Data? = nil
     var manualRouteData: Data? = nil
@@ -320,7 +322,10 @@ enum TimelineRouteGeometryPreparer {
             } else if !input.samples.contains(where: { $0.source.isRouteTrack }), anchors.count > 1 {
                 coordinates = anchors.map(\.coordinate)
             } else {
-                let samples = RouteDisplaySamples.isPartlyTracked(input.samples, source: \.source, timestamp: \.timestamp)
+                let samples = RouteDisplaySamples.trackGapDistance(
+                    input.samples, mode: input.transportMode, source: \.source, timestamp: \.timestamp,
+                    coordinate: \.coordinate
+                ) != nil
                     ? RouteDisplaySamples.capped(input.samples, limit: TimelineDayPresentationLimits.maxTrackedSamplesPerMove,
                                                  source: \.source, timestamp: \.timestamp)
                     : input.samples
@@ -379,7 +384,8 @@ struct TimelineDaySnapshot: Sendable {
             let move = copy.moves[index]
             let signature = MoveRouteGeometry.cacheSignature(
                 moveID: move.id, transportMode: move.transportMode, startDate: move.timelineStartDate,
-                endDate: move.endDate, fallback: route.rawCoordinates.map(\.coordinate)
+                endDate: move.endDate, fallback: route.rawCoordinates.map(\.coordinate),
+                hasTrackGaps: move.trackGapDistance != nil
             )
             copy.moves[index].routeCacheSignature = signature
             copy.moves[index].rawRouteCoordinates = route.rawCoordinates
@@ -400,7 +406,7 @@ enum TimelineRouteMatchRequestBuilder {
                   move.manualRouteCoordinates == nil,
                   move.cachedRouteCoordinates == nil,
                   !move.usesImportedRoute,
-                  !move.usesRouteTracking || move.hasPartialRouteTrack,
+                  !move.usesRouteTracking || move.trackGapDistance != nil,
                   move.rawRouteCoordinates.count > 1
             else {
                 return nil
@@ -411,7 +417,7 @@ enum TimelineRouteMatchRequestBuilder {
                 cacheSignature: move.routeCacheSignature,
                 transportMode: move.transportMode,
                 fallback: move.rawRouteCoordinates,
-                matchesOnlyGaps: move.hasPartialRouteTrack
+                trackGapDistance: move.trackGapDistance
             )
         }
     }
@@ -537,6 +543,7 @@ actor TimelineDayPresentationWorker {
             let routeSamples = snapshotsByMove[move.id] ?? []
             return TimelineMoveRouteGeometryInput(
                 moveID: move.id,
+                transportMode: move.transportMode,
                 importedRouteData: move.importedRouteData,
                 reconstructionAnchorsData: move.dedupeKey.hasPrefix("journey-v2|") || move.isMotionOnlyRoundTrip
                     ? move.reconstructionAnchorsData : nil,

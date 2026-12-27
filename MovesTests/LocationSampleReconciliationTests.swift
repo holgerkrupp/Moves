@@ -836,6 +836,25 @@ final class LocationSampleReconciliationTests: XCTestCase {
         XCTAssertNil(TimelineExporter.makePayload(move: move, format: .geoJSON, fileStem: "motion-only"))
         XCTAssertNotNil(TimelineExporter.makePayload(move: move, format: .rawFixesCSV, fileStem: "motion-only"))
 
+        // Both resting fixes are at the same spot, so the map marks only the closer one.
+        let nearby = NearbyKnownLocations(around: move)
+        XCTAssertEqual(nearby.coordinates.count, 1)
+        let known = try XCTUnwrap(nearby.before ?? nearby.after)
+        XCTAssertTrue(samples.contains { $0.timestamp == known.date && $0.latitude == known.coordinate.latitude })
+        // A fix elsewhere is marked too; other devices and imprecise fixes are ignored.
+        let later = try repository.appendSamples(from: [
+            OutAndBackFixture.location(meters: 400, speed: 0, at: walkEnd.addingTimeInterval(1))
+        ], source: .significantChange)
+        XCTAssertEqual(NearbyKnownLocations(around: move).after?.date, later.first?.timestamp)
+        XCTAssertEqual(NearbyKnownLocations(around: move).coordinates.count, 2)
+        later.first?.horizontalAccuracy = 3_000
+        XCTAssertEqual(NearbyKnownLocations(around: move).coordinates.count, 1)
+        later.first?.horizontalAccuracy = 10
+        later.first?.deviceIdentifier = "different-device"
+        XCTAssertEqual(NearbyKnownLocations(around: move).coordinates.count, 1)
+        later.forEach(context.delete)
+        try context.save()
+
         let presented = try await worker.snapshot(dayStart: dayStart, dayKey: dayKey)
         let stored = try XCTUnwrap(presented.moves.first)
         XCTAssertEqual(presented.moves.count, 1)

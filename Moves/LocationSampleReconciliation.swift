@@ -1833,7 +1833,7 @@ actor RawDataRetentionWorker {
         for track in tracks.values {
             let kept = Set(RawDataRetention.shapePoints(of: track).map(\.persistentModelID))
             removed += track.filter { !kept.contains($0.persistentModelID) }
-            if let move = track.first?.moveSegment, move.hasPartialRouteTrack { partlyTracked.append(move) }
+            if let move = track.first?.moveSegment, move.trackGapDistance != nil { partlyTracked.append(move) }
         }
         guard !removed.isEmpty else { return dayKey }
         // Matched roads are found again by the points of the trip, which change here.

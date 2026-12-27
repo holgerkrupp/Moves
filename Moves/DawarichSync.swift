@@ -344,6 +344,7 @@ private struct MappedMoveExportSnapshot {
     let transportMode: TransportMode
     let fallbackCoordinates: [CLLocationCoordinate2D]
     let preferredCoordinates: [CLLocationCoordinate2D]?
+    let trackGapDistance: CLLocationDistance?
     let samples: [LocationExportSample]
 }
 
@@ -1065,6 +1066,7 @@ final class LocationServiceSyncManager: ObservableObject {
                     transportMode: move.transportMode,
                     fallbackCoordinates: fallback,
                     preferredCoordinates: preferredCoordinates,
+                    trackGapDistance: move.trackGapDistance,
                     samples: (move.isMotionOnlyRoundTrip ? [] : move.samples)
                         .sorted(by: { $0.timestamp < $1.timestamp })
                         .map(LocationExportSample.init)
@@ -1080,7 +1082,8 @@ final class LocationServiceSyncManager: ObservableObject {
             } else {
                 coordinates = await RoadRouteMatcher.matchedCoordinates(
                     fallback: move.fallbackCoordinates,
-                    transportMode: move.transportMode
+                    transportMode: move.transportMode,
+                    trackGapDistance: move.trackGapDistance
                 )
             }
             let routeSamples = MappedRouteExport.samples(

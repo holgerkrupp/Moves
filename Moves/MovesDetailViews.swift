@@ -460,6 +460,8 @@ struct MoveMapDetailView: View {
 
     @State private var camera: MapCameraPosition
     @State private var routeCoordinates: [CLLocationCoordinate2D]
+    /// Set only for a trip from motion data, which has no route of its own.
+    @State private var nearbyKnownLocations: NearbyKnownLocations?
     @State private var moveGPXShareFile: GPXShareFile?
     @State private var rawLocationGPXShareFile: GPXShareFile?
     @State private var draftComment: String
@@ -525,7 +527,13 @@ struct MoveMapDetailView: View {
         let cached = segment.isMotionOnlyRoundTrip ? nil : segment.cachedRouteCoordinates(for: signature)
         let initialRoute = segment.manualRouteCoordinates ?? cached ?? all
 
-        _camera = State(initialValue: .region(MapRegionFactory.region(for: initialRoute)))
+        let nearby = segment.isMotionOnlyRoundTrip && initialRoute.isEmpty ? NearbyKnownLocations(around: segment) : nil
+        let shown = initialRoute + (nearby.map {
+            $0.coordinates + [segment.startPlace, segment.endPlace].compactMap { $0?.coordinate }
+        } ?? [])
+
+        _nearbyKnownLocations = State(initialValue: nearby)
+        _camera = State(initialValue: shown.isEmpty ? .automatic : .region(MapRegionFactory.region(for: shown)))
         _routeCoordinates = State(initialValue: initialRoute)
         _moveGPXShareFile = State(
             initialValue: Self.makeGPXShareFile(for: segment, coordinates: initialRoute)
@@ -772,6 +780,13 @@ struct MoveMapDetailView: View {
                         }
                         }
 
+                        if let before = nearbyKnownLocations?.before {
+                            nearbyMarker("Last known at \(knownLocationTime(before.date))", at: before.coordinate)
+                        }
+                        if let after = nearbyKnownLocations?.after {
+                            nearbyMarker("Next known at \(knownLocationTime(after.date))", at: after.coordinate)
+                        }
+
                         if let proposedSplit {
                             Annotation("Split point", coordinate: proposedSplit.coordinate, anchor: .center) {
                                 SplitRoutePointMarker()
@@ -788,6 +803,27 @@ struct MoveMapDetailView: View {
         .mapStyle(.standard(elevation: .flat, emphasis: .muted))
     }
 
+    @MapContentBuilder
+    private func nearbyMarker(_ title: LocalizedStringKey, at coordinate: CLLocationCoordinate2D) -> some MapContent {
+        if showsBigMarkers {
+            Marker(title, coordinate: coordinate)
+                .tint(.gray)
+        } else {
+            Annotation(title, coordinate: coordinate, anchor: .center) {
+                MapLocationDot(tint: .gray)
+            }
+        }
+    }
+
+    private func knownLocationTime(_ date: Date) -> String {
+        let place = segment.startPlace ?? segment.endPlace
+        // A time alone would be read as the day of the walk.
+        let distance = max(segment.startDate.timeIntervalSince(date), date.timeIntervalSince(segment.endDate))
+        return distance > 12 * 60 * 60
+            ? PlaceClock.text(date, at: place, date: .abbreviated, time: .shortened)
+            : PlaceClock.shortTime(date, at: place)
+    }
+
     private var showsModeGuess: Bool {
         segment.isTransportModeGuess && !segment.usesImportedRoute && !segment.usesHealthWorkoutRoute
     }
@@ -800,6 +836,11 @@ struct MoveMapDetailView: View {
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                 if showsModeGuess {
                     TransportModeGuessBar(moveID: segment.id, mode: segment.transportMode)
+                }
+                if nearbyKnownLocations?.coordinates.isEmpty == false {
+                    Label("The map shows the closest known location, not the path walked.", systemImage: "mappin.and.ellipse")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
                 }
                 if segment.usesHealthWorkoutRoute {
                     Label("Apple Health route", systemImage: "heart.fill")

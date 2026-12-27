@@ -183,6 +183,14 @@ on at least two earlier trips between two places, and chose it more often than
 any other mode there, new automatic trips between those places in either
 direction use it. Your own edits, imports and Health workouts are never changed.
 
+### Walks along streets and paths
+
+Moves asks Apple Maps for walking directions between the recorded positions of a
+walk or run and draws the streets and paths it returns. Where Real Route Tracking
+recorded the walk, that shape stays; only stretches without a position for several
+minutes follow the directions. If no directions fit, the straight line stays.
+The added points are for display and never become recorded GPS.
+
 ## Motion history
 
 iOS keeps motion activity for about seven days. Moves keeps a compact copy of
@@ -197,7 +205,8 @@ When motion history shows a walk, run or ride returning to the same place
 between resting fixes, Moves can save it as a motion-only trip. Walks and runs
 show pedometer distance and steps when available. Without distance, the trip
 shows its time and any available steps. Opening the saved trip shows its
-details without drawing a route between resting fixes. A loop with a recorded
+details without drawing a route between resting fixes. Its map marks the closest
+known location before and after the trip instead. A loop with a recorded
 GPS path keeps that path and its measured distance.
 
 Recent live motion history can also show a temporary "location unknown" entry

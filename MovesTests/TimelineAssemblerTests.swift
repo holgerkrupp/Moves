@@ -1185,6 +1185,56 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertEqual(samples.preferredRouteDisplaySamples.first?.source, .routeTracking)
     }
 
+    func testTrackedWalkFollowsPathsOnlyWhereTrackingPaused() async throws {
+        let start = Date(timeIntervalSince1970: 1_710_000_000)
+        func fix(_ seconds: Double, meters: Double, _ source: LocationSampleSource = .routeTracking) -> LocationSample {
+            LocationSample(location: makeLocation(latitude: 52.5 + meters / 111_195, longitude: 13.4, speed: 1,
+                                                  timestamp: start.addingTimeInterval(seconds)),
+                           source: source, dedupeKey: "\(seconds)")
+        }
+        func gap(_ samples: [LocationSample], _ mode: TransportMode = .walking) -> CLLocationDistance? {
+            RouteDisplaySamples.trackGapDistance(samples, mode: mode, source: \.source, timestamp: \.timestamp,
+                                                 coordinate: \.coordinate)
+        }
+        // A few fixes at each end and 237 m without any in between.
+        let paused = [fix(0, meters: 0), fix(20, meters: 20), fix(700, meters: 257), fix(720, meters: 280)]
+        let threshold = try XCTUnwrap(gap(paused))
+        XCTAssertGreaterThan(threshold, 23, "Recorded steps keep their shape")
+        XCTAssertLessThan(threshold, 237)
+        XCTAssertNil(gap(paused, .automotive), "Only walks and runs change")
+
+        // Thinning leaves straight stretches of up to 250 m and four minutes.
+        XCTAssertNil(gap([fix(0, meters: 0), fix(200, meters: 245), fix(400, meters: 490)]))
+        // Standing still for a while is not a gap in the route.
+        XCTAssertNil(gap([fix(0, meters: 0), fix(20, meters: 20), fix(900, meters: 30), fix(920, meters: 50)]))
+        XCTAssertNil(gap([fix(0, meters: 0, .healthWorkoutRoute), fix(700, meters: 237, .healthWorkoutRoute)]))
+        XCTAssertNil(gap([fix(0, meters: 0, .significantChange), fix(700, meters: 237, .significantChange)]),
+                     "Without tracking the whole walk is matched")
+
+        // The timeline and the detail map must look for the same stored route.
+        let context = ModelContext(try makeInMemoryContainer())
+        let move = MoveSegment(dedupeKey: "paused-walk", startDate: start, endDate: start.addingTimeInterval(780),
+                               transportMode: .walking, distanceMeters: 280, stepCount: nil)
+        context.insert(move)
+        paused.forEach { context.insert($0); $0.moveSegment = move }
+        let day = DayTimeline(dayStart: start)
+        context.insert(day)
+        move.dayTimeline = day
+        paused.forEach { $0.dayTimeline = day }
+        try context.save()
+        XCTAssertTrue(move.allowsRouteMatching)
+        let raw = MoveRouteGeometry.rawCoordinates(for: move)
+        let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: raw)
+        XCTAssertNotEqual(signature, MoveRouteGeometry.cacheSignature(
+            moveID: move.id, transportMode: .walking, startDate: move.timelineStartDate, endDate: move.endDate, fallback: raw
+        ), "A straight line stored by an earlier version must not be reused")
+        let snapshot = try await TimelineDayPresentationWorker(modelContainer: context.container)
+            .snapshot(dayStart: day.dayStart, dayKey: day.dayKey)
+        let presented = try XCTUnwrap(snapshot.moves.first)
+        XCTAssertEqual(presented.routeCacheSignature, signature)
+        XCTAssertEqual(TimelineRouteMatchRequestBuilder.requests(from: [presented]).first?.trackGapDistance, threshold)
+    }
+
     func testSingleTrackingFixDoesNotHideTheRestOfADrive() async throws {
         let start = Date(timeIntervalSince1970: 1_710_000_000)
         func sample(_ minutes: Double, _ source: LocationSampleSource) -> LocationSample {
@@ -1240,7 +1290,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertGreaterThan(MoveRouteGeometry.rawCoordinates(for: move).count, 700)
         // The untracked first two minutes can still follow roads.
         move.transportMode = .automotive
-        XCTAssertTrue(move.hasPartialRouteTrack)
+        XCTAssertEqual(move.trackGapDistance, 500)
         XCTAssertTrue(move.allowsRouteMatching)
         move.samples = move.samples.filter { $0.source == .routeTracking }
         XCTAssertFalse(move.allowsRouteMatching)
