@@ -884,7 +884,6 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
         .background {
             TimelineScreenshotServiceHost(
                 coordinator: timelineScreenshotService,
