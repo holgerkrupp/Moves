@@ -14,7 +14,7 @@ A trip is right when its mode matches and it starts and ends within 10 minutes o
 | The same with one visit missing | 2 trips | 0 right, 1 wrong, 2 missed | 2 right |
 | Departure not reported | 1 trip | 1 right | 1 right |
 | Visits but no fixes on the way | 1 trip | 1 right | 1 right |
-| Walk to the car, then drive | 2 trips | 1 right, 1 missed | 1 right, 1 missed |
+| Walk to the car, then drive | 2 trips | 1 right, 1 missed | 2 right |
 | The same with a fix at the car | 2 trips | 1 right, 1 missed | 2 right |
 | Drive with a three minute stop | 1 trip | 1 right | 1 right |
 | Drive with a 20 minute stop iOS did not report | 2 trips | 0 right, 1 wrong, 2 missed | 2 right |
@@ -114,7 +114,8 @@ What happened
 September
   1:00–1:35 automotive, 20.8 km
 Now
-  1:00–1:35 automotive, 20.8 km
+  1:00–1:08 walking, 0.6 km
+  1:08–1:35 automotive, 20.2 km
 ```
 
 ### The same with a fix at the car

@@ -725,10 +725,13 @@ enum JourneyEvidenceSegmentation {
         var modes = [phases[0]]
         for (previous, next) in zip(phases, phases.dropFirst()) where previous.isFoot != next.isFoot {
             guard next.start.timeIntervalSince(previous.end) <= 5 * 60 else { return [window] }
-            // The fix nearest to where the vehicle starts or stops.
+            // The fix nearest to where the vehicle starts or stops. Three minutes on
+            // foot are a short distance; in a vehicle they could be kilometres.
             let reference = previous.isFoot ? next.start : previous.end
+            let earliest = previous.end.addingTimeInterval(previous.isFoot ? -3 * 60 : -60)
+            let latest = next.start.addingTimeInterval(next.isFoot ? 3 * 60 : 60)
             guard let anchor = anchors.filter({
-                $0.timestamp >= previous.end.addingTimeInterval(-60) && $0.timestamp <= next.start.addingTimeInterval(60)
+                $0.timestamp >= earliest && $0.timestamp <= latest
             }).min(by: {
                 abs($0.timestamp.timeIntervalSince(reference)) < abs($1.timestamp.timeIntervalSince(reference))
             }) else { return [window] }

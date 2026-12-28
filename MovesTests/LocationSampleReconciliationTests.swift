@@ -1102,8 +1102,24 @@ final class AccessEgressSplitTests: XCTestCase {
         }
     }
 
+    func testFixWithinThreeMinutesOnFootSplits() {
+        let motion: [(Double, Double, TransportMode)] = [(0, 360, .walking), (360, 960, .automotive)]
+        let windows = split(AccessWalkFixture.window(AccessWalkFixture.snapshots(omitting: 250...500)), motion)
+        XCTAssertEqual(windows.map(\.transportMode), [.walking, .automotive])
+        XCTAssertEqual(windows.first?.endDate, AccessWalkFixture.start.addingTimeInterval(240))
+        for piece in windows {
+            XCTAssertEqual(split(piece, motion).count, 1)
+        }
+    }
+
+    func testFixMinutesIntoTheDriveDoesNotSplit() {
+        // The nearest fixes are four minutes before and two minutes after the car starts.
+        let samples = AccessWalkFixture.snapshots(omitting: 150...450)
+        XCTAssertEqual(split(AccessWalkFixture.window(samples), [(0, 360, .walking), (360, 960, .automotive)]).count, 1)
+    }
+
     func testNoFixNearTheTransitionKeepsOneWindow() {
-        let samples = AccessWalkFixture.snapshots(omitting: 250...500)
+        let samples = AccessWalkFixture.snapshots(omitting: 150...600)
         XCTAssertEqual(split(AccessWalkFixture.window(samples), [(0, 360, .walking), (360, 960, .automotive)]).count, 1)
     }
 
