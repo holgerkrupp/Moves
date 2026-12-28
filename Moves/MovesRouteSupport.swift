@@ -962,9 +962,10 @@ enum MoveRouteGeometry {
             components.append("rail-v1")
         }
 
-        // Tracked walks follow paths where tracking paused; earlier entries hold straight lines.
-        if hasTrackGaps, transportMode == .walking || transportMode == .running {
-            components.append("foot-gaps-v1")
+        // Tracked moves follow roads or paths where tracking paused; earlier entries hold straight lines.
+        if hasTrackGaps, RoadRouteMatchingPolicy.shouldMatch(transportMode) {
+            let isOnFoot = transportMode == .walking || transportMode == .running
+            components.append(isOnFoot ? "foot-gaps-v1" : "road-gaps-v1")
         }
 
         // Earlier entries for longer trips were found with only six of their points.

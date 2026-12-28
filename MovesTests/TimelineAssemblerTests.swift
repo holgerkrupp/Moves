@@ -1203,7 +1203,7 @@ final class TimelineAssemblerTests: XCTestCase {
         let threshold = try XCTUnwrap(gap(paused))
         XCTAssertGreaterThan(threshold, 23, "Recorded steps keep their shape")
         XCTAssertLessThan(threshold, 237)
-        XCTAssertNil(gap(paused, .automotive), "Only walks and runs change")
+        XCTAssertNil(gap(paused, .automotive), "In a vehicle this can be a thinned straight stretch")
 
         // Thinning leaves straight stretches of up to 250 m and four minutes.
         XCTAssertNil(gap([fix(0, meters: 0), fix(200, meters: 245), fix(400, meters: 490)]))
@@ -1235,6 +1235,51 @@ final class TimelineAssemblerTests: XCTestCase {
         let presented = try XCTUnwrap(snapshot.moves.first)
         XCTAssertEqual(presented.routeCacheSignature, signature)
         XCTAssertEqual(TimelineRouteMatchRequestBuilder.requests(from: [presented]).first?.trackGapDistance, threshold)
+    }
+
+    /// Live tracking recorded both ends of a drive, but nothing for five minutes in between.
+    func testTrackedDriveFollowsRoadsWhereTrackingPaused() async throws {
+        let start = Date(timeIntervalSince1970: 1_710_000_000)
+        func fix(_ seconds: Double, meters: Double) -> LocationSample {
+            LocationSample(location: makeLocation(latitude: 52.5 + meters / 111_195, longitude: 13.4, speed: 10,
+                                                  timestamp: start.addingTimeInterval(seconds)),
+                           source: .routeTracking, dedupeKey: "\(seconds)")
+        }
+        func gap(_ samples: [LocationSample], _ mode: TransportMode = .automotive) -> CLLocationDistance? {
+            RouteDisplaySamples.trackGapDistance(samples, mode: mode, source: \.source, timestamp: \.timestamp,
+                                                 coordinate: \.coordinate)
+        }
+        let before = (0...10).map { fix(Double($0) * 2, meters: Double($0) * 20) }
+        let after = (0...10).map { fix(306 + Double($0) * 2, meters: 1_945 + Double($0) * 20) }
+        let threshold = try XCTUnwrap(gap(before + after))
+        XCTAssertGreaterThan(threshold, 20, "Recorded steps keep their shape")
+        XCTAssertLessThan(threshold, 1_745)
+        for mode in [TransportMode.cycling, .motorcycle] { XCTAssertNotNil(gap(before + after, mode)) }
+        XCTAssertNil(gap(before + after, .plane))
+        XCTAssertNil(gap(before))
+        // The points kept of a very long drive are far apart, but only seconds.
+        XCTAssertNil(gap((0...20).map { fix(Double($0) * 10, meters: Double($0) * 330) }))
+
+        let context = ModelContext(try makeInMemoryContainer())
+        let move = MoveSegment(dedupeKey: "paused-drive", startDate: start, endDate: start.addingTimeInterval(326),
+                               transportMode: .automotive, distanceMeters: 2_145, stepCount: nil)
+        context.insert(move)
+        for sample in before + after { context.insert(sample); sample.moveSegment = move }
+        XCTAssertTrue(move.allowsRouteMatching)
+
+        let points = MoveRouteGeometry.rawCoordinates(for: move)
+        let detour = CLLocationCoordinate2D(latitude: 52.51, longitude: 13.405)
+        let requested = OSAllocatedUnfairLock(initialState: 0)
+        let route = await RecordedPathRouting.route(
+            through: points, transportMode: .automotive, gapDistance: move.trackGapDistance
+        ) { from, to in
+            requested.withLock { $0 += 1 }
+            return [[from, detour, to]]
+        }
+        XCTAssertEqual(requested.withLock { $0 }, 1, "Only the gap is requested")
+        XCTAssertEqual(route.coordinates.count, points.count + 1, "Every recorded point stays")
+        XCTAssertTrue(route.coordinates.contains { $0.longitude == detour.longitude })
+        XCTAssertTrue(EstimatedRouteSections.hops(in: route.coordinates, recorded: points).isEmpty, "Nothing is dashed")
     }
 
     func testSingleTrackingFixDoesNotHideTheRestOfADrive() async throws {
@@ -1292,7 +1337,7 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertGreaterThan(MoveRouteGeometry.rawCoordinates(for: move).count, 700)
         // The untracked first two minutes can still follow roads.
         move.transportMode = .automotive
-        XCTAssertEqual(move.trackGapDistance, 500)
+        XCTAssertEqual(move.trackGapDistance, 260)
         XCTAssertTrue(move.allowsRouteMatching)
         move.samples = move.samples.filter { $0.source == .routeTracking }
         XCTAssertFalse(move.allowsRouteMatching)

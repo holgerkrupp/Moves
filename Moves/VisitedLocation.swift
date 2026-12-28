@@ -470,23 +470,29 @@ enum RouteDisplaySamples {
               tracks.allSatisfy({ [.routeTracking, .watchRouteTracking].contains($0) }) else { return nil }
         let displayed = preferred(samples, source: source, timestamp: timestamp)
         let isPartlyTracked = displayed.contains { !source($0).isRouteTrack }
-        guard mode == .walking || mode == .running else { return isPartlyTracked ? 500 : nil }
+        guard RoadRouteMatchingPolicy.shouldMatch(mode) else { return isPartlyTracked ? 500 : nil }
 
-        // On foot a short hop can already cut across blocks, so time tells whether it was recorded.
         // Thinned tracks (`RawDataRetention.shapePoints`) keep hops within 250 m and four minutes.
+        // On foot a short hop can already cut across blocks, so time tells whether it was recorded.
+        // Vehicles cover more than that in seconds, also between the points kept of a very long drive.
+        let isOnFoot = mode == .walking || mode == .running
+        let recordedDuration: TimeInterval = isOnFoot ? 4 * 60 : 15
+        let gapLength: CLLocationDistance = isOnFoot ? 50 : 260
         var hasGap = isPartlyTracked
         var longestRecordedHop: CLLocationDistance = 0
         let ordered = displayed.sorted { timestamp($0) < timestamp($1) }
         for (from, to) in zip(ordered, ordered.dropFirst()) where source(from).isRouteTrack && source(to).isRouteTrack {
             let distance = RouteCoordinateOps.distanceMeters(from: coordinate(from), to: coordinate(to))
-            if timestamp(to).timeIntervalSince(timestamp(from)) <= 4 * 60 {
+            if timestamp(to).timeIntervalSince(timestamp(from)) <= recordedDuration {
                 longestRecordedHop = max(longestRecordedHop, distance)
-            } else if distance >= 50 {
+            } else if distance >= gapLength {
                 hasGap = true
             }
         }
         // The margin covers points that are merged with a neighbour before drawing.
-        return hasGap ? min(max(longestRecordedHop + 10, 50), 260) : nil
+        guard hasGap else { return nil }
+        let threshold = max(longestRecordedHop + 10, gapLength)
+        return isOnFoot ? min(threshold, 260) : min(threshold, 500)
     }
 
     /// Bounds a move for the map. Ordinary fixes always stay: they may be the only evidence of
