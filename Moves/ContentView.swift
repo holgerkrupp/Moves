@@ -346,6 +346,27 @@ private struct RouteImportRequest: Identifiable {
     let urls: [URL]
 }
 
+/// Hides the pager's own effect behind the toolbar. After a rotation UIKit took the pager for
+/// scrolled and drew a pale strip there. `scrollEdgeEffectHidden` does not reach a paged tab view.
+private struct PagerTopEdgeEffectHider: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = HiderView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
+
+    private final class HiderView: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            let ancestors = sequence(first: self as UIView, next: \.superview)
+            let pager = ancestors.lazy.compactMap { $0 as? UICollectionView }.first
+            pager?.topEdgeEffect.isHidden = true
+        }
+    }
+}
+
 private struct VisibleTimelinePage: Identifiable {
     let index: Int
     let day: DayTimeline
@@ -1205,6 +1226,7 @@ struct ContentView: View {
                                 .visualEffect { page, pageProxy in
                                     page.offset(y: pagerTop - pageProxy.frame(in: .global).minY)
                                 }
+                                .background { PagerTopEdgeEffectHider() }
                             }
                         }
                     }
