@@ -185,6 +185,45 @@ actor ExplorationMergedCache {
         }
     }
 
+    /// Whether `publishAdditions` may publish this shard: it is new, or only adds to
+    /// what its source already covers, and no interrupted replacement waits for it.
+    func onlyAdds(_ shard: ExplorationShard, to old: ExplorationShard?) throws -> Bool {
+        guard try loadPending(sourceID: shard.sourceID) == nil else { return false }
+        return (old?.blocks ?? []).allSatisfy { shard.block(withID: $0.id)?.covers($0) == true }
+    }
+
+    /// Publishes many days that only add cells, writing each shared file once. Needs no
+    /// journal: repeating an interrupted call adds the same cells again. The zoom
+    /// levels follow from the durable dirty list in `renderDirtyTiles`.
+    func publishAdditions(_ shards: [ExplorationShard]) async throws {
+        var additions = [FogBlockID: [ExplorationLayer: FogBitmapBlock]]()
+        for block in shards.lazy.flatMap(\.blocks) {
+            for layer in block.layers {
+                additions[block.id, default: [:]][layer.layer] = additions[block.id]?[layer.layer]?.union(layer.bitmap) ?? layer.bitmap
+            }
+        }
+        try await ExplorationRenderHierarchy(rootURL: rootURL).markDirty(additions.keys)
+        try await shardStore.write(shards)
+        var rebuild = [FogBlockID]()
+        var uncached = [FogBlockID]()
+        for (id, layers) in additions {
+            guard let cached = try? readBlock(id) else { uncached.append(id); continue }
+            var merged = Dictionary(uniqueKeysWithValues: cached.layers.map { ($0.layer, $0.bitmap) })
+            merged.merge(layers) { $0.union($1) }
+            let block = ExplorationMergedBlock(id: id, layers: merged.map { ExplorationLayerBitmap(layer: $0.key, bitmap: $0.value) })
+            if block != cached { try writeBlock(block) }
+        }
+        // A block without a cache is new, unless other sources know it too.
+        let published = Set(shards.map(\.sourceID))
+        for (id, sources) in try await shardStore.sourceIDs(containing: uncached) {
+            if published.isSuperset(of: sources) {
+                try writeBlock(ExplorationMergedBlock(id: id, layers: additions[id, default: [:]].map { ExplorationLayerBitmap(layer: $0.key, bitmap: $0.value) }))
+            } else { rebuild.append(id) }
+        }
+        try await rebuildBlocks(rebuild)
+        try await ExplorationStatisticsStore(rootURL: rootURL).remove()
+    }
+
     /// Adding cells to an existing union needs no other source. Removed cells,
     /// a missing cache block, or an unknown history rebuild from all sources, so
     /// the cost of a normal day no longer grows with the length of the history.

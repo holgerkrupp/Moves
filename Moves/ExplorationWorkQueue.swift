@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 enum ExplorationWorkLane: Int, Codable, CaseIterable, Comparable, Sendable {
     case live = 0
@@ -143,13 +144,7 @@ actor ExplorationWorkQueue {
                 if let onlyDayKey { return $0.dayKey == onlyDayKey }
                 return $0.nextEligibleAt.map { $0 <= now } ?? true
             }
-            .sorted {
-                if $0.lane != $1.lane { return $0.lane < $1.lane }
-                // The newest day is the one people look for on the map.
-                if $0.lane == .live, $0.dayKey != $1.dayKey { return $0.dayKey > $1.dayKey }
-                if $0.enqueuedAt != $1.enqueuedAt { return $0.enqueuedAt < $1.enqueuedAt }
-                return $0.id < $1.id
-            }
+            .sorted(by: Self.isClaimedBefore)
         var candidates = Array(sortedCandidates.prefix(max(0, maximum)))
         if maximum > 0, onlyDayKey == nil, consecutivePriorityCompletions >= 4,
            let historical = sortedCandidates.first(where: { $0.lane == .historical }) {
@@ -190,6 +185,32 @@ actor ExplorationWorkQueue {
             try saveFairness()
         }
         try save()
+    }
+
+    /// The next days to prepare, in claim order, without leasing them: a batch
+    /// either completes them or leaves the queue as it was.
+    func ready(limit: Int, now: Date = .now, where isIncluded: (String) -> Bool) throws -> [ExplorationWorkItem] {
+        try loadIfNeeded()
+        _ = try recoverExpired(now: now)
+        return Array(items.values.filter {
+            $0.state == .queued && ($0.nextEligibleAt.map { $0 <= now } ?? true) && isIncluded($0.dayKey)
+        }.sorted(by: Self.isClaimedBefore).prefix(max(0, limit)))
+    }
+
+    /// Completes a batch at once. A day that changed since `ready` stays queued.
+    func complete(_ finished: [ExplorationWorkItem]) throws {
+        try loadIfNeeded()
+        guard !finished.isEmpty else { return }
+        for item in finished where items[item.id]?.generation == item.generation { items[item.id] = nil }
+        try save()
+    }
+
+    private static func isClaimedBefore(_ lhs: ExplorationWorkItem, _ rhs: ExplorationWorkItem) -> Bool {
+        if lhs.lane != rhs.lane { return lhs.lane < rhs.lane }
+        // The newest day is the one people look for on the map.
+        if lhs.lane == .live, lhs.dayKey != rhs.dayKey { return lhs.dayKey > rhs.dayKey }
+        if lhs.enqueuedAt != rhs.enqueuedAt { return lhs.enqueuedAt < rhs.enqueuedAt }
+        return lhs.id < rhs.id
     }
 
     func shouldAdvanceHistoricalCursor() throws -> Bool {
@@ -324,13 +345,19 @@ actor ExplorationWorkQueue {
 }
 
 enum ExplorationIncrementalHooks {
-    static func enqueueImportedDays(_ dayKeys: some Sequence<String>) {
+    /// With a `container`, the map starts to fill in right away while Moves is open.
+    static func enqueueImportedDays(_ dayKeys: some Sequence<String>, fillingIn container: ModelContainer? = nil) {
         let keys = Array(Set(dayKeys))
         guard !keys.isEmpty else { return }
         Task.detached(priority: .utility) {
             try? await ExplorationWorkQueue.shared.enqueue(dayKeys: keys, lane: .importedHistory)
 #if !os(macOS)
-            await MainActor.run { ExplorationPreparationBackgroundTask.schedule(urgent: true) }
+            await MainActor.run {
+                ExplorationPreparationBackgroundTask.schedule(urgent: true)
+#if DEBUG
+                if let container { ExplorationPreparationBackgroundTask.fillHistoryWhileActive(in: container) }
+#endif
+            }
 #endif
         }
     }

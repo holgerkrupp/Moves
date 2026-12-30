@@ -323,6 +323,8 @@ enum ExplorationPreparationExecutionContext: Sendable, Equatable {
     /// The map is on screen and waits for a few recent days. That small, visible
     /// amount of work is also done in Low Power Mode.
     case visibleMap
+    /// Fills in history in small steps beside whatever Moves does, including an import.
+    case whileActive
     case foreground
     case background
 }
@@ -377,6 +379,26 @@ actor ExplorationPreparationCheckpointStore {
     }
 }
 
+/// Where rasterizing gets a day's geometry: streamed from the store, or already in memory.
+private protocol ExplorationDaySource: Sendable {
+    func route(id: UUID, offset: Int, limit: Int) async throws -> ExplorationRouteInput?
+    func visit(id: UUID) async throws -> ExplorationVisitInput?
+}
+
+/// One day read in a single pass over its relationships, which unlike a search by
+/// identifier does not get slower with the length of the history.
+private struct ExplorationLoadedDay: ExplorationDaySource {
+    var input: ExplorationDayInput
+    var manifest = ExplorationSourceManifest()
+    var routes: [UUID: ExplorationRouteInput] = [:]
+    var visits: [UUID: ExplorationVisitInput] = [:]
+
+    func route(id: UUID, offset: Int, limit: Int) -> ExplorationRouteInput? { routes[id] }
+    func visit(id: UUID) -> ExplorationVisitInput? { visits[id] }
+}
+
+extension ExplorationPreparationSourceWorker: ExplorationDaySource {}
+
 @ModelActor
 actor ExplorationPreparationSourceWorker {
     func dayCount() throws -> Int { try modelContext.fetchCount(FetchDescriptor<DayTimeline>()) }
@@ -405,20 +427,67 @@ actor ExplorationPreparationSourceWorker {
         // this actor's older context must never hide another context's save.
         let history = try beginSourceHistory(dayKey: dayKey)
         let context = ModelContext(modelContainer)
+        guard let day = try dayTimeline(dayKey, in: context) else { return nil }
+        let routes = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey })
+        return try input(for: day, history: history, routeCount: try context.fetchCount(routes))
+    }
+
+    private func dayTimeline(_ dayKey: String, in context: ModelContext) throws -> DayTimeline? {
         var descriptor = FetchDescriptor<DayTimeline>(predicate: #Predicate { $0.dayKey == dayKey })
         descriptor.fetchLimit = 1
-        guard let day = try context.fetch(descriptor).first else { return nil }
+        return try context.fetch(descriptor).first
+    }
+
+    private func input(for day: DayTimeline, history: ExplorationSourceHistoryGuard, routeCount: Int) throws -> ExplorationDayInput {
+        let dayKey = day.dayKey
         let version = (try? ExplorationCountryResolver.bundled().datasetVersion) ?? -1
         let identity = "preparation-v5-native-manifest|\(version)|\(dayKey)|\(day.dayStart.timeIntervalSince1970)"
-        let routes = FetchDescriptor<MoveSegment>(predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey })
         var generation = SHA256()
         generation.update(data: Data(identity.utf8))
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         generation.update(data: try encoder.encode(history.validatedToken))
         let revision = generation.finalize().map { String(format: "%02x", $0) }.joined()
         return ExplorationDayInput(dayKey: dayKey, dayStart: day.dayStart, identity: identity,
-            dayID: day.persistentModelID, history: history, routeCount: try context.fetchCount(routes), sourceRevision: revision)
+            dayID: day.persistentModelID, history: history, routeCount: routeCount, sourceRevision: revision)
     }
+
+    /// Reads a whole day at once. `history` was captured before, so a change that arrives
+    /// meanwhile is still found later by the hooks or the daily reconciliation.
+    fileprivate func wholeDay(_ dayKey: String, history: ExplorationSourceHistoryGuard) throws -> ExplorationLoadedDay? {
+        let context = ModelContext(modelContainer)
+        guard let day = try dayTimeline(dayKey, in: context) else { return nil }
+        let moves = day.moves.sorted { ($0.startDate, $0.id.uuidString) < ($1.startDate, $1.id.uuidString) }
+        let places = day.places.sorted { ($0.arrivalDate, $0.id.uuidString) < ($1.arrivalDate, $1.id.uuidString) }
+        var loaded = ExplorationLoadedDay(input: try input(for: day, history: history, routeCount: moves.count))
+        loaded.manifest.memberIDs.insert(day.persistentModelID)
+        for move in moves {
+            try Task.checkCancellation()
+            loaded.manifest.memberIDs.insert(move.persistentModelID)
+            for place in [move.startPlace, move.endPlace].compactMap({ $0 }) { loaded.manifest.memberIDs.insert(place.persistentModelID) }
+            let samples = move.samples.sorted {
+                ($0.timestamp, $0.dedupeKey, $0.deviceIdentifier) < ($1.timestamp, $1.dedupeKey, $1.deviceIdentifier)
+            }
+            let tracks = samples.filter(\.source.isRouteTrack)
+            loaded.routes[move.id] = try route(of: move, offset: 0, limit: Self.wholeRoute, track: tracks.first,
+                                               isHealthRoute: samples.contains { $0.source == .healthWorkoutRoute }) { _, _ in
+                tracks.isEmpty ? samples : tracks
+            }
+        }
+        for place in places {
+            loaded.manifest.memberIDs.insert(place.persistentModelID)
+            loaded.visits[place.id] = visitInput(place)
+        }
+        loaded.manifest.routes = moves.map(\.id)
+        loaded.manifest.visits = places.map(\.id)
+        loaded.manifest.units = moves.count + places.count
+        loaded.manifest.phase = .complete
+        loaded.input.routes = loaded.manifest.routes
+        loaded.input.visits = loaded.manifest.visits
+        return loaded
+    }
+
+    /// More points than any route has, and still safe to add to.
+    private static let wholeRoute = Int(Int32.max)
 
     /// Native generation diagnostic; content-addressing is unnecessary for
     /// these device-local, replaceable source contributions.
@@ -486,6 +555,13 @@ actor ExplorationPreparationSourceWorker {
         var healthDescriptor = FetchDescriptor<LocationSample>(predicate: #Predicate { $0.moveSegment?.id == id && $0.sourceRawValue == "healthWorkoutRoute" })
         healthDescriptor.fetchLimit = 1
         let health = try context.fetch(healthDescriptor).first != nil
+        return try route(of: move, offset: offset, limit: limit, track: track, isHealthRoute: health) { sampleOffset, limit in
+            try self.samples(moveID: id, offset: sampleOffset, limit: limit, onlyTracks: track != nil, context: context)
+        }
+    }
+
+    private func route(of move: MoveSegment, offset: Int, limit: Int, track: LocationSample?, isHealthRoute health: Bool,
+                       samples: (_ offset: Int, _ limit: Int) throws -> [LocationSample]) throws -> ExplorationRouteInput {
         let provenance: ExplorationTravelProvenance = move.importedRouteData != nil || track?.source == .fileRouteImport ? .imported : .recorded
         let points: [ExplorationCoordinate], next: Int, complete: Bool
         let importedReader = try move.importedRouteData.map(ExplorationCompactRouteReader.init(data:))
@@ -508,14 +584,14 @@ actor ExplorationPreparationSourceWorker {
             let prefix = health ? nil : move.startPlace.map { ExplorationCoordinate($0.coordinate) }
             let suffix = health ? nil : move.endPlace.map { ExplorationCoordinate($0.coordinate) }
             let sampleOffset = max(0, offset - (prefix == nil ? 0 : 1))
-            let fetched = try samples(moveID: id, offset: sampleOffset, limit: limit, onlyTracks: track != nil, context: context)
+            let fetched = try samples(sampleOffset, limit)
             var values: [ExplorationCoordinate] = []
             if offset == 0, let prefix { values.append(prefix) }
             values.append(contentsOf: fetched.map { ExplorationCoordinate($0.coordinate) })
             if fetched.count < limit, let suffix { values.append(suffix) }
             points = values; next = offset + values.count; complete = fetched.count < limit
         }
-        return ExplorationRouteInput(id: id, layer: move.transportMode == .plane ? .flight : .ground,
+        return ExplorationRouteInput(id: move.id, layer: move.transportMode == .plane ? .flight : .ground,
             start: move.startDate, end: move.endDate, distance: move.distanceMeters, provenance: provenance,
             minimumDistance: health ? 0 : 6, coordinates: points, nextOffset: next, complete: complete)
     }
@@ -537,8 +613,11 @@ actor ExplorationPreparationSourceWorker {
 
     fileprivate func visit(id: UUID) throws -> ExplorationVisitInput? {
         var descriptor = FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.id == id }); descriptor.fetchLimit = 1
-        guard let place = try modelContext.fetch(descriptor).first else { return nil }
-        return ExplorationVisitInput(coordinate: .init(place.coordinate), arrival: place.arrivalDate, departure: place.departureDate,
+        return try modelContext.fetch(descriptor).first.map(visitInput)
+    }
+
+    private func visitInput(_ place: VisitPlace) -> ExplorationVisitInput {
+        ExplorationVisitInput(coordinate: .init(place.coordinate), arrival: place.arrivalDate, departure: place.departureDate,
                                      provenance: place.provenance == .applePhotos ? .imported : .recorded)
     }
 }
@@ -731,8 +810,13 @@ private final class ExplorationRasterStaging {
     let rootURL: URL
     let directory: URL
     private var buffers: [FogBlockID: [ExplorationLayer: FogBitmapBlock]] = [:]
-    init(rootURL: URL, dayKey: String) {
+    private let inMemory: Bool
+    private static let emptyBitmap = try! FogBitmapBlock()
+    /// `inMemory` keeps the day out of the staging files. It cannot resume, so
+    /// it is only for days that finish in one go.
+    init(rootURL: URL, dayKey: String, inMemory: Bool = false) {
         self.rootURL = rootURL
+        self.inMemory = inMemory
         directory = rootURL.appendingPathComponent("v1/preparation-days/\(dayKey)", isDirectory: true)
     }
     var stateURL: URL { directory.appendingPathComponent("state.json") }
@@ -755,21 +839,27 @@ private final class ExplorationRasterStaging {
         return ExplorationRasterStagingState(input: input, revision: revision, jobIdentity: jobIdentity)
     }
     func save(_ state: ExplorationRasterStagingState) throws {
+        guard !inMemory else { return }
         try flush()
+        try writeState(state)
+    }
+    func writeState(_ state: ExplorationRasterStagingState) throws {
         try ExplorationFileStorage.writeAtomically(try JSONEncoder().encode(state), to: stateURL)
     }
     func set(_ cell: FogCell, layer: ExplorationLayer) throws {
         let address = try FogRasterV1.address(for: cell)
-        if buffers[address.block] == nil {
+        if !inMemory, buffers[address.block] == nil {
             if buffers.count >= 64 { try flush() }
             let url = blockURL(address.block)
             if FileManager.default.fileExists(atPath: url.path), let block = try ExplorationShardCodec.read(from: url).blocks.first {
                 buffers[address.block] = Dictionary(uniqueKeysWithValues: block.layers.map { ($0.layer, $0.bitmap) })
             } else { buffers[address.block] = [:] }
         }
-        var bitmap = try buffers[address.block]?[layer] ?? FogBitmapBlock()
-        bitmap.set(x: Int(address.localCellX), y: Int(address.localCellY))
-        buffers[address.block, default: [:]][layer] = bitmap
+        buffers[address.block, default: [:]][layer, default: Self.emptyBitmap]
+            .set(x: Int(address.localCellX), y: Int(address.localCellY))
+    }
+    var bufferedBlocks: [ExplorationShardBlock] {
+        buffers.map { id, layers in ExplorationShardBlock(id: id, layers: layers.map { .init(layer: $0.key, bitmap: $0.value) }) }
     }
     func flush() throws {
         for (id, layers) in buffers {
@@ -1040,7 +1130,8 @@ enum ExplorationPreparation {
             reconciliationPending = true
         } else {
             reconciliationPending = try await ExplorationSourceReconciliation.reconcileSlice(
-                worker: sourceWorker, rootURL: rootURL, checkpoint: &checkpoint, maximumDays: 1, deadline: budget.deadline
+                worker: sourceWorker, rootURL: rootURL, checkpoint: &checkpoint,
+                maximumDays: budget.defersRendering ? 64 : 1, deadline: budget.deadline
             )
         }
         try await checkpointStore.save(checkpoint)
@@ -1337,6 +1428,159 @@ enum ExplorationPreparation {
         )
     }
 
+    /// Prepares many days that are new or only gained cells in one go: read and drawn in
+    /// memory, then published together. Returns nil when at most days for the careful,
+    /// resumable `runSlice` are left: edits that remove cells, broken or very large days.
+    /// Those are queued and added to `skipping`. Interrupting a batch loses nothing but
+    /// its few seconds of work.
+    static func runBatch(
+        in modelContainer: ModelContainer,
+        rootURL: URL = ExplorationStorageLocations.rootURL,
+        maximumDays: Int = 64,
+        deadline: ContinuousClock.Instant? = nil,
+        executionContext: ExplorationPreparationExecutionContext = .background,
+        skipping: inout Set<String>
+    ) async throws -> ExplorationPreparationResult? {
+        try await coordinator.acquire()
+        do {
+            await diagnostics.start(stage: "batch")
+            let result = try await runBatchExclusively(in: modelContainer, rootURL: rootURL, maximumDays: maximumDays,
+                deadline: deadline, executionContext: executionContext, skipping: &skipping)
+            await diagnostics.finish(stage: "batch", routeCount: result?.routesProcessed)
+            if let result {
+                ExplorationPreparationBackgroundTask.recordCompletedSlice(days: result.daysProcessed,
+                                                                          lane: ExplorationWorkLane.historical.title)
+            }
+            await coordinator.release()
+            return result
+        } catch {
+            await diagnostics.fail(error.localizedDescription)
+            await coordinator.release()
+            throw error
+        }
+    }
+
+    private static func runBatchExclusively(
+        in modelContainer: ModelContainer, rootURL: URL, maximumDays: Int, deadline: ContinuousClock.Instant?,
+        executionContext: ExplorationPreparationExecutionContext, skipping: inout Set<String>
+    ) async throws -> ExplorationPreparationResult? {
+        try ExplorationPreparationResourceGate.check(context: executionContext)
+        let startedAt = Date.now
+        let budget = ExplorationPreparationBudget(deadline: deadline, maximumCells: .max, maximumCoordinates: .max,
+            maximumRoutes: .max, maximumAssemblyBlocks: .max, maximumSourceRecords: .max)
+        let checkpointStore = ExplorationPreparationCheckpointStore(rootURL: rootURL)
+        var checkpoint = try await checkpointStore.load()
+        let queue = await ExplorationWorkQueue.forRoot(rootURL)
+        let worker = ExplorationPreparationSourceWorker(modelContainer: modelContainer)
+        let sources = ExplorationShardFileStore(rootURL: rootURL)
+        let cache = ExplorationMergedCache(rootURL: rootURL, shardStore: sources)
+
+        // New and imported days first, but always some history as well.
+        let skipped = skipping
+        let queued = try await queue.ready(limit: maximumDays * 3 / 4) { !skipped.contains($0) }
+        let queuedKeys = Set(queued.map(\.dayKey))
+        let history = try await worker.dayKeys(after: checkpoint.nextDayKey, limit: maximumDays - queued.count)
+
+        var days: [(state: ExplorationRasterStagingState, shard: ExplorationShard)] = []
+        var finished = Set<String>()
+        var unsuitable = [String]()
+        var reached = checkpoint.nextDayKey
+        var routes = 0, blocks = 0
+        let work = queued.map(\.dayKey) + history.filter { !queuedKeys.contains($0) }
+        if let first = work.first {
+            // Captured before any day is read, see `wholeDay`.
+            let guardedHistory = try await worker.beginSourceHistory(dayKey: first)
+            let started = ContinuousClock.now
+            for key in work {
+                guard blocks < 8_192, ContinuousClock.now < started.advanced(by: .seconds(2)) else { break }
+                let isQueued = queuedKeys.contains(key)
+                if !isQueued {
+                    let isWaiting = try await queue.contains(dayKey: key)
+                    if try isWaiting || completedSourceRevision(dayKey: key, rootURL: rootURL) != nil {
+                        // An import already filled it in, or the queue takes care of it.
+                        if !isWaiting { finished.insert(key) }
+                        reached = key
+                        continue
+                    }
+                }
+                do {
+                    try budget.check(minimumRemaining: 1)
+                    if let day = try await wholeDay(key, history: guardedHistory, worker: worker, sources: sources,
+                                                    cache: cache, rootURL: rootURL, budget: budget) {
+                        days.append(day)
+                        finished.insert(key)
+                        routes += day.state.manifest.routes.count
+                        blocks += day.shard.blocks.count
+                    } else { unsuitable.append(key) }
+                } catch is CancellationError where !Task.isCancelled {
+                    break // Out of time: publish what is ready.
+                } catch let error where !(error is CancellationError || error is ProtectedDataUnavailableError) {
+                    unsuitable.append(key) // `runSlice` reports the problem and backs off.
+                }
+                if !isQueued { reached = key }
+            }
+        }
+        skipping.formUnion(unsuitable)
+        let unsuitableHistory = unsuitable.filter { !queuedKeys.contains($0) }
+        if !unsuitableHistory.isEmpty { try await queue.enqueue(dayKeys: unsuitableHistory, lane: .historical) }
+
+        if !days.isEmpty {
+            try await cache.publishAdditions(days.map(\.shard))
+            try await ExplorationCountryPresenceIndexStore(rootURL: rootURL)
+                .update(withDays: days.map { (shard: $0.shard, facts: $0.state.facts) })
+            for day in days {
+                // The same receipt a finished slice leaves, for later reconciliation.
+                let staging = ExplorationRasterStaging(rootURL: rootURL, dayKey: day.state.cursor.dayKey)
+                try staging.removeOutput()
+                try staging.writeState(day.state)
+            }
+        }
+        // Days that were only set aside still count as progress: others may wait behind them.
+        guard reached != checkpoint.nextDayKey || !days.isEmpty || !unsuitable.isEmpty else { return nil }
+
+        checkpoint.startedAt = checkpoint.startedAt ?? startedAt
+        checkpoint.totalDayCount = try await worker.dayCount()
+        let newlyProcessed = finished.subtracting(checkpoint.processedHistoricalDayKeys)
+        checkpoint.processedHistoricalDayKeys.formUnion(newlyProcessed)
+        checkpoint.preparedShardCount += newlyProcessed.count
+        checkpoint.processedDayCount = max(checkpoint.processedDayCount + newlyProcessed.count, checkpoint.preparedShardCount)
+        if let reached, reached != checkpoint.nextDayKey {
+            checkpoint.nextDayKey = reached
+            checkpoint.processedThroughDayKey = max(checkpoint.processedThroughDayKey ?? reached, reached)
+            UserDefaults.standard.set(Date.now, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceAt")
+            UserDefaults.standard.set(reached, forKey: "Moves.exploration.lastSuccessfulHistoricalAdvanceDay")
+        }
+        UserDefaults.standard.set(max(0, (checkpoint.totalDayCount ?? 0) - checkpoint.processedDayCount),
+                                  forKey: "Moves.exploration.historicalBacklog")
+        checkpoint.successfulRuntime += Date.now.timeIntervalSince(startedAt)
+        checkpoint.readiness = .partiallyReady
+        checkpoint.lastDeferralReason = nil
+        checkpoint.updatedAt = .now
+        try await checkpointStore.save(checkpoint)
+        try await queue.complete(queued.filter { finished.contains($0.dayKey) })
+        return ExplorationPreparationResult(daysProcessed: finished.count, routesProcessed: routes,
+                                            blocksWritten: blocks, checkpoint: checkpoint)
+    }
+
+    /// Draws one day in memory, or returns nil if it needs `runSlice`.
+    private static func wholeDay(
+        _ dayKey: String, history: ExplorationSourceHistoryGuard, worker: ExplorationPreparationSourceWorker,
+        sources: ExplorationShardFileStore, cache: ExplorationMergedCache, rootURL: URL, budget: ExplorationPreparationBudget
+    ) async throws -> (state: ExplorationRasterStagingState, shard: ExplorationShard)? {
+        guard let day = try await worker.wholeDay(dayKey, history: history) else { return nil }
+        let sourceID = "day:\(dayKey)"
+        let old = try await sources.read(sourceID: sourceID)
+        var state = ExplorationRasterStagingState(input: day.input, revision: (old?.revision ?? 0) + 1, jobIdentity: nil)
+        state.manifest = day.manifest
+        let staging = ExplorationRasterStaging(rootURL: rootURL, dayKey: dayKey, inMemory: true)
+        guard try await prepareRaster(input: day.input, worker: day, staging: staging, state: &state, budget: budget) else { return nil }
+        let shard = ExplorationShard(sourceID: sourceID, revision: state.shardRevision, logicalStart: day.input.dayStart,
+            logicalEnd: Calendar.current.date(byAdding: .day, value: 1, to: day.input.dayStart), blocks: staging.bufferedBlocks)
+        guard try await cache.onlyAdds(shard, to: old) else { return nil }
+        state.publicationComplete = true
+        return (state, shard)
+    }
+
     /// Runs independently checkpointed slices for as long as one window of
     /// execution lasts. Each iteration remains bounded and cancellable; the
     /// window ends at its deadline, a resource signal, or an empty backlog.
@@ -1376,6 +1620,7 @@ enum ExplorationPreparation {
         let renderReserve = min(30, maximumDuration / 5)
         let preparationDeadline = deadline.advanced(by: .seconds(-renderReserve))
         var unrenderedDays = 0
+        var skipping = Set<String>()
 
         while results.count < maximumSlices,
               clock.now.advanced(by: .seconds(sliceBudget.deadlineSafetyInterval + 1)) < preparationDeadline {
@@ -1396,6 +1641,20 @@ enum ExplorationPreparation {
             boundedBudget.defersRendering = true
             let result: ExplorationPreparationResult
             do {
+                let skippedBefore = skipping.count
+                if let batch = try await runBatch(in: modelContainer, rootURL: rootURL, deadline: preparationDeadline,
+                                                  executionContext: .background, skipping: &skipping) {
+                    consecutiveFailures = 0
+                    results.append(batch)
+                    unrenderedDays += batch.daysProcessed
+                    if unrenderedDays >= 512 {
+                        do { try await cache.renderDirtyTiles(deadline: deadline) }
+                        catch is CancellationError where !Task.isCancelled { break }
+                        unrenderedDays = 0
+                    }
+                    // A day that needs a careful slice must not wait for all of history.
+                    if skipping.count == skippedBefore { continue }
+                }
                 result = try await runSlice(
                     in: modelContainer,
                     rootURL: rootURL,
@@ -1430,6 +1689,27 @@ enum ExplorationPreparation {
             // The dirty list keeps the rest for the next window.
         }
         return results
+    }
+
+    /// Works through waiting imports and history while Moves is in use. It rests as long as
+    /// it works, and leaves days that need `runSlice` to the background windows.
+    static func fillHistory(in modelContainer: ModelContainer,
+                            rootURL: URL = ExplorationStorageLocations.rootURL) async throws {
+        let cache = ExplorationMergedCache(rootURL: rootURL, shardStore: ExplorationShardFileStore(rootURL: rootURL))
+        var skipping = Set<String>()
+        var undrawnDays = 0
+        while true {
+            let started = ContinuousClock.now
+            let batch = try await runBatch(in: modelContainer, rootURL: rootURL,
+                                           executionContext: .whileActive, skipping: &skipping)
+            undrawnDays += batch?.daysProcessed ?? 0
+            if undrawnDays >= 256 || (batch == nil && undrawnDays > 0) {
+                try await cache.renderDirtyTiles()
+                undrawnDays = 0
+            }
+            guard batch != nil else { return }
+            try await Task.sleep(for: started.duration(to: .now))
+        }
     }
 
     /// Queues recent days that have never been drawn, for example because their
@@ -1562,7 +1842,7 @@ enum ExplorationPreparation {
         return ExplorationPreparationResult(daysProcessed: 0, routesProcessed: 0, blocksWritten: 0, checkpoint: checkpoint)
     }
 
-    private static func prepareRaster(input: ExplorationDayInput, worker: ExplorationPreparationSourceWorker,
+    private static func prepareRaster(input: ExplorationDayInput, worker: some ExplorationDaySource,
                                       staging: ExplorationRasterStaging, state: inout ExplorationRasterStagingState,
                                       budget: ExplorationPreparationBudget) async throws -> Bool {
         let resolver = try? ExplorationCountryResolver.bundled()
@@ -1902,7 +2182,7 @@ enum ExplorationPreparationResourceGate {
         // Import is authoritative and explicitly wins over derived work. The
         // importer can set this process-wide flag around a long foreground
         // import without coupling the two actors or starting another query.
-        if userDefaults.bool(forKey: "Moves.routeImport.isActive") {
+        if context != .whileActive, userDefaults.bool(forKey: "Moves.routeImport.isActive") {
             return .importActive
         }
 
@@ -2043,9 +2323,12 @@ enum ExplorationPreparationBackgroundTask {
 
 #if DEBUG
     @MainActor private static var activeRun: Task<Void, Never>?
+    @MainActor private static var activeFill: Task<Void, Never>?
+    @MainActor private static var fillsAgain = false
 
-    /// Brings the last days up to date when Moves opens. Only debug builds show
-    /// the map, so release builds leave this to their background windows.
+    /// Brings the last days up to date when Moves opens, then goes on with older ones.
+    /// Only debug builds show the map, so release builds leave this to their background
+    /// windows.
     @MainActor
     static func updateRecentDaysWhileActive(in container: ModelContainer) {
         guard ExplorationPreparation.isEnabled(), activeRun == nil else { return }
@@ -2054,12 +2337,36 @@ enum ExplorationPreparationBackgroundTask {
             if let days = try? await ExplorationPreparation.queueMissingRecentDays(in: container) {
                 _ = try? await ExplorationPreparation.prepareQueuedDays(days, in: container)
             }
-            await MainActor.run { activeRun = nil }
+            await MainActor.run {
+                activeRun = nil
+                fillHistoryWhileActive(in: container)
+            }
+        }
+    }
+
+    /// Fills in imported and older days while Moves is open. `.background` would be
+    /// throttled to a fraction of the speed; the pauses keep this one out of the way.
+    @MainActor
+    static func fillHistoryWhileActive(in container: ModelContainer) {
+        guard ExplorationPreparation.isEnabled(), UIApplication.shared.applicationState == .active,
+              !ProcessInfo.processInfo.isRunningUnitTests else { return }
+        guard activeFill == nil else { fillsAgain = true; return }
+        fillsAgain = false
+        activeFill = Task.detached(priority: .utility) {
+            try? await ExplorationPreparation.fillHistory(in: container)
+            await MainActor.run {
+                activeFill = nil
+                // More days were imported just as this run was ending.
+                if fillsAgain { fillHistoryWhileActive(in: container) }
+            }
         }
     }
 
     @MainActor
-    static func cancelActiveRun() { activeRun?.cancel() }
+    static func cancelActiveRun() {
+        activeRun?.cancel()
+        activeFill?.cancel()
+    }
 #endif
 
     static func reconcileInterruptedRun(now: Date = .now) {

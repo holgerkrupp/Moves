@@ -494,10 +494,17 @@ actor ExplorationShardFileStore {
     }
 
     func sourceIDs(containing blockID: FogBlockID) throws -> [String] {
+        try indexedSources()[Self.blockKey(blockID), default: []].sorted()
+    }
+
+    func sourceIDs(containing blockIDs: some Sequence<FogBlockID>) throws -> [FogBlockID: [String]] {
+        let index = try indexedSources()
+        return Dictionary(uniqueKeysWithValues: Set(blockIDs).map { ($0, index[Self.blockKey($0), default: []]) })
+    }
+
+    private func indexedSources() throws -> [String: [String]] {
         try recoverManifestMutationIfNeeded()
-        if let manifest = storedManifest() {
-            return manifest[Self.blockKey(blockID), default: []].sorted()
-        }
+        if let manifest = storedManifest() { return manifest }
         // One-time bounded recovery path for installs predating the manifest.
         let shards = try allShards()
         var manifest = [String: Set<String>]()
@@ -505,7 +512,7 @@ actor ExplorationShardFileStore {
             for block in shard.blocks { manifest[Self.blockKey(block.id), default: []].insert(shard.sourceID) }
         }
         try saveManifest(manifest)
-        return manifest[Self.blockKey(blockID), default: []].sorted()
+        return manifest.mapValues { $0.sorted() }
     }
 
     func write(_ shard: ExplorationShard, failBeforeReplacement: Bool = false, deadline: ContinuousClock.Instant? = nil) throws {
@@ -527,6 +534,23 @@ actor ExplorationShardFileStore {
         }
         try ExplorationFileStorage.applyProtection(to: destination)
         try updateManifest(old: old, new: shard, deadline: deadline)
+        try clearManifestMutation()
+    }
+
+    /// Publishes many sources with a single index update. An interrupted call leaves
+    /// the index marker behind, so the next reader repairs the index from the sources.
+    func write(_ shards: [ExplorationShard]) throws {
+        guard let first = shards.first else { return }
+        var manifest = try indexedSources().mapValues(Set.init)
+        try saveManifestMutation(sourceID: first.sourceID)
+        for shard in shards {
+            if let old = try read(sourceID: shard.sourceID) {
+                for block in old.blocks { manifest[Self.blockKey(block.id)]?.remove(shard.sourceID) }
+            }
+            try ExplorationFileStorage.writeAtomically(ExplorationShardCodec.encode(shard), to: url(for: shard.sourceID))
+            for block in shard.blocks { manifest[Self.blockKey(block.id), default: []].insert(shard.sourceID) }
+        }
+        try saveManifest(manifest.filter { !$0.value.isEmpty })
         try clearManifestMutation()
     }
 

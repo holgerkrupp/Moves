@@ -20,6 +20,7 @@ enum ExplorationSourceReconciliation {
         }
         let workQueue = await ExplorationWorkQueue.forRoot(rootURL)
         let limit = max(1, maximumDays)
+        let stopTime = ContinuousClock.now.advanced(by: .seconds(2))
         if !checkpoint.sourceReconciliationDeleting {
             let keys = try await worker.dayKeys(after: checkpoint.sourceReconciliationAfterDayKey, limit: limit)
             for key in keys {
@@ -36,6 +37,7 @@ enum ExplorationSourceReconciliation {
                     try await workQueue.enqueue(dayKeys: [key], lane: .synchronizedShard)
                 }
                 checkpoint.sourceReconciliationAfterDayKey = key
+                if ContinuousClock.now >= stopTime { return true }
             }
             if keys.count == limit { return true }
             checkpoint.sourceReconciliationDeleting = true
@@ -53,6 +55,7 @@ enum ExplorationSourceReconciliation {
                 try await workQueue.enqueue(dayKeys: [key], lane: .synchronizedShard)
             }
             checkpoint.sourceReconciliationAfterDeletedDayKey = key
+            if ContinuousClock.now >= stopTime { return true }
         }
         if page.count == limit { return true }
         checkpoint.sourceReconciliationAfterDayKey = nil

@@ -2001,7 +2001,7 @@ final class RouteFileImporter: ObservableObject {
         guard !unprocessedDayKeys.isEmpty else { return }
         if !force, let lastRefresh, lastRefresh.duration(to: .now) < .seconds(2) { return }
         lastRefresh = .now
-        ExplorationIncrementalHooks.enqueueImportedDays(unprocessedDayKeys)
+        ExplorationIncrementalHooks.enqueueImportedDays(unprocessedDayKeys, fillingIn: modelContainer)
         unprocessedDayKeys = []
         NotificationCenter.default.post(name: .movesImportedRouteDataDidChange, object: nil)
     }
@@ -2057,7 +2057,7 @@ final class RouteFileImporter: ObservableObject {
         guard result.routeCount > 0 else {
             throw RouteFileImportError.noRoutesImportedForSelectedDate
         }
-        ExplorationIncrementalHooks.enqueueImportedDays(result.changedDayKeys)
+        ExplorationIncrementalHooks.enqueueImportedDays(result.changedDayKeys, fillingIn: modelContainer)
         removeFailedImport(id, deleteFile: true)
         NotificationCenter.default.post(name: .movesLocationSamplesDidChange, object: nil)
         NotificationCenter.default.post(name: .movesImportedRouteDataDidChange, object: nil)
@@ -2090,7 +2090,7 @@ final class RouteFileImporter: ObservableObject {
                                           shouldPause: { false })
         }
         guard result.routeCount > 0 else { throw RouteFileImportError.noRoutesImportedForSelectedDate }
-        ExplorationIncrementalHooks.enqueueImportedDays(result.changedDayKeys)
+        ExplorationIncrementalHooks.enqueueImportedDays(result.changedDayKeys, fillingIn: modelContainer)
         if let fingerprint = duplicate.fingerprint {
             try recordFingerprint(ImportFingerprintRecord(
                 digest: fingerprint.digest,

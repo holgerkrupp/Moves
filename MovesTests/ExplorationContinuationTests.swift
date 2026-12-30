@@ -485,6 +485,148 @@ final class ExplorationContinuationTests: XCTestCase {
         XCTAssertNotNil(world)
     }
 
+    /// The fast path must draw the same map as the careful, resumable one.
+    @MainActor
+    func testBatchDrawsTheSameMapAsSingleSlices() async throws {
+        let fixture = try makeFixture(routeCount: 3)
+        let batchRoot = temporaryRoot()
+        defer { for root in [fixture.root, batchRoot] { try? FileManager.default.removeItem(at: root) } }
+        let context = fixture.container.mainContext
+        for (index, source) in [LocationSampleSource.significantChange, .routeTracking, .healthWorkoutRoute].enumerated() {
+            let day = DayTimeline(dayStart: fixture.day.dayStart.addingTimeInterval(Double(index + 1) * 86_400))
+            context.insert(day)
+            let visit = VisitPlace(arrivalDate: day.dayStart, departureDate: day.dayStart.addingTimeInterval(3_600),
+                                   latitude: 48.14, longitude: 11.56, horizontalAccuracy: 20)
+            context.insert(visit); visit.dayTimeline = day
+            let move = MoveSegment(dedupeKey: "sampled-\(index)", startDate: day.dayStart.addingTimeInterval(3_600),
+                                   endDate: day.dayStart.addingTimeInterval(7_200), transportMode: .cycling, distanceMeters: 3_000, stepCount: nil)
+            context.insert(move); move.dayTimeline = day; move.startPlace = visit
+            for point in 0..<300 {
+                let sample = LocationSample(location: CLLocation(
+                    coordinate: .init(latitude: 48.141 + sin(Double(point) / 40) * 0.004, longitude: 11.56 + Double(point) * 0.0001),
+                    altitude: 0, horizontalAccuracy: 5, verticalAccuracy: -1,
+                    timestamp: move.startDate.addingTimeInterval(Double(point) * 10)), source: source, dedupeKey: "s-\(index)-\(point)")
+                context.insert(sample); sample.moveSegment = move; sample.dayTimeline = day
+            }
+        }
+        try context.save()
+
+        for _ in 0..<60 {
+            let result = try await ExplorationPreparation.runSlice(in: fixture.container, rootURL: fixture.root)
+            if result.checkpoint.processedDayCount == 4 { break }
+        }
+        var skipping = Set<String>()
+        let batch = try await ExplorationPreparation.runBatch(in: fixture.container, rootURL: batchRoot, skipping: &skipping)
+        XCTAssertEqual(batch?.daysProcessed, 4)
+        XCTAssertEqual(batch?.checkpoint.processedDayCount, 4)
+        XCTAssertEqual(skipping, [])
+        let done = try await ExplorationPreparation.runBatch(in: fixture.container, rootURL: batchRoot, skipping: &skipping)
+        XCTAssertNil(done)
+
+        let expected = ExplorationShardFileStore(rootURL: fixture.root), actual = ExplorationShardFileStore(rootURL: batchRoot)
+        for day in try context.fetch(FetchDescriptor<DayTimeline>()) {
+            let slice = try await expected.read(sourceID: "day:\(day.dayKey)"), drawn = try await actual.read(sourceID: "day:\(day.dayKey)")
+            XCTAssertFalse(try XCTUnwrap(slice).blocks.isEmpty)
+            XCTAssertEqual(slice, drawn, day.dayKey)
+        }
+        let expectedCache = ExplorationMergedCache(rootURL: fixture.root, shardStore: expected)
+        let actualCache = ExplorationMergedCache(rootURL: batchRoot, shardStore: actual)
+        let ids = try await expectedCache.blockIDs(), actualIDs = try await actualCache.blockIDs()
+        XCTAssertEqual(ids, actualIDs)
+        for id in ids {
+            let lhs = try await expectedCache.readBlock(id), rhs = try await actualCache.readBlock(id)
+            XCTAssertEqual(lhs, rhs)
+        }
+        let countries = try await ExplorationCountryPresenceIndexStore(rootURL: fixture.root).countrySummaries()
+        let batchCountries = try await ExplorationCountryPresenceIndexStore(rootURL: batchRoot).countrySummaries()
+        XCTAssertFalse(countries.isEmpty)
+        XCTAssertEqual(countries, batchCountries)
+    }
+
+    /// Queued days that were deleted meanwhile must not hide the days waiting behind them.
+    @MainActor
+    func testDeletedQueuedDaysDoNotBlockFillingInHistory() async throws {
+        let fixture = try makeFixture(routeCount: 1)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let queue = await ExplorationWorkQueue.forRoot(fixture.root)
+        try await queue.enqueue(dayKeys: (0..<150).map { "deleted-\($0)" }, lane: .live)
+        try await queue.enqueue(dayKeys: [fixture.day.dayKey], lane: .importedHistory)
+
+        try await ExplorationPreparation.fillHistory(in: fixture.container, rootURL: fixture.root)
+
+        let isWaiting = try await queue.contains(dayKey: fixture.day.dayKey)
+        XCTAssertFalse(isWaiting)
+        let shard = try await ExplorationShardFileStore(rootURL: fixture.root).read(sourceID: "day:\(fixture.day.dayKey)")
+        let block = try XCTUnwrap(shard?.blocks.first?.id)
+        let tile = try await ExplorationRenderHierarchy(rootURL: fixture.root).read(.init(level: 0, x: block.x, y: block.y))
+        XCTAssertNotNil(tile, "The zoom levels are drawn as well")
+    }
+
+    /// Imported days are filled in once, ahead of older history. Later additions stay on
+    /// the fast path, and a removed route still disappears from the map.
+    @MainActor
+    func testImportedDayIsFilledInOnceAndFollowsLaterEdits() async throws {
+        let fixture = try makeFixture(routeCount: 1)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let context = fixture.container.mainContext
+        let imported = DayTimeline(dayStart: fixture.day.dayStart.addingTimeInterval(30 * 86_400))
+        context.insert(imported)
+        func addRoute(latitude: Double) throws -> MoveSegment {
+            let move = MoveSegment(dedupeKey: "import-\(latitude)", startDate: imported.dayStart, endDate: imported.dayStart.addingTimeInterval(60),
+                                   transportMode: .walking, distanceMeters: 100, stepCount: nil)
+            move.importedRouteData = ImportedRoutePayloadCodec.encode([
+                CLLocation(latitude: latitude, longitude: 11.60), CLLocation(latitude: latitude, longitude: 11.61)
+            ])
+            context.insert(move); move.dayTimeline = imported
+            try context.save()
+            return move
+        }
+        let store = ExplorationShardFileStore(rootURL: fixture.root)
+        let cache = ExplorationMergedCache(rootURL: fixture.root, shardStore: store)
+        func isExplored(latitude: Double) async throws -> Bool {
+            let address = try FogRasterV1.address(for: .init(latitude: latitude, longitude: 11.605))
+            return try await cache.readBlock(address.block)?.bitmap(for: .ground)?
+                .isSet(x: Int(address.localCellX), y: Int(address.localCellY)) == true
+        }
+        let queue = await ExplorationWorkQueue.forRoot(fixture.root)
+        var skipping = Set<String>()
+
+        let first = try addRoute(latitude: 48.20)
+        try await queue.enqueue(dayKeys: [imported.dayKey], lane: .importedHistory)
+        let batch = try await ExplorationPreparation.runBatch(in: fixture.container, rootURL: fixture.root, skipping: &skipping)
+        XCTAssertEqual(batch?.daysProcessed, 2)
+        var explored = try await isExplored(latitude: 48.20)
+        XCTAssertTrue(explored)
+        var waiting = try await queue.contains(dayKey: imported.dayKey)
+        XCTAssertFalse(waiting)
+        // The history cursor passes the imported day without drawing it again.
+        _ = try await ExplorationPreparation.runBatch(in: fixture.container, rootURL: fixture.root, skipping: &skipping)
+        var revision = try await store.read(sourceID: "day:\(imported.dayKey)")?.revision
+        XCTAssertEqual(revision, 1)
+
+        _ = try addRoute(latitude: 48.21)
+        try await queue.enqueue(dayKeys: [imported.dayKey], lane: .importedHistory)
+        _ = try await ExplorationPreparation.runBatch(in: fixture.container, rootURL: fixture.root, skipping: &skipping)
+        revision = try await store.read(sourceID: "day:\(imported.dayKey)")?.revision
+        XCTAssertEqual(revision, 2)
+        XCTAssertEqual(skipping, [])
+        explored = try await isExplored(latitude: 48.21)
+        XCTAssertTrue(explored)
+
+        context.delete(first)
+        try context.save()
+        try await queue.enqueue(dayKeys: [imported.dayKey], lane: .live)
+        _ = try await ExplorationPreparation.runBackgroundWindow(in: fixture.container, rootURL: fixture.root, maximumDuration: 60)
+        explored = try await isExplored(latitude: 48.20)
+        XCTAssertFalse(explored)
+        explored = try await isExplored(latitude: 48.21)
+        XCTAssertTrue(explored)
+        waiting = try await queue.contains(dayKey: imported.dayKey)
+        XCTAssertFalse(waiting)
+        let checkpoint = try await ExplorationPreparationCheckpointStore(rootURL: fixture.root).load()
+        XCTAssertEqual(checkpoint.processedDayCount, 2)
+    }
+
     func testDayRevisionsKeepOtherSourcesWhenAddingAndRemovingCells() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

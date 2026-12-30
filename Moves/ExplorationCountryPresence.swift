@@ -348,18 +348,8 @@ actor ExplorationCountryPresenceIndexStore {
         }
         if let facts, facts.datasetVersion == resolver.datasetVersion || shard.blocks.isEmpty {
             try check(deadline)
-            let envelope = SourceFacts(revision: shard.revision, facts: facts)
-            try ExplorationFileStorage.writeAtomically(try JSONEncoder().encode(envelope), to: sourceFactsURL(dayKey))
-            let entry = ExplorationCountryPresenceEntry(
-                dayKey: dayKey, date: date, countryCellCounts: [:],
-                countryMoveCounts: facts.moveCounts, countryVisitCounts: facts.visitCounts,
-                countryDistanceMeters: facts.distanceMeters, countryMoveDurations: facts.moveDurations,
-                countryStatuses: facts.statuses,
-                countryProvenance: facts.provenance.mapValues { $0.sorted { $0.rawValue < $1.rawValue } },
-                countryFirstPresence: facts.firstPresence, countryLastPresence: facts.lastPresence,
-                sourceRevision: shard.revision, geographyVersion: resolver.datasetVersion,
-                hasSourceFacts: true)
-            try replaceEntry(entry, deadline: deadline)
+            try replaceEntries([saveFacts(facts, of: shard, dayKey: dayKey, date: date, geographyVersion: resolver.datasetVersion)],
+                               deadline: deadline)
             return
         }
         var visibleByBlock = [FogBlockID: FogBitmapBlock]()
@@ -420,6 +410,32 @@ actor ExplorationCountryPresenceIndexStore {
             sourceRevision: shard.revision, geographyVersion: resolver.datasetVersion
         )
         try replaceEntry(entry, deadline: deadline)
+    }
+
+    /// Records many days at once, writing each country's files a single time.
+    func update(withDays days: [(shard: ExplorationShard, facts: ExplorationCountrySourceFacts)]) throws {
+        let resolver = try ExplorationCountryResolver.bundled()
+        try migrateLegacyIndexIfNeeded()
+        try replaceEntries(days.compactMap { day in
+            guard let date = day.shard.logicalStart ?? day.shard.logicalEnd else { return nil }
+            return try saveFacts(day.facts, of: day.shard, dayKey: String(day.shard.sourceID.dropFirst("day:".count)),
+                                 date: date, geographyVersion: resolver.datasetVersion)
+        })
+    }
+
+    private func saveFacts(_ facts: ExplorationCountrySourceFacts, of shard: ExplorationShard, dayKey: String, date: Date,
+                           geographyVersion: Int) throws -> ExplorationCountryPresenceEntry {
+        let envelope = SourceFacts(revision: shard.revision, facts: facts)
+        try ExplorationFileStorage.writeAtomically(try JSONEncoder().encode(envelope), to: sourceFactsURL(dayKey))
+        return ExplorationCountryPresenceEntry(
+            dayKey: dayKey, date: date, countryCellCounts: [:],
+            countryMoveCounts: facts.moveCounts, countryVisitCounts: facts.visitCounts,
+            countryDistanceMeters: facts.distanceMeters, countryMoveDurations: facts.moveDurations,
+            countryStatuses: facts.statuses,
+            countryProvenance: facts.provenance.mapValues { $0.sorted { $0.rawValue < $1.rawValue } },
+            countryFirstPresence: facts.firstPresence, countryLastPresence: facts.lastPresence,
+            sourceRevision: shard.revision, geographyVersion: geographyVersion,
+            hasSourceFacts: true)
     }
 
     func removeDay(for shard: ExplorationShard) throws {
@@ -537,34 +553,44 @@ actor ExplorationCountryPresenceIndexStore {
     }
 
     private func replaceEntry(_ entry: ExplorationCountryPresenceEntry, deadline: ContinuousClock.Instant? = nil) throws {
+        try replaceEntries([entry], deadline: deadline)
+    }
+
+    private func replaceEntries(_ entries: [ExplorationCountryPresenceEntry], deadline: ContinuousClock.Instant? = nil) throws {
         try recoverPendingIndexUpdate()
         try check(deadline)
-        let oldURL = daysDirectory.appendingPathComponent("\(entry.dayKey).json")
-        let old = FileManager.default.fileExists(atPath: oldURL.path)
-            ? try JSONDecoder().decode(ExplorationCountryPresenceEntry.self, from: ExplorationFileStorage.readData(from: oldURL)) : nil
-        let pending = PendingIndexUpdate(entry: entry, countryIDs: Set(old?.countryIDs ?? []).union(entry.countryIDs).sorted())
+        let pending = try entries.map { entry in
+            let old = try sourceEntry(dayKey: entry.dayKey)
+            return PendingIndexUpdate(entry: entry, countryIDs: Set(old?.countryIDs ?? []).union(entry.countryIDs).sorted())
+        }
         try ExplorationFileStorage.writeAtomically(try JSONEncoder().encode(pending), to: pendingURL)
         try apply(pending, deadline: deadline)
     }
 
     private func recoverPendingIndexUpdate() throws {
         guard FileManager.default.fileExists(atPath: pendingURL.path) else { return }
-        let pending = try JSONDecoder().decode(PendingIndexUpdate.self, from: ExplorationFileStorage.readData(from: pendingURL))
+        let data = try ExplorationFileStorage.readData(from: pendingURL)
+        // Earlier versions journaled a single day.
+        let pending = try (try? JSONDecoder().decode([PendingIndexUpdate].self, from: data))
+            ?? [JSONDecoder().decode(PendingIndexUpdate.self, from: data)]
         try apply(pending)
     }
 
-    private func apply(_ pending: PendingIndexUpdate, deadline: ContinuousClock.Instant? = nil) throws {
-        let entry = pending.entry
+    private func apply(_ pending: [PendingIndexUpdate], deadline: ContinuousClock.Instant? = nil) throws {
         // The small journal is replayed idempotently if the process dies between
         // the day record, reverse index and summary writes.
-        if entry.countryIDs.isEmpty {
-            let target = daysDirectory.appendingPathComponent("\(entry.dayKey).json")
-            if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
-        } else { try write(entry, to: daysDirectory) }
-        for countryID in pending.countryIDs {
+        for entry in pending.map(\.entry) {
+            if entry.countryIDs.isEmpty {
+                let target = daysDirectory.appendingPathComponent("\(entry.dayKey).json")
+                if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
+            } else { try write(entry, to: daysDirectory) }
+        }
+        for countryID in Set(pending.flatMap(\.countryIDs)).sorted() {
             try check(deadline)
             var document = try countryDocument(countryID)
-            document.entries[entry.dayKey] = entry.countryIDs.contains(countryID) ? entry : nil
+            for update in pending where update.countryIDs.contains(countryID) {
+                document.entries[update.entry.dayKey] = update.entry.countryIDs.contains(countryID) ? update.entry : nil
+            }
             let countryFile = countryURL(countryID, in: countriesDirectory)
             let summaryFile = countryURL(countryID, in: summariesDirectory)
             if document.entries.isEmpty {
