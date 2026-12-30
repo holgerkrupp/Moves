@@ -1184,25 +1184,28 @@ struct ContentView: View {
             } else {
                 // Keep one pager hierarchy from the first frame. Today is supplied
                 // by the fast launch query while the bounded navigation window is
-                // still hydrating, so its page identity survives that hand-off.
+                // still hydrating. Its page is rebuilt then, but keeps its rows.
                 GeometryReader { proxy in
                     let pagerTop = proxy.frame(in: .global).minY - proxy.safeAreaInsets.top
                     TabView(selection: pagerSelection) {
                         ForEach(visibleTimelinePages) { page in
                             let focusedPlaceID: UUID? = page.day.dayKey == selectedDayKey ? timelineWindow.focusedPlaceID : nil
-                            DayTimelinePage(
-                                dayTimeline: page.day,
-                                isActive: page.day.dayKey == selectedDay?.dayKey,
-                                mapSelection: $timelineMapSelection,
-                                focusedPlaceID: focusedPlaceID
-                            )
-                            // A paged tab view does not hand its safe area to its pages, and
-                            // centers them in it, so they would start below the screen's top.
-                            .safeAreaPadding(.top, proxy.safeAreaInsets.top + dayHeaderHeight)
-                            .visualEffect { page, pageProxy in
-                                page.offset(y: pagerTop - pageProxy.frame(in: .global).minY)
+                            // With `.tag`, a page whose position changed lost its identity, and
+                            // SwiftUI closed the first sheet or full screen map opened from it.
+                            Tab(value: page.day.dayKey) {
+                                DayTimelinePage(
+                                    dayTimeline: page.day,
+                                    isActive: page.day.dayKey == selectedDay?.dayKey,
+                                    mapSelection: $timelineMapSelection,
+                                    focusedPlaceID: focusedPlaceID
+                                )
+                                // A paged tab view does not hand its safe area to its pages, and
+                                // centers them in it, so they would start below the screen's top.
+                                .safeAreaPadding(.top, proxy.safeAreaInsets.top + dayHeaderHeight)
+                                .visualEffect { page, pageProxy in
+                                    page.offset(y: pagerTop - pageProxy.frame(in: .global).minY)
+                                }
                             }
-                            .tag(page.day.dayKey)
                         }
                     }
                     .tabViewStyle(.page(indexDisplayMode: .never))

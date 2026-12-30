@@ -143,8 +143,8 @@ struct DayTimelinePageContent: View {
     @State private var didInteractWithScroll = false
     @State private var appliedFocusID: UUID?
     @State private var focusedPlace: TimelinePlaceSnapshot?
-    @State private var isLoadingPresentation = true
-    @State private var isShowingCachedPresentation = false
+    @State private var isLoadingPresentation: Bool
+    @State private var isShowingCachedPresentation: Bool
     /// A refresh after this page has shown fresh rows reuses them silently.
     @State private var hasShownFreshPresentation = false
     @State private var presentationLoadError: String?
@@ -160,6 +160,9 @@ struct DayTimelinePageContent: View {
     @State private var isShowingDeletionError = false
     @State private var flightMergeAnchor: MoveSegment?
     @Binding private var mapSelection: TimelineMapSelection?
+    /// Saved rows shown at launch until fresh ones arrive. The pager rebuilds today's page
+    /// once the neighboring days are known, and the new page continues with these.
+    private static var launchPreview: (dayKey: String, rawMode: Bool, cache: DayTimelinePresentationCache)?
 
     init(
         dayTimeline: DayTimeline,
@@ -174,8 +177,13 @@ struct DayTimelinePageContent: View {
         // Do not fault SwiftData relationships while SwiftUI constructs a page. A nearby
         // cache hit is still displayed immediately; misses are loaded by the task below.
         let rawMode = UserDefaults.standard.string(forKey: TrackingRouteDisplayMode.storageKey) == TrackingRouteDisplayMode.rawOSLocationFixes.rawValue
-        let initialCache = DayTimelinePresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode) ?? Self.initialPresentationCache()
-        _presentationCache = State(initialValue: initialCache)
+        let freshCache = DayTimelinePresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode)
+        let preview = Self.launchPreview.flatMap {
+            freshCache == nil && $0.dayKey == dayTimeline.dayKey && $0.rawMode == rawMode ? $0.cache : nil
+        }
+        _presentationCache = State(initialValue: freshCache ?? preview ?? Self.initialPresentationCache())
+        _isLoadingPresentation = State(initialValue: preview == nil)
+        _isShowingCachedPresentation = State(initialValue: preview != nil)
     }
 
     private var liveRouteSnapshot: LiveRouteTrackingSnapshot? {
@@ -603,6 +611,7 @@ struct DayTimelinePageContent: View {
                   )?.timeline {
             guard !Task.isCancelled, request == presentationRequest else { return }
             presentationCache = cached
+            Self.launchPreview = (request.dayKey, rawMode, cached)
             importedDataStatus = cached.hasImportedRouteData
             isLoadingPresentation = false
             isShowingCachedPresentation = true
@@ -684,6 +693,7 @@ struct DayTimelinePageContent: View {
         isLoadingPresentation = false
         isShowingCachedPresentation = false
         hasShownFreshPresentation = true
+        Self.launchPreview = nil
         markTimelineInteractiveIfNeeded()
         restoreTimelinePosition()
     }
