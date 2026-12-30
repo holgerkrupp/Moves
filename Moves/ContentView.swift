@@ -1035,7 +1035,7 @@ struct ContentView: View {
             guard scenePhase == .active else { return }
             await MovesStartupMilestone.waitForFirstTimelineInteractive()
             #if DEBUG && targetEnvironment(simulator)
-            guard TimelineSimulatorFixture.requested == nil else { return }
+            guard !TimelineSimulatorFixture.skipsLaunchWork else { return }
             #endif
             await MovesStartupMilestone.waitForDeferredMaintenanceComplete()
             guard !Task.isCancelled, scenePhase == .active else { return }
@@ -1090,7 +1090,7 @@ struct ContentView: View {
             guard !Task.isCancelled, dayKey == selectedDayKey, !timelineWindow.isNavigating,
                   !gapFilledDayKeys.contains(dayKey) else { return }
             #if DEBUG && targetEnvironment(simulator)
-            guard TimelineSimulatorFixture.requested == nil else { return }
+            guard !TimelineSimulatorFixture.skipsLaunchWork else { return }
             #endif
             rememberGapRepair(dayKey)
             _ = await captureManager.fillVisitGaps(onDayWithKey: dayKey)

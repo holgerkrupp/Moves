@@ -304,7 +304,7 @@ private enum LocationServiceKeychain {
     }
 }
 
-struct LocationExportSample {
+struct LocationExportSample: Sendable {
     let latitude: Double
     let longitude: Double
     let altitude: Double?
@@ -338,7 +338,7 @@ struct LocationExportSample {
     }
 }
 
-private struct MappedMoveExportSnapshot {
+private struct MappedMoveExportSnapshot: Sendable {
     let startDate: Date
     let endDate: Date
     let transportMode: TransportMode
@@ -979,49 +979,54 @@ final class LocationServiceSyncManager: ObservableObject {
         credentials: LocationServiceCredentials,
         input: LocationServiceConnectionInput
     ) async throws -> Int {
-        var candidateMoveIDs: Set<UUID> = []
-        var fetchOffset = 0
+        let container = modelContainer
+        let batchSize = Self.batchSize, moveFetchBatchSize = Self.moveFetchBatchSize
+        let candidateMoveIDs = try await inBackground(priority: .utility) {
+            var candidateMoveIDs: Set<UUID> = []
+            var fetchOffset = 0
 
-        while true {
-            let modelContext = ModelContext(modelContainer)
-            var descriptor = FetchDescriptor<MoveSegment>(
-                predicate: #Predicate { move in
-                    move.createdAt > cursor && move.createdAt <= upperBound
-                },
-                sortBy: [SortDescriptor(\MoveSegment.createdAt, order: .forward)]
-            )
-            descriptor.fetchLimit = Self.moveFetchBatchSize
-            descriptor.fetchOffset = fetchOffset
-            let moves = try modelContext.fetch(descriptor)
-            guard !moves.isEmpty else { break }
-            candidateMoveIDs.formUnion(moves.map(\.id))
-            fetchOffset += moves.count
-            if moves.count < Self.moveFetchBatchSize { break }
-        }
-
-        // A detailed import can attach new samples to a move that already existed.
-        // Include those moves even though their original creation date is older
-        // than the upload cursor.
-        if cursor != Date.distantPast {
-            fetchOffset = 0
             while true {
-                let modelContext = ModelContext(modelContainer)
-                var descriptor = FetchDescriptor<LocationSample>(
-                    predicate: #Predicate { sample in
-                        sample.createdAt > cursor
-                            && sample.createdAt <= upperBound
-                            && sample.moveSegment != nil
+                let modelContext = ModelContext(container)
+                var descriptor = FetchDescriptor<MoveSegment>(
+                    predicate: #Predicate { move in
+                        move.createdAt > cursor && move.createdAt <= upperBound
                     },
-                    sortBy: [SortDescriptor(\LocationSample.createdAt, order: .forward)]
+                    sortBy: [SortDescriptor(\MoveSegment.createdAt, order: .forward)]
                 )
-                descriptor.fetchLimit = Self.batchSize
+                descriptor.fetchLimit = moveFetchBatchSize
                 descriptor.fetchOffset = fetchOffset
-                let samples = try modelContext.fetch(descriptor)
-                guard !samples.isEmpty else { break }
-                candidateMoveIDs.formUnion(samples.compactMap { $0.moveSegment?.id })
-                fetchOffset += samples.count
-                if samples.count < Self.batchSize { break }
+                let moves = try modelContext.fetch(descriptor)
+                guard !moves.isEmpty else { break }
+                candidateMoveIDs.formUnion(moves.map(\.id))
+                fetchOffset += moves.count
+                if moves.count < moveFetchBatchSize { break }
             }
+
+            // A detailed import can attach new samples to a move that already existed.
+            // Include those moves even though their original creation date is older
+            // than the upload cursor.
+            if cursor != Date.distantPast {
+                fetchOffset = 0
+                while true {
+                    let modelContext = ModelContext(container)
+                    var descriptor = FetchDescriptor<LocationSample>(
+                        predicate: #Predicate { sample in
+                            sample.createdAt > cursor
+                                && sample.createdAt <= upperBound
+                                && sample.moveSegment != nil
+                        },
+                        sortBy: [SortDescriptor(\LocationSample.createdAt, order: .forward)]
+                    )
+                    descriptor.fetchLimit = batchSize
+                    descriptor.fetchOffset = fetchOffset
+                    let samples = try modelContext.fetch(descriptor)
+                    guard !samples.isEmpty else { break }
+                    candidateMoveIDs.formUnion(samples.compactMap { $0.moveSegment?.id })
+                    fetchOffset += samples.count
+                    if samples.count < batchSize { break }
+                }
+            }
+            return candidateMoveIDs
         }
 
         guard !candidateMoveIDs.isEmpty else { return 0 }
@@ -1029,8 +1034,8 @@ final class LocationServiceSyncManager: ObservableObject {
         // Convert managed objects to value snapshots before any network await. The
         // exporter can otherwise retain a read context and its SQLite snapshot for the
         // entire duration of route matching and uploads.
-        let moveSnapshots: [MappedMoveExportSnapshot] = try {
-            let modelContext = ModelContext(modelContainer)
+        let moveSnapshots: [MappedMoveExportSnapshot] = try await inBackground(priority: .utility) {
+            let modelContext = ModelContext(container)
             let ids = Array(candidateMoveIDs)
             let moves = try modelContext.fetch(FetchDescriptor<MoveSegment>(
                 predicate: #Predicate { ids.contains($0.id) }
@@ -1069,10 +1074,10 @@ final class LocationServiceSyncManager: ObservableObject {
                     trackGapDistance: move.trackGapDistance,
                     samples: (move.isMotionOnlyRoundTrip ? [] : move.samples)
                         .sorted(by: { $0.timestamp < $1.timestamp })
-                        .map(LocationExportSample.init)
+                        .map { LocationExportSample($0) }
                 )
             }
-        }()
+        }
         var uploadedCount = 0
 
         for move in moveSnapshots {
@@ -1118,12 +1123,15 @@ final class LocationServiceSyncManager: ObservableObject {
         credentials: LocationServiceCredentials,
         input: LocationServiceConnectionInput
     ) async throws -> Int {
+        let container = modelContainer
+        let batchSize = Self.batchSize
         var fetchOffset = 0
         var uploadedCount = 0
 
         while true {
-            let batch: [LocationExportSample] = try {
-                let modelContext = ModelContext(modelContainer)
+            let offset = fetchOffset
+            let batch: [LocationExportSample] = try await inBackground(priority: .utility) {
+                let modelContext = ModelContext(container)
                 var descriptor = FetchDescriptor<LocationSample>(
                     predicate: #Predicate { sample in
                         sample.createdAt > cursor
@@ -1132,10 +1140,10 @@ final class LocationServiceSyncManager: ObservableObject {
                     },
                     sortBy: [SortDescriptor(\LocationSample.createdAt, order: .forward)]
                 )
-                descriptor.fetchLimit = Self.batchSize
-                descriptor.fetchOffset = fetchOffset
-                return try modelContext.fetch(descriptor).map(LocationExportSample.init)
-            }()
+                descriptor.fetchLimit = batchSize
+                descriptor.fetchOffset = offset
+                return try modelContext.fetch(descriptor).map { LocationExportSample($0) }
+            }
             guard !batch.isEmpty else { break }
 
             uploadedCount += try await uploadInBatches(

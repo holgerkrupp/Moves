@@ -355,7 +355,7 @@ struct MovesApp: App {
 
     private func startActiveServices() {
         #if DEBUG && targetEnvironment(simulator)
-        guard TimelineSimulatorFixture.requested == nil else { return }
+        guard !TimelineSimulatorFixture.skipsLaunchWork else { return }
         #endif
         guard scenePhase == .active, runtime.isReady else { return }
         runtime.configureIntentRuntime()
@@ -369,15 +369,15 @@ struct MovesApp: App {
         runtime.routeFileImporter?.resumeInterruptedImport()
         Task {
             if captureManager.isLocationTrackingAvailable {
-                multiDevicePresenceManager.refreshPresence()
                 await captureManager.start()
+                await multiDevicePresenceManager.refreshPresence()
             }
         }
     }
 
     private func startDeferredServices() {
         #if DEBUG && targetEnvironment(simulator)
-        guard TimelineSimulatorFixture.requested == nil else { return }
+        guard !TimelineSimulatorFixture.skipsLaunchWork else { return }
         #endif
         guard scenePhase == .active,
               !MovesStartupMilestone.deferredMaintenanceComplete,
@@ -842,13 +842,19 @@ enum TimelineSimulatorFixture: String, Sendable {
     case ordinary
     case dense
     case veryDense = "very-dense"
+    /// Raw fixes in a store on disk that later launches reuse. Unlike the others it
+    /// runs the work that follows a launch, so that work can be measured.
+    case recorded
 
     static var requested: Self? {
         guard let selection = ProcessInfo.processInfo.environment["MOVES_UI_FIXTURE"] else { return nil }
         return Self(rawValue: selection)
     }
 
+    static var skipsLaunchWork: Bool { requested.map { $0 != .recorded } ?? false }
+
     func makeContainer(today: Date = .now, calendar: Calendar = .current) throws -> ModelContainer {
+        if self == .recorded { return try Self.makeRecordedContainer(today: today, calendar: calendar) }
         let container = try MovesTimelineStore.makeApplicationContainer(isStoredInMemoryOnly: true)
         let context = ModelContext(container)
         let today = calendar.startOfDay(for: today)
@@ -856,6 +862,7 @@ enum TimelineSimulatorFixture: String, Sendable {
         case .ordinary: (12, 500)
         case .dense: (120, 5_000)
         case .veryDense: (120, 20_000)
+        case .recorded: (0, 0)
         }
         let activity: [(moves: Int, fixes: Int)] = [currentDay, (0, 0), (5, 200), (12, 500), (3, 80), (8, 330)]
         let titles = ["Harbor Steps", "Market Hall", "Waterfront Park", "Hilltop Library"]
@@ -902,6 +909,48 @@ enum TimelineSimulatorFixture: String, Sendable {
             }
         }
         try context.save()
+        return container
+    }
+
+    private static func makeRecordedContainer(today: Date, calendar: Calendar) throws -> ModelContainer {
+        let folder = URL.temporaryDirectory.appending(path: "recorded-fixture", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let container = try MovesTimelineStore.makeApplicationContainer(
+            cloudKitDatabase: ModelConfiguration.CloudKitDatabase.none,
+            timelineStoreURL: folder.appending(path: "timeline.store"),
+            cacheStoreURL: folder.appending(path: "cache.store")
+        )
+        let context = ModelContext(container)
+        guard try context.fetchCount(FetchDescriptor<LocationSample>()) == 0 else { return container }
+        let today = calendar.startOfDay(for: today)
+        for offset in 0..<60 {
+            guard let start = calendar.date(byAdding: .day, value: -offset, to: today) else { continue }
+            let day = DayTimeline(dayStart: start)
+            context.insert(day)
+            // Trips of 25 minutes with 35 minutes at each stop between them.
+            let trips = offset < 2 ? 12 : 3
+            let fixesPerTrip = offset < 2 ? 400 : 100
+            for trip in 0..<trips {
+                let departure = start.addingTimeInterval(Double(trip) * 3_600 + 600)
+                for fix in 0..<fixesPerTrip {
+                    let progress = Double(fix) / Double(fixesPerTrip - 1)
+                    let along = trip.isMultiple(of: 2) ? progress : 1 - progress
+                    let location = CLLocation(
+                        coordinate: CLLocationCoordinate2D(
+                            latitude: 37.76 + along * 0.02 + sin(progress * 40) * 0.0003,
+                            longitude: -122.45 + along * 0.02
+                        ),
+                        altitude: 20, horizontalAccuracy: 8, verticalAccuracy: 10, course: 90, speed: 1.5,
+                        timestamp: departure.addingTimeInterval(progress * 1_500)
+                    )
+                    let sample = LocationSample(location: location, source: .routeTracking,
+                                                dedupeKey: "recorded-\(offset)-\(trip)-\(fix)")
+                    context.insert(sample)
+                    sample.dayTimeline = day
+                }
+            }
+            try context.save()
+        }
         return container
     }
 }

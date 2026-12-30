@@ -1076,6 +1076,33 @@ struct InferredMoveRouteMatchRequest: Sendable, Hashable {
     }
 }
 
+extension InferredMoveRouteMatchRequest {
+    /// `nil` when the trip follows no roads or its route is already known.
+    init?(_ move: MoveSegment) {
+        guard RoadRouteMatchingPolicy.shouldMatch(move.transportMode),
+              !move.hasManualRouteCoordinates,
+              !move.usesImportedRoute,
+              move.allowsRouteMatching
+        else {
+            return nil
+        }
+
+        let fallback = MoveRouteGeometry.rawCoordinates(for: move)
+        guard fallback.count > 1 else { return nil }
+
+        let cacheSignature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
+        guard move.cachedRouteCoordinates(for: cacheSignature) == nil else { return nil }
+
+        self.init(
+            moveID: move.id,
+            cacheSignature: cacheSignature,
+            transportMode: move.transportMode,
+            fallback: fallback.map(RouteCoordinateStoragePoint.init),
+            trackGapDistance: move.trackGapDistance
+        )
+    }
+}
+
 @ModelActor
 actor InferredMoveRouteMatchingWorker {
     func pendingRequests(limit: Int) -> [InferredMoveRouteMatchRequest] {
@@ -1096,7 +1123,7 @@ actor InferredMoveRouteMatchingWorker {
             descriptor.fetchLimit = pageSize
             guard let moves = try? modelContext.fetch(descriptor), !moves.isEmpty else { break }
             for move in moves where requests.count < limit {
-                if let request = Self.makeRequest(for: move), request.fallback.count > 1 {
+                if let request = InferredMoveRouteMatchRequest(move), request.fallback.count > 1 {
                     requests.append(request)
                 }
             }
@@ -1201,7 +1228,7 @@ actor InferredMoveRouteMatchingWorker {
                 scanned += 1
                 let isTrain = move.transportMode == .train
                 if !isTrain || RailwayTrackSettings.drawsRoutes(),
-                   let request = Self.makeRequest(for: move) {
+                   let request = InferredMoveRouteMatchRequest(move) {
                     // Leave room for the trips the user is looking at.
                     if isTrain {
                         guard await RailwayTrackEvidenceStore.shared.canLoadTracks() else { return }
@@ -1221,30 +1248,6 @@ actor InferredMoveRouteMatchingWorker {
                 defaults.set(move.endDate, forKey: cursorKey)
             }
         }
-    }
-
-    private static func makeRequest(for move: MoveSegment) -> InferredMoveRouteMatchRequest? {
-        guard RoadRouteMatchingPolicy.shouldMatch(move.transportMode),
-              !move.hasManualRouteCoordinates,
-              !move.usesImportedRoute,
-              move.allowsRouteMatching
-        else {
-            return nil
-        }
-
-        let fallback = MoveRouteGeometry.rawCoordinates(for: move)
-        guard fallback.count > 1 else { return nil }
-
-        let cacheSignature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
-        guard move.cachedRouteCoordinates(for: cacheSignature) == nil else { return nil }
-
-        return InferredMoveRouteMatchRequest(
-            moveID: move.id,
-            cacheSignature: cacheSignature,
-            transportMode: move.transportMode,
-            fallback: fallback.map(RouteCoordinateStoragePoint.init),
-            trackGapDistance: move.trackGapDistance
-        )
     }
 
     private static func rawCoordinates(for move: MoveSegment) -> [CLLocationCoordinate2D]? {
@@ -1270,7 +1273,7 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
         if promoteCachedRouteIfNeeded(for: move) {
             return
         }
-        guard let request = makeRequest(for: move) else { return }
+        guard let request = InferredMoveRouteMatchRequest(move) else { return }
         enqueue(request)
     }
 
@@ -1325,29 +1328,6 @@ final class AutomaticInferredMoveRouteMatchingScheduler: InferredMoveRouteMatchi
         }
 
         start(queuedRequests.removeFirst())
-    }
-
-    private func makeRequest(for move: MoveSegment) -> InferredMoveRouteMatchRequest? {
-        guard RoadRouteMatchingPolicy.shouldMatch(move.transportMode),
-              !move.hasManualRouteCoordinates,
-              !move.usesImportedRoute,
-              move.allowsRouteMatching
-        else {
-            return nil
-        }
-
-        let fallback = MoveRouteGeometry.rawCoordinates(for: move)
-        guard fallback.count > 1 else { return nil }
-
-        let signature = MoveRouteGeometry.cacheSignature(for: move, fallback: fallback)
-        guard move.cachedRouteCoordinates(for: signature) == nil else { return nil }
-        return InferredMoveRouteMatchRequest(
-            moveID: move.id,
-            cacheSignature: signature,
-            transportMode: move.transportMode,
-            fallback: fallback.map(RouteCoordinateStoragePoint.init),
-            trackGapDistance: move.trackGapDistance
-        )
     }
 
     private func promoteCachedRouteIfNeeded(for move: MoveSegment) -> Bool {

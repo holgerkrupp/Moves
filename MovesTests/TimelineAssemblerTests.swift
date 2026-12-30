@@ -1343,6 +1343,42 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertFalse(move.allowsRouteMatching)
     }
 
+    /// The replay reads and writes in the background, so edits can be saved while it runs.
+    func testEditSavedDuringAReplayIsKept() async throws {
+        let container = try makeInMemoryContainer()
+        let repository = SwiftDataTimelineRepository(modelContainer: container)
+        let classifier = EditingMotionClassifier()
+        let assembler = DefaultTimelineAssembler(
+            repository: repository, motionClassifier: classifier,
+            placeNameResolver: StubPlaceNameResolver(), automaticallyFillsVisitGaps: { true }
+        )
+        let start = Date(timeIntervalSince1970: 1_710_072_000)
+        let dayKey = DayTimeline.makeDayKey(for: start)
+        assembler.ingestLocations(stride(from: 0.0, through: 900, by: 10).map { seconds in
+            makeLocation(latitude: 52.5 + seconds * 20 / 111_195, longitude: 13.4, speed: 20,
+                         timestamp: start.addingTimeInterval(seconds))
+        }, source: .routeTracking)
+        let created = try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
+        XCTAssertEqual(created, 1)
+
+        let end = start.addingTimeInterval(900)
+        let before = try repository.savedEdits(from: start, to: end)
+        classifier.edit = {
+            let context = ModelContext(container)
+            let move = try XCTUnwrap(context.fetch(FetchDescriptor<MoveSegment>()).first)
+            move.transportMode = .cycling
+            move.transportModeProvenance = .manual
+            try context.save()
+        }
+        _ = try await assembler.reconstructDay(onDayWithKey: dayKey, replacingExisting: true)
+
+        let moves = try ModelContext(container).fetch(FetchDescriptor<MoveSegment>())
+        XCTAssertNil(classifier.edit, "The edit was made during the replay")
+        XCTAssertEqual(moves.map(\.transportMode), [.cycling])
+        XCTAssertEqual(moves.map(\.transportModeProvenance), [.manual])
+        XCTAssertNotEqual(try repository.savedEdits(from: start, to: end), before)
+    }
+
     func testAutomaticJourneyReplayEndsTheDriveAtItsTrailingFix() async throws {
         let context = ModelContext(try makeInMemoryContainer())
         let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
@@ -5332,6 +5368,19 @@ private final class PausedRouteReplayClassifier: MotionClassifier {
     }
 
     func classifyTransport(start: Date, end: Date, locations: [CLLocation]) async -> TransportMode { .automotive }
+    func stepCount(start: Date, end: Date) async -> Int? { nil }
+}
+
+@MainActor
+private final class EditingMotionClassifier: MotionClassifier {
+    var edit: (() throws -> Void)?
+
+    func activityIntervals(from start: Date, to end: Date) async -> [MotionActivityInterval] {
+        try? edit?()
+        edit = nil
+        return []
+    }
+    func classifyTransport(start: Date, end: Date, locations: [CLLocation]) async -> TransportMode { .walking }
     func stepCount(start: Date, end: Date) async -> Int? { nil }
 }
 

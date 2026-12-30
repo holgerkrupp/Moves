@@ -55,7 +55,7 @@ struct MotionEvidence: Sendable {
 }
 
 /// Records what Core Motion just reported and returns everything known.
-typealias MotionEvidenceArchive = @MainActor ([MotionActivityInterval], _ start: Date, _ end: Date) throws -> MotionEvidence
+typealias MotionEvidenceArchive = @MainActor ([MotionActivityInterval], _ start: Date, _ end: Date) async throws -> MotionEvidence
 
 /// A CarPlay / car audio connection noticed during a location fix. It is kept in
 /// the motion evidence archive under its own key, so Core Motion queries cannot
@@ -893,18 +893,30 @@ final class LocationSampleReconciliation {
         allowsRouteCorroboration: Bool = true,
         motionArchive: MotionEvidenceArchive? = nil
     ) async -> [ReconstructedJourneyWindow] {
-        let snapshots = samples.map(TimelineSampleSnapshot.init)
+        await reconstruct(
+            snapshots: samples.map(TimelineSampleSnapshot.init), visits: visits.map(TimelinePlaceSnapshot.init),
+            motionClassifier: motionClassifier, allowsMotorizedRetry: allowsMotorizedRetry,
+            allowsRouteCorroboration: allowsRouteCorroboration, motionArchive: motionArchive
+        )
+    }
+
+    func reconstruct(
+        snapshots: [TimelineSampleSnapshot], visits: [TimelinePlaceSnapshot], motionClassifier: MotionClassifier,
+        allowsMotorizedRetry: Bool = false,
+        allowsRouteCorroboration: Bool = true,
+        motionArchive: MotionEvidenceArchive? = nil
+    ) async -> [ReconstructedJourneyWindow] {
         guard let first = snapshots.min(by: { $0.timestamp < $1.timestamp }),
               let last = snapshots.max(by: { $0.timestamp < $1.timestamp }) else { return [] }
         let history = await motionClassifier.activityIntervals(from: first.timestamp, to: last.timestamp)
         var archived: MotionEvidence?
         do {
-            archived = try motionArchive?(history, first.timestamp, last.timestamp)
+            archived = try await motionArchive?(history, first.timestamp, last.timestamp)
         } catch {
             print("Motion evidence unavailable: \(error.localizedDescription)")
         }
         let evidenceByDevice = archived
-        let visitSnapshots = visits.filter { $0.provenance == .moves }.map(TimelinePlaceSnapshot.init)
+        let visitSnapshots = visits.filter { ($0.provenanceRawValue ?? VisitPlaceProvenance.moves.rawValue) == VisitPlaceProvenance.moves.rawValue }
         let windows = await Task.detached(priority: .utility) {
             JourneyEvidenceSegmentation.windows(samples: snapshots, visits: visitSnapshots, motion: history,
                                                 evidence: evidenceByDevice)

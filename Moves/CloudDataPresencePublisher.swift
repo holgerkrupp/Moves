@@ -61,13 +61,16 @@ final class MovesCloudDataPresencePublisher: ObservableObject {
     }
 
     private func publishCurrentCounts() async {
-        let context = ModelContext(modelContainer)
+        let container = modelContainer
 
         do {
-            MovesStartupInstrumentation.event("cloudPresenceCountFetch")
-            let placeCount = try context.fetchCount(FetchDescriptor<VisitPlace>())
-            MovesStartupInstrumentation.event("cloudPresenceCountFetch")
-            let moveCount = try context.fetchCount(FetchDescriptor<MoveSegment>())
+            let (placeCount, moveCount) = try await inBackground(priority: .utility) {
+                let context = ModelContext(container)
+                MovesStartupInstrumentation.event("cloudPresenceCountFetch")
+                let placeCount = try context.fetchCount(FetchDescriptor<VisitPlace>())
+                MovesStartupInstrumentation.event("cloudPresenceCountFetch")
+                return (placeCount, try context.fetchCount(FetchDescriptor<MoveSegment>()))
+            }
             let updatedAt = Date()
             let summary = CloudDataPresenceStore.publish(
                 recordCountsByKey: [

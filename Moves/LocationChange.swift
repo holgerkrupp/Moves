@@ -483,9 +483,9 @@ final class DefaultTimelineAssembler: TimelineAssembler {
             }
 
             let dayKey = DayTimeline.makeDayKey(for: visitPlace.arrivalDate)
-            let dayEvidence = try repository.journeyEvidence(onDayWithKey: dayKey)
-            if dayEvidence.samples.count >= 2 {
-                _ = try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
+            // Keep the visit even if iOS suspends Moves during the replay.
+            try repository.saveIfNeeded()
+            if try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false, minimumFixes: 2) != nil {
                 // Zero changes also means idempotent or protected history;
                 // never create a broad legacy gap over segmented evidence.
                 return
@@ -512,10 +512,8 @@ final class DefaultTimelineAssembler: TimelineAssembler {
 
     func fillVisitGaps(onDayWithKey dayKey: String) async -> Int {
         do {
-            try flushPendingLiveSamples()
-            let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
-            if evidence.samples.count >= 2 {
-                return try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false)
+            if let changed = try await reconstructDay(onDayWithKey: dayKey, replacingExisting: false, minimumFixes: 2) {
+                return changed
             }
             let places = try repository.placesForGapFilling(onDayWithKey: dayKey)
             var filled = 0
@@ -532,6 +530,13 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     }
 
     func reconstructDay(onDayWithKey dayKey: String, replacingExisting: Bool) async throws -> Int {
+        try await reconstructDay(onDayWithKey: dayKey, replacingExisting: replacingExisting, minimumFixes: 0) ?? 0
+    }
+
+    /// Returns `nil` when the day has fewer fixes than `minimumFixes`.
+    private func reconstructDay(
+        onDayWithKey dayKey: String, replacingExisting: Bool, minimumFixes: Int
+    ) async throws -> Int? {
         // A capture or manual rebuild may arrive while Core Motion is suspended
         // in another replay. Take the next snapshot only after that replay saves.
         if isReconstructing {
@@ -546,26 +551,42 @@ final class DefaultTimelineAssembler: TimelineAssembler {
                 reconstructionWaiters.removeFirst().resume()
             }
         }
+        do {
+            return try await replayDay(dayKey, replacingExisting: replacingExisting, minimumFixes: minimumFixes)
+        } catch JourneyReconstructionError.staleEvidence {
+            // An edit or a visit was saved meanwhile. Start again from it.
+            return try await replayDay(dayKey, replacingExisting: replacingExisting, minimumFixes: minimumFixes)
+        }
+    }
+
+    /// Reads and writes the day in the background: a day can hold thousands of fixes.
+    private func replayDay(_ dayKey: String, replacingExisting: Bool, minimumFixes: Int) async throws -> Int? {
         try Task.checkCancellation()
         try flushPendingLiveSamples()
-        let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
+        let (samples, visits) = try await repository.inBackground { repository in
+            let evidence = try repository.journeyEvidence(onDayWithKey: dayKey)
+            return (evidence.samples.map(TimelineSampleSnapshot.init), evidence.visits.map(TimelinePlaceSnapshot.init))
+        }
+        guard samples.count >= minimumFixes else { return nil }
         let windows = await sampleReconciliation.reconstruct(
-            samples: evidence.samples, visits: evidence.visits, motionClassifier: motionClassifier,
+            snapshots: samples, visits: visits, motionClassifier: motionClassifier,
             allowsMotorizedRetry: replacingExisting,
-            motionArchive: { [repository] in try repository.motionEvidence(recording: $0, from: $1, to: $2) }
+            motionArchive: { [repository] observed, start, end in
+                try await repository.inBackground { try $0.motionEvidence(recording: observed, from: start, to: end) }
+            }
         )
         try Task.checkCancellation()
         reconstructionHasProvisionalModes = windows.contains { $0.kind == .movement && $0.confidence == .weak }
-        let sources = Dictionary(grouping: evidence.samples, by: \.sourceRawValue)
+        let sources = Dictionary(grouping: samples, by: \.sourceRawValue)
             .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
-        let coarse = evidence.samples.filter { $0.horizontalAccuracy > 250 }.count
-        let unavailable = evidence.samples.filter { $0.horizontalAccuracy < 0 }.count
+        let coarse = samples.filter { $0.horizontalAccuracy > 250 }.count
+        let unavailable = samples.filter { $0.horizontalAccuracy < 0 }.count
         let kinds = Dictionary(grouping: windows, by: { String(describing: $0.kind) })
             .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
         let modes = Dictionary(grouping: windows, by: { $0.transportMode.rawValue })
             .map { "\($0.key):\($0.value.count)" }.sorted().joined(separator: ",")
         let weak = windows.filter { $0.confidence == .weak }.count
-        reconstructionDiagnostics = "Journey reconstruction v2: fixes=\(evidence.samples.count), sources=[\(sources)], coarse=\(coarse), unavailable=\(unavailable), windows=[\(kinds)], modes=[\(modes)], weak=\(weak)"
+        reconstructionDiagnostics = "Journey reconstruction v2: fixes=\(samples.count), sources=[\(sources)], coarse=\(coarse), unavailable=\(unavailable), windows=[\(kinds)], modes=[\(modes)], weak=\(weak)"
         let decisions = windows.compactMap(\.evidence)
         if !decisions.isEmpty {
             // Aggregates only: no coordinates or place names.
@@ -575,17 +596,20 @@ final class DefaultTimelineAssembler: TimelineAssembler {
             let excluded = decisions.reduce(0) { $0 + $1.excludedSpeedCount }
             reconstructionDiagnostics += ", evidence=[\(decisionSources)], motionCoverage=\(Int(coverage * 100))%, excludedSpeeds=\(excluded)"
         }
-        let changed = try repository.reconcileJourney(
-            windows: windows, onDayWithKey: dayKey, replacingExisting: replacingExisting
-        )
-        guard !changed.isEmpty else { return 0 }
-        for move in changed { routeMatchingScheduler?.scheduleRouteMatching(for: move) }
+        let (changedCount, requests) = try await repository.inBackground { repository in
+            let changed = try repository.reconcileJourney(
+                windows: windows, onDayWithKey: dayKey, replacingExisting: replacingExisting
+            )
+            return (changed.count, changed.compactMap { InferredMoveRouteMatchRequest($0) })
+        }
+        guard changedCount > 0 else { return 0 }
+        for request in requests { routeMatchingScheduler?.scheduleRouteMatching(for: request) }
         // The repository publishes one scoped invalidation after the atomic
         // save, including stationary-only refinements.
         #if DEBUG
-        print("\(reconstructionDiagnostics), changed=\(changed.count)")
+        print("\(reconstructionDiagnostics), changed=\(changedCount)")
         #endif
-        return changed.count
+        return changedCount
     }
 
     private func publishReconstructionChanges(dayKeys: Set<String>) {
@@ -830,7 +854,7 @@ final class DefaultTimelineAssembler: TimelineAssembler {
         let observed = await motionClassifier.activityIntervals(from: start, to: end)
         guard !observed.isEmpty else { return }
         do {
-            _ = try repository.motionEvidence(recording: observed, from: start, to: end)
+            _ = try await repository.inBackground { try $0.motionEvidence(recording: observed, from: start, to: end) }
             try await saveMotionOnlyWalks(from: observed, in: DateInterval(start: start, end: end))
         } catch {
             print("Motion evidence not kept: \(error.localizedDescription)")
@@ -838,10 +862,12 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     }
 
     private func saveMotionOnlyWalks(from motion: [MotionActivityInterval], in interval: DateInterval) async throws {
-        let settled = MotionOnlyWalks.settled(
-            MotionOnlyWalks.candidates(from: motion, excluding: try repository.moveIntervals(in: interval)),
-            after: MotionOnlyWalks.savedThrough, now: interval.end
-        )
+        let settled = try await repository.inBackground { repository in
+            MotionOnlyWalks.settled(
+                MotionOnlyWalks.candidates(from: motion, excluding: try repository.moveIntervals(in: interval)),
+                after: MotionOnlyWalks.savedThrough, now: interval.end
+            )
+        }
         var episodes: [MotionOnlyEpisode] = []
         for var episode in settled.episodes {
             if episode.mode == .walking || episode.mode == .running {
@@ -850,7 +876,8 @@ final class DefaultTimelineAssembler: TimelineAssembler {
             }
             if MotionOnlyWalks.isWorthShowing(episode) { episodes.append(episode) }
         }
-        try repository.updateMotionOnlyWalks(in: interval, adding: episodes)
+        let worthShowing = episodes
+        try await repository.inBackground { try $0.updateMotionOnlyWalks(in: interval, adding: worthShowing) }
         MotionOnlyWalks.savedThrough = settled.through
     }
 

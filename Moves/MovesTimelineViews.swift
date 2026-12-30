@@ -502,7 +502,7 @@ struct DayTimelinePageContent: View {
         }
         .task(id: "time-zones|\(presentationRefreshKey)|\(isActive ? 1 : 0)|\(isLoadingPresentation ? 1 : 0)") {
             guard isActive, !isLoadingPresentation, !captureManager.isDemoMode else { return }
-            if await PlaceTimeZoneBackfill.fill(around: dayTimeline.dayStart, in: modelContext) {
+            if await PlaceTimeZoneBackfill.fill(around: dayTimeline.dayStart, in: modelContext.container) {
                 // Zones move day boundaries, so neighboring days reload too.
                 TimelineMutationNotifier.didChange(dayKey: nil)
             }

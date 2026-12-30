@@ -888,34 +888,36 @@ actor PlaceTimeZoneLookup {
     }
 }
 
-@MainActor
 enum PlaceTimeZoneBackfill {
     /// Fills the zone of places around one day that do not have one yet.
     /// Returns true when something was stored.
     static func fill(
         around dayStart: Date,
-        in context: ModelContext,
+        in container: ModelContainer,
         lookup: PlaceTimeZoneLookup = .shared,
         limit: Int = 40
     ) async -> Bool {
         let lower = dayStart.addingTimeInterval(-2 * 24 * 60 * 60)
         let upper = dayStart.addingTimeInterval(3 * 24 * 60 * 60)
-        var nearby = FetchDescriptor<VisitPlace>(
-            predicate: #Predicate {
-                $0.timeZoneIdentifier == nil && $0.arrivalDate >= lower && $0.arrivalDate < upper
-            },
-            sortBy: [SortDescriptor(\.arrivalDate)]
-        )
-        nearby.fetchLimit = limit
-        // The place carried into a quiet day can be much older.
-        var carried = FetchDescriptor<VisitPlace>(
-            predicate: #Predicate { $0.arrivalDate < lower },
-            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
-        )
-        carried.fetchLimit = 1
-        let candidates = ((try? context.fetch(carried)) ?? []).filter { $0.timeZoneIdentifier == nil }
-            + ((try? context.fetch(nearby)) ?? [])
-        let pending = candidates.map { (id: $0.id, coordinate: $0.coordinate) }
+        let pending = await inBackground(priority: .utility) {
+            let context = ModelContext(container)
+            var nearby = FetchDescriptor<VisitPlace>(
+                predicate: #Predicate {
+                    $0.timeZoneIdentifier == nil && $0.arrivalDate >= lower && $0.arrivalDate < upper
+                },
+                sortBy: [SortDescriptor(\.arrivalDate)]
+            )
+            nearby.fetchLimit = limit
+            // The place carried into a quiet day can be much older.
+            var carried = FetchDescriptor<VisitPlace>(
+                predicate: #Predicate { $0.arrivalDate < lower },
+                sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+            )
+            carried.fetchLimit = 1
+            let candidates = ((try? context.fetch(carried)) ?? []).filter { $0.timeZoneIdentifier == nil }
+                + ((try? context.fetch(nearby)) ?? [])
+            return candidates.map { (id: $0.id, coordinate: $0.coordinate) }
+        }
 
         var resolved: [UUID: String] = [:]
         for item in pending {
@@ -924,20 +926,18 @@ enum PlaceTimeZoneBackfill {
                 resolved[item.id] = info.timeZoneIdentifier
             }
         }
-        var changed = false
-        for (id, identifier) in resolved {
-            var descriptor = FetchDescriptor<VisitPlace>(predicate: #Predicate { $0.id == id })
-            descriptor.fetchLimit = 1
-            guard let place = try? context.fetch(descriptor).first, place.timeZoneIdentifier == nil else { continue }
-            place.timeZoneIdentifier = identifier
-            changed = true
-        }
-        guard changed else { return false }
-        do {
-            try context.save()
-            return true
-        } catch {
-            return false
+        guard !resolved.isEmpty else { return false }
+        let identifiers = resolved
+        return await inBackground(priority: .utility) {
+            let context = ModelContext(container)
+            var changed = false
+            for (id, identifier) in identifiers {
+                guard let place = context.existingPlace(id: id), place.timeZoneIdentifier == nil else { continue }
+                place.timeZoneIdentifier = identifier
+                changed = true
+            }
+            guard changed else { return false }
+            return (try? context.save()) != nil
         }
     }
 }
@@ -2465,6 +2465,11 @@ protocol TimelineRepository {
     ) throws -> MoveSegment
     func setAutomaticLabel(_ label: String, for placeID: UUID) throws
     func saveIfNeeded() throws
+    /// Runs work that reads whole days away from the main thread, with its own copies of the records.
+    @MainActor
+    func inBackground<Value: Sendable>(
+        _ work: @escaping @Sendable (SwiftDataTimelineRepository) throws -> Value
+    ) async throws -> Value
 }
 
 struct HistoricalDeduplicationReport {
@@ -2598,6 +2603,8 @@ enum TimelineDeduplicationSnapshotStore {
 final class SwiftDataTimelineRepository: TimelineRepository {
     private let modelContext: ModelContext
     private let deviceIdentifier: String
+    /// Edits and visits can be saved while a background repository works.
+    private var checksForConcurrentEdits = false
     private static let placeDedupeArrivalWindow: TimeInterval = 3 * 60
     private static let placeDedupeDepartureWindow: TimeInterval = 3 * 60
     private static let placeDedupeDistanceThreshold: CLLocationDistance = 90
@@ -2635,6 +2642,22 @@ final class SwiftDataTimelineRepository: TimelineRepository {
     ) {
         self.modelContext = modelContext
         self.deviceIdentifier = deviceIdentifier
+    }
+
+    @MainActor
+    func inBackground<Value: Sendable>(
+        _ work: @escaping @Sendable (SwiftDataTimelineRepository) throws -> Value
+    ) async throws -> Value {
+        // The other context only sees what is saved.
+        if modelContext.hasChanges { try modelContext.save() }
+        let container = modelContext.container, deviceIdentifier = deviceIdentifier
+        return try await Task.detached(priority: .utility) {
+            let context = ModelContext(container)
+            context.autosaveEnabled = false
+            let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: deviceIdentifier)
+            repository.checksForConcurrentEdits = true
+            return try work(repository)
+        }.value
     }
 
     private func belongsToCurrentDevice(_ recordDeviceIdentifier: String) -> Bool {
@@ -3460,6 +3483,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             .sorted { $0.startDate < $1.startDate }
         guard let lower = ordered.map(\.startDate).min(),
               let upper = ordered.map(\.endDate).max() else { return [] }
+        let editsBefore = checksForConcurrentEdits ? try savedEdits(from: lower, to: upper) : []
         // Inferred journey times can fall inside the original observations
         // attached to a window. Validate all of the evidence at its actual time.
         var firstSampleDate = lower
@@ -3867,6 +3891,10 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 if try absorbEstimatedStays(into: visit, definitions: definitions) { hasChanges = true }
             }
             if hasChanges {
+                // What the user or a visit changed meanwhile must not be overwritten.
+                if checksForConcurrentEdits, try savedEdits(from: lower, to: upper) != editsBefore {
+                    throw JourneyReconstructionError.staleEvidence
+                }
                 try modelContext.save()
                 let affectedDays = closedOriginDays.union(
                     [dayKey] + accepted.map { DayTimeline.makeDayKey(for: $0.startDate) }
@@ -3882,6 +3910,35 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             modelContext.rollback()
             throw error
         }
+    }
+
+    /// What reconstruction relies on in the trips and visits of a period, as other contexts saved it.
+    func savedEdits(from lower: Date, to upper: Date) throws -> Set<[String]> {
+        let context = ModelContext(modelContext.container)
+        let moves = try context.fetch(FetchDescriptor<MoveSegment>(
+            predicate: #Predicate { $0.startDate <= upper && $0.endDate >= lower }
+        ))
+        var places = try context.fetch(FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.arrivalDate >= lower && $0.arrivalDate <= upper }
+        ))
+        // The visit a first trip left can be older.
+        var earlier = FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.arrivalDate < lower },
+            sortBy: [SortDescriptor(\.arrivalDate, order: .reverse)]
+        )
+        earlier.fetchLimit = 8
+        places += try context.fetch(earlier)
+        return Set(moves.map { move in
+            ["\(move.id)", "\(move.startDate)", "\(move.endDate)", move.transportModeRawValue,
+             "\(move.transportModeProvenance)", "\(move.isExcludedFromConnectionStatistics)", move.comment ?? "",
+             "\(move.hasManualRouteCoordinates)", "\(move.importedRouteData != nil)",
+             "\(String(describing: move.startPlace?.id))", "\(String(describing: move.endPlace?.id))"]
+        } + places.map { place in
+            ["\(place.id)", "\(place.arrivalDate)", "\(String(describing: place.departureDate))",
+             "\(place.departureIsInferred == true)", "\(place.latitude),\(place.longitude)",
+             place.userLabel ?? "", place.comment ?? "", "\(String(describing: place.regularPlaceID))",
+             "\(place.hasAuthoritativeRegularPlaceAssignment)"]
+        })
     }
 
     /// Clear both sides while all participants are still registered models.
@@ -5344,36 +5401,38 @@ final class MultiDevicePresenceManager: ObservableObject {
         return "Moves found \(names) in this iCloud account. Should this device record location changes, or only manage and view the shared timeline?"
     }
 
-    func refreshPresence() {
+    func refreshPresence() async {
         MovesStartupInstrumentation.event("devicePresenceRefresh")
-        let context = ModelContext(modelContainer)
+        let container = modelContainer
         let currentIdentifier = DeviceIdentityStore.currentIdentifier
+        let currentName = DeviceIdentityStore.displayName
 
         do {
-            MovesStartupInstrumentation.event("devicePresenceFetch")
-            let profiles = try context.fetch(FetchDescriptor<MovesDeviceProfile>())
-            if let currentProfile = profiles.first(where: { $0.deviceIdentifier == currentIdentifier }) {
-                currentProfile.displayName = DeviceIdentityStore.displayName
-                currentProfile.lastSeenAt = .now
-            } else {
-                context.insert(MovesDeviceProfile(
-                    deviceIdentifier: currentIdentifier,
-                    displayName: DeviceIdentityStore.displayName
-                ))
-            }
-            MovesStartupInstrumentation.event("devicePresenceSave")
-            try context.save()
-
-            MovesStartupInstrumentation.event("devicePresenceFetch")
-            let refreshedProfiles = try context.fetch(FetchDescriptor<MovesDeviceProfile>())
-            otherDeviceNames = refreshedProfiles
-                .filter { $0.deviceIdentifier != currentIdentifier }
-                .map { profile in
-                    profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? "Another device"
-                        : profile.displayName
+            otherDeviceNames = try await inBackground(priority: .utility) {
+                let context = ModelContext(container)
+                MovesStartupInstrumentation.event("devicePresenceFetch")
+                let profiles = try context.fetch(FetchDescriptor<MovesDeviceProfile>())
+                if let currentProfile = profiles.first(where: { $0.deviceIdentifier == currentIdentifier }) {
+                    currentProfile.displayName = currentName
+                    currentProfile.lastSeenAt = .now
+                } else {
+                    context.insert(MovesDeviceProfile(
+                        deviceIdentifier: currentIdentifier,
+                        displayName: currentName
+                    ))
                 }
-                .sorted()
+                MovesStartupInstrumentation.event("devicePresenceSave")
+                try context.save()
+
+                return profiles
+                    .filter { $0.deviceIdentifier != currentIdentifier }
+                    .map { profile in
+                        profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? "Another device"
+                            : profile.displayName
+                    }
+                    .sorted()
+            }
 
             if UserDefaults.standard.object(
                 forKey: MovesLocationCaptureManager.BackgroundLocationListeningSettings.roleWasChosenKey

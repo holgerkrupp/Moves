@@ -78,6 +78,19 @@ Choose `ordinary` for 12 moves and 500 fixes today, `dense` for 120 moves
 and 5,000 fixes, or `very-dense` for 120 moves and 20,000 fixes. Quit Moves
 between launches to switch profiles. No iCloud store is opened for these fixtures.
 
+These three skip the work that follows a launch. Use `recorded` to measure that
+work: it holds 60 days of raw fixes (4,800 on each of the last two days) in a
+store on disk that later launches reuse. The first launch creates the store and
+its trips, so measure from the second launch on:
+
+```sh
+xcrun xctrace record --template 'Time Profiler' --device <simulator> --attach <pid> --time-limit 13s
+```
+
+Launch with `simctl launch --wait-for-debugger`, attach, then continue the process
+with `kill -CONT <pid>`. Compare main-thread CPU time over several alternating runs
+of both builds; single hang durations vary with the load of the Mac.
+
 Automated tests should use deterministic in-memory SwiftData fixtures with a
 small empty case, sparse multi-year case, dense day, and large case representing
 4,000+ day records and 10,000+ imported route records. Keep route payloads
