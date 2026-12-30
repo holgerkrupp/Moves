@@ -726,8 +726,9 @@ struct DayTimelinePageContent: View {
                     isActive: isActive,
                     selection: $mapSelection,
                     liveRouteSnapshot: liveRouteSnapshot,
-                    isTimelineScrollActive: timelineScrollState.isScrolling
+                    scrollState: timelineScrollState
                 )
+                .equatable()
             }
 
             importedDataReviewButton
@@ -760,8 +761,9 @@ struct DayTimelinePageContent: View {
                         isActive: isActive,
                         selection: $mapSelection,
                         liveRouteSnapshot: liveRouteSnapshot,
-                        isTimelineScrollActive: timelineScrollState.isScrolling
+                        scrollState: timelineScrollState
                     )
+                    .equatable()
                 }
 
                 importedDataReviewButton
@@ -797,8 +799,9 @@ struct DayTimelinePageContent: View {
                     usesHeroStyle: true,
                     topInset: topInset,
                     fullScreenMapState: $isShowingFullScreenMap,
-                    isTimelineScrollActive: timelineScrollState.isScrolling
+                    scrollState: timelineScrollState
                 )
+                .equatable()
             } else {
                 Color.clear.frame(height: 0)
             }
@@ -822,8 +825,9 @@ struct DayTimelinePageContent: View {
                     selection: $mapSelection,
                     liveRouteSnapshot: liveRouteSnapshot,
                     fillsAvailableSpace: true,
-                    isTimelineScrollActive: timelineScrollState.isScrolling
+                    scrollState: timelineScrollState
                 )
+                .equatable()
             } else {
                 Color.clear
             }
@@ -1371,7 +1375,7 @@ private struct TimelineMoveDetailByIDView: View {
 
 @Observable
 @MainActor
-private final class TimelineScrollOffsetState {
+final class TimelineScrollOffsetState {
     var offset: CGFloat = 0
     var isScrolling = false
 }
@@ -3552,8 +3556,12 @@ struct DayMapStrip: View {
     let usesHeroStyle: Bool
     /// How much of the map the toolbar and day header cover.
     let topInset: CGFloat
-    var isTimelineScrollActive = false
+    /// Read only when a preview image is about to be made. Reading it in `body` would
+    /// rebuild the live map and all its routes whenever scrolling starts or stops.
+    private let scrollState: TimelineScrollOffsetState?
     private let externalFullScreenMapState: Binding<Bool>?
+    /// Compared in `==`, so opening and closing the full screen map always updates this view.
+    private let externalIsFullScreen: Bool?
     static let collapsedMapHeight: CGFloat = 180
     private static let collapsedMapCornerRadius: CGFloat = 14
 
@@ -3601,7 +3609,7 @@ struct DayMapStrip: View {
         usesHeroStyle: Bool = false,
         topInset: CGFloat = 0,
         fullScreenMapState: Binding<Bool>? = nil,
-        isTimelineScrollActive: Bool = false
+        scrollState: TimelineScrollOffsetState? = nil
     ) {
         self.dayTimeline = dayTimeline
         self.isActive = isActive
@@ -3610,8 +3618,9 @@ struct DayMapStrip: View {
         self.fillsAvailableSpace = fillsAvailableSpace
         self.usesHeroStyle = usesHeroStyle
         self.topInset = topInset
-        self.isTimelineScrollActive = isTimelineScrollActive
+        self.scrollState = scrollState
         self.externalFullScreenMapState = fullScreenMapState
+        self.externalIsFullScreen = fullScreenMapState?.wrappedValue
         let initialPresentation: DayMapPresentationCache
         let rawMode = UserDefaults.standard.string(forKey: TrackingRouteDisplayMode.storageKey) == TrackingRouteDisplayMode.rawOSLocationFixes.rawValue
         if let cached = DayMapPresentationCacheStore.value(for: dayTimeline.dayKey, rawMode: rawMode) {
@@ -3635,7 +3644,7 @@ struct DayMapStrip: View {
             let size = proxy.size
             let snapshotKey = collapsedSnapshotRefreshKey(for: size)
             mapSurface(size: size, snapshotKey: snapshotKey)
-                .task(id: "\(snapshotKey)|\(isTimelineScrollActive)|\(isShowingFullScreenMap)") {
+                .task(id: "\(snapshotKey)|\(isShowingFullScreenMap)") {
                     await refreshCollapsedSnapshot(size: size, cacheKey: snapshotKey)
                 }
         }
@@ -3991,10 +4000,13 @@ struct DayMapStrip: View {
     }
 
     private func refreshCollapsedSnapshot(size: CGSize, cacheKey: String) async {
-        guard (!fillsAvailableSpace || usesHeroStyle), !isShowingFullScreenMap, !isTimelineScrollActive,
+        guard (!fillsAvailableSpace || usesHeroStyle), !isShowingFullScreenMap,
               !accessibilityPrefersLiveMap,
               liveRouteSnapshot == nil, size.width > 1, size.height > 1,
               hasFramedData else { return }
+        while scrollState?.isScrolling == true {
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+        }
         let dayKey = dayTimeline.dayKey
         let rawFixes = routeDisplayMode == .rawOSLocationFixes ? presentationCache.rawLocationFixes : []
         let state = MovesStartupInstrumentation.signposter.beginInterval("collapsedMapSnapshotGeneration")
@@ -4433,6 +4445,21 @@ struct DayMapStrip: View {
             return sortedPlaces
         }
         return Array(sortedPlaces.suffix(TimelinePresentationLimits.maxMapPlaceMarkers))
+    }
+}
+
+/// The page is re-evaluated when a finger starts to scroll. Without this, that rebuilt the
+/// live map with all its routes, and MapKit kept drawing for seconds. The selection binding
+/// and the map's own state still update it.
+extension DayMapStrip: @MainActor Equatable {
+    static func == (lhs: DayMapStrip, rhs: DayMapStrip) -> Bool {
+        lhs.dayTimeline === rhs.dayTimeline
+            && lhs.isActive == rhs.isActive
+            && lhs.liveRouteSnapshot?.revision == rhs.liveRouteSnapshot?.revision
+            && lhs.fillsAvailableSpace == rhs.fillsAvailableSpace
+            && lhs.usesHeroStyle == rhs.usesHeroStyle
+            && lhs.topInset == rhs.topInset
+            && lhs.externalIsFullScreen == rhs.externalIsFullScreen
     }
 }
 
