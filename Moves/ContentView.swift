@@ -781,6 +781,7 @@ struct ContentView: View {
     @State private var visitSearchSession = MovesVisitSearchSession()
     @State private var isShowingRouteTrackingSettings = false
     @State private var isShowingDatePicker = false
+    @State private var dayHeaderHeight: CGFloat = 56
     @State private var timelineColumnVisibility = NavigationSplitViewVisibility.all
     @State private var timelineMapSelection: TimelineMapSelection?
     @State private var pendingRouteImportURLs: [URL] = []
@@ -1174,43 +1175,18 @@ struct ContentView: View {
         ZStack {
             background
 
-            VStack(spacing: 12) {
-                if captureManager.isLocationTrackingAvailable {
-                    if let trackingPermissionPrompt {
-                        trackingPermissionBanner(trackingPermissionPrompt)
-                            .safeAreaPadding(.horizontal, 14)
-                    }
-
-                    if let bannerData = trackingStatusBannerData(
-                        for: captureManager,
-                        context: .timeline
-                    ) {
-                        TrackingStatusBanner(
-                            data: bannerData,
-                            buttonAction: {
-                                captureManager.disableTemporaryRouteTracking()
-                            }
-                        )
-                        .safeAreaPadding(.horizontal, 14)
-                    }
-
-                    if railwayQuestion == RailwayTrackSettings.Question.due.rawValue, !checksRailwayTracks {
-                        RailwayTrackQuestionCard()
-                            .safeAreaPadding(.horizontal, 14)
-                    }
-                }
-
-                if visibleTimelinePages.isEmpty {
+            if visibleTimelinePages.isEmpty {
+                VStack(spacing: 12) {
+                    timelineBanners
                     emptyState
                         .safeAreaPadding(.horizontal, 14)
-                } else {
-                    dayHeader
-                        .safeAreaPadding(.horizontal, 14)
-                        .padding(.top, 10)
-
-                    // Keep one pager hierarchy from the first frame. Today is supplied
-                    // by the fast launch query while the bounded navigation window is
-                    // still hydrating, so its page identity survives that hand-off.
+                }
+            } else {
+                // Keep one pager hierarchy from the first frame. Today is supplied
+                // by the fast launch query while the bounded navigation window is
+                // still hydrating, so its page identity survives that hand-off.
+                GeometryReader { proxy in
+                    let pagerTop = proxy.frame(in: .global).minY - proxy.safeAreaInsets.top
                     TabView(selection: pagerSelection) {
                         ForEach(visibleTimelinePages) { page in
                             let focusedPlaceID: UUID? = page.day.dayKey == selectedDayKey ? timelineWindow.focusedPlaceID : nil
@@ -1220,11 +1196,27 @@ struct ContentView: View {
                                 mapSelection: $timelineMapSelection,
                                 focusedPlaceID: focusedPlaceID
                             )
+                            // A paged tab view does not hand its safe area to its pages, and
+                            // centers them in it, so they would start below the screen's top.
+                            .safeAreaPadding(.top, proxy.safeAreaInsets.top + dayHeaderHeight)
+                            .visualEffect { page, pageProxy in
+                                page.offset(y: pagerTop - pageProxy.frame(in: .global).minY)
+                            }
                             .tag(page.day.dayKey)
                         }
                     }
                     .tabViewStyle(.page(indexDisplayMode: .never))
-                    .ignoresSafeArea(.container, edges: .bottom)
+                    // The days scroll underneath the toolbar and the day header.
+                    .ignoresSafeArea(.container, edges: .vertical)
+                }
+                .overlay(alignment: .top) {
+                    VStack(spacing: 12) {
+                        timelineBanners
+                        dayHeader
+                            .safeAreaPadding(.horizontal, 14)
+                    }
+                    .padding(.vertical, 6)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dayHeaderHeight = $0 }
                 }
             }
         }
@@ -1297,6 +1289,34 @@ struct ContentView: View {
                     isShowingStatistics = false
                 }
             )
+        }
+    }
+
+    @ViewBuilder
+    private var timelineBanners: some View {
+        if captureManager.isLocationTrackingAvailable {
+            if let trackingPermissionPrompt {
+                trackingPermissionBanner(trackingPermissionPrompt)
+                    .safeAreaPadding(.horizontal, 14)
+            }
+
+            if let bannerData = trackingStatusBannerData(
+                for: captureManager,
+                context: .timeline
+            ) {
+                TrackingStatusBanner(
+                    data: bannerData,
+                    buttonAction: {
+                        captureManager.disableTemporaryRouteTracking()
+                    }
+                )
+                .safeAreaPadding(.horizontal, 14)
+            }
+
+            if railwayQuestion == RailwayTrackSettings.Question.due.rawValue, !checksRailwayTracks {
+                RailwayTrackQuestionCard()
+                    .safeAreaPadding(.horizontal, 14)
+            }
         }
     }
 
@@ -1476,23 +1496,12 @@ struct ContentView: View {
     }
 
     private var dayHeader: some View {
-        HStack(spacing: 4) {
-            Button {
-                selectOlderDay()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 30, height: 30)
-                    .frostedCircle(enabled: canGoOlder)
-                    .frame(width: 44, height: 44)
-                    .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .hoverEffect(.highlight)
-            .disabled(!canGoOlder)
-            .accessibilityLabel("Previous Day")
+        GlassEffectContainer {
+            HStack(spacing: 4) {
+                dayStepButton("Previous Day", systemImage: "chevron.left", isEnabled: canGoOlder, action: selectOlderDay)
 
-            VStack(spacing: 2) {
+                Spacer(minLength: 0)
+
                 if let selectedDay {
                     let date = selectedDay.displayDate
                     let includesYear = !Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
@@ -1506,32 +1515,42 @@ struct ContentView: View {
                             Image(systemName: "calendar")
                         }
                         .font(.headline.bold())
+                        .padding(.horizontal, 16)
                         .frame(minHeight: 44)
-                        .contentShape(.rect)
+                        .contentShape(.capsule)
+                        .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .buttonStyle(.plain)
                     .hoverEffect(.highlight)
                     .accessibilityHint("Opens the date picker")
                 }
-            }
-            .frame(maxWidth: .infinity)
 
-            Button {
-                selectNewerDay()
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 30, height: 30)
-                    .frostedCircle(enabled: canGoNewer)
-                    .frame(width: 44, height: 44)
-                    .contentShape(.rect)
+                Spacer(minLength: 0)
+
+                dayStepButton("Next Day", systemImage: "chevron.right", isEnabled: canGoNewer, action: selectNewerDay)
             }
-            .buttonStyle(.plain)
-            .hoverEffect(.highlight)
-            .disabled(!canGoNewer)
-            .accessibilityLabel("Next Day")
         }
         .padding(.horizontal, 4)
+    }
+
+    private func dayStepButton(
+        _ title: LocalizedStringKey,
+        systemImage: String,
+        isEnabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isEnabled ? .primary : .tertiary)
+                .frame(width: 44, height: 44)
+                .contentShape(.circle)
+                .glassEffect(.regular.interactive(isEnabled), in: .circle)
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .disabled(!isEnabled)
+        .accessibilityLabel(title)
     }
 
     private var emptyState: some View {

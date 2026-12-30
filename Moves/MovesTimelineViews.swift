@@ -431,9 +431,9 @@ struct DayTimelinePageContent: View {
             #else
             GeometryReader { proxy in
                 if LandscapeLayoutSettings.isLandscapePhone(proxy.size) {
-                    landscapeContent
+                    landscapeContent(topInset: proxy.safeAreaInsets.top)
                 } else {
-                    portraitContent
+                    portraitContent(topInset: proxy.safeAreaInsets.top)
                 }
             }
             #endif
@@ -750,7 +750,7 @@ struct DayTimelinePageContent: View {
         }
     }
 
-    private var portraitContent: some View {
+    private func portraitContent(topInset: CGFloat) -> some View {
         ScrollView {
             VStack(spacing: 10) {
                 if !usesCompactMapHero,
@@ -782,7 +782,7 @@ struct DayTimelinePageContent: View {
         }
         .scrollPosition($scrollPosition, anchor: .top)
         .onScrollPhaseChange { _, phase in timelineScrollPhaseChanged(phase) }
-        .scrollEdgeEffectStyle(.soft, for: .top)
+        .fadesUnderTopBars(height: topInset)
         .scrollingHero(
             height: DayMapStrip.collapsedMapHeight,
             enabled: usesCompactMapHero && !defersAuxiliaryPresentationUntilRowsPublish
@@ -795,6 +795,7 @@ struct DayTimelinePageContent: View {
                     liveRouteSnapshot: liveRouteSnapshot,
                     fillsAvailableSpace: true,
                     usesHeroStyle: true,
+                    topInset: topInset,
                     fullScreenMapState: $isShowingFullScreenMap,
                     isTimelineScrollActive: timelineScrollState.isScrolling
                 )
@@ -812,7 +813,7 @@ struct DayTimelinePageContent: View {
         }
     }
 
-    private var landscapeContent: some View {
+    private func landscapeContent(topInset: CGFloat) -> some View {
         LandscapeSplitView {
             if !defersAuxiliaryPresentationUntilRowsPublish {
                 DayMapStrip(
@@ -852,7 +853,7 @@ struct DayTimelinePageContent: View {
             .scrollPosition($scrollPosition, anchor: .top)
             .onScrollPhaseChange { _, phase in timelineScrollPhaseChanged(phase) }
             .scrollIndicators(.hidden)
-            .scrollEdgeEffectStyle(.soft, for: .top)
+            .fadesUnderTopBars(height: topInset)
         }
         .safeAreaPadding(.horizontal, 14)
     }
@@ -1432,6 +1433,30 @@ enum TimelineMapRawFixPresentation {
                 }
                 .suffix(TimelinePresentationLimits.maxTimelineRawFixes)
         )
+    }
+}
+
+private extension View {
+    /// Rows stay visible behind the glass toolbar and day header, but faint enough
+    /// that the title and the clock, which have no glass, remain readable.
+    func fadesUnderTopBars(height: CGFloat) -> some View {
+        scrollEdgeEffectHidden(true, for: .top)
+        .mask {
+            VStack(spacing: 0) {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.2), location: 0),
+                        .init(color: .black.opacity(0.3), location: 0.6),
+                        .init(color: .black, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: height)
+                Color.black
+            }
+            .ignoresSafeArea()
+        }
     }
 }
 
@@ -3525,6 +3550,8 @@ struct DayMapStrip: View {
     let liveRouteSnapshot: LiveRouteTrackingSnapshot?
     let fillsAvailableSpace: Bool
     let usesHeroStyle: Bool
+    /// How much of the map the toolbar and day header cover.
+    let topInset: CGFloat
     var isTimelineScrollActive = false
     private let externalFullScreenMapState: Binding<Bool>?
     static let collapsedMapHeight: CGFloat = 180
@@ -3572,6 +3599,7 @@ struct DayMapStrip: View {
         liveRouteSnapshot: LiveRouteTrackingSnapshot? = nil,
         fillsAvailableSpace: Bool = false,
         usesHeroStyle: Bool = false,
+        topInset: CGFloat = 0,
         fullScreenMapState: Binding<Bool>? = nil,
         isTimelineScrollActive: Bool = false
     ) {
@@ -3581,6 +3609,7 @@ struct DayMapStrip: View {
         self.liveRouteSnapshot = liveRouteSnapshot
         self.fillsAvailableSpace = fillsAvailableSpace
         self.usesHeroStyle = usesHeroStyle
+        self.topInset = topInset
         self.isTimelineScrollActive = isTimelineScrollActive
         self.externalFullScreenMapState = fullScreenMapState
         let initialPresentation: DayMapPresentationCache
@@ -3748,6 +3777,7 @@ struct DayMapStrip: View {
             mapContent
         }
         .mapStyle(.standard(elevation: .flat, emphasis: .muted))
+        .safeAreaPadding(.top, topInset)
         .onAppear { MovesStartupInstrumentation.event("mapKitMounted") }
         .onMapCameraChange(frequency: .onEnd) { context in
             if camera.positionedByUser {
