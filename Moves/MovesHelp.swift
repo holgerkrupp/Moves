@@ -164,7 +164,7 @@ enum MovesHelpTopic: String, CaseIterable, Identifiable, Hashable {
                     "Open Settings → Regular Places to review, add, edit, or remove saved places.",
                     "You can also create or edit a Regular Place from a visit’s place details where that action is available.",
                     "The radius controls how close a visit must be to match. Nearby or overlapping saved areas can make a match ambiguous; review the visit label after changing definitions.",
-                    "Moves checks saved areas locally before looking up an address. Supported inferred stays can acquire or refresh a Regular Place name when repaired; broad or ambiguous observations may remain unnamed. Your manual visit labels and deliberate assignments are preserved.",
+                    "Moves checks saved areas locally before looking up an address. Supported inferred stays can acquire or refresh a Regular Place name when repaired; broad or ambiguous observations may remain unnamed. Other stays that Moves worked out from recorded positions get the address Apple Maps returns for their coordinates, as visits do; without one they show their coordinates. Your manual visit labels and deliberate assignments are preserved.",
                     "On iPhone and iPad, Repair Timeline → Reconstruct from Recorded Fixes can recheck inferred stays for the selected day. A Regular Place name on a movement endpoint or latest observation describes that location; it does not create a visit."
                 ]),
                 .init("Places nearby", paragraphs: [

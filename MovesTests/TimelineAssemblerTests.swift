@@ -1379,6 +1379,46 @@ final class TimelineAssemblerTests: XCTestCase {
         XCTAssertNotEqual(try repository.savedEdits(from: start, to: end), before)
     }
 
+    func testInferredStaysGetAnAddressAndLosePlaceholderNames() async throws {
+        let container = try makeInMemoryContainer()
+        let context = ModelContext(container)
+        let day = DayTimeline(dayStart: Date(timeIntervalSince1970: 1_710_072_000))
+        context.insert(day)
+        context.insert(KnownLocation(name: "Home", latitude: 52.6, longitude: 13.4, radiusMeters: 100))
+        func addStay(latitude: Double, accuracy: Double = 20, autoLabel: String?, userLabel: String? = nil) -> UUID {
+            let stay = VisitPlace(arrivalDate: day.dayStart.addingTimeInterval(3_600),
+                                  departureDate: day.dayStart.addingTimeInterval(4_000),
+                                  latitude: latitude, longitude: 13.4, horizontalAccuracy: accuracy,
+                                  userLabel: userLabel, autoLabel: autoLabel)
+            stay.provenance = .inferredLocationSamples
+            stay.dayTimeline = day
+            context.insert(stay)
+            return stay.id
+        }
+        let old = addStay(latitude: 52.5, autoLabel: "Inferred stop")
+        let new = addStay(latitude: 52.51, autoLabel: nil)
+        let broad = addStay(latitude: 52.52, accuracy: 600, autoLabel: "Possible stay")
+        let nearHome = addStay(latitude: 52.6, autoLabel: nil)
+        let labelled = addStay(latitude: 52.53, autoLabel: nil, userLabel: "Lunch")
+        try context.save()
+
+        let assembler = DefaultTimelineAssembler(
+            repository: SwiftDataTimelineRepository(modelContainer: container),
+            motionClassifier: StubMotionClassifier(), placeNameResolver: LatitudePlaceNameResolver(),
+            automaticallyFillsVisitGaps: { true }
+        )
+        _ = try await assembler.reconstructDay(onDayWithKey: day.dayKey, replacingExisting: false)
+        await assembler.stayNamingTask?.value
+
+        let names = Dictionary(uniqueKeysWithValues: try ModelContext(container)
+            .fetch(FetchDescriptor<VisitPlace>()).map { ($0.id, $0.autoLabel) })
+        XCTAssertEqual(names[old], "Street 52.50")
+        XCTAssertEqual(names[new], "Street 52.51")
+        XCTAssertEqual(names[broad], .some(nil), "A broad area has no address")
+        XCTAssertEqual(names[nearHome], .some(nil), "Regular Places are not looked up")
+        XCTAssertEqual(names[labelled], .some(nil), "Labelled stays are not looked up")
+    }
+
     func testAutomaticJourneyReplayEndsTheDriveAtItsTrailingFix() async throws {
         let context = ModelContext(try makeInMemoryContainer())
         let repository = SwiftDataTimelineRepository(modelContext: context, deviceIdentifier: "fixture-phone")
@@ -4505,7 +4545,7 @@ final class TimelineAssemblerTests: XCTestCase {
         let place = try XCTUnwrap(places.first)
         let originalPlaceID = place.id
         XCTAssertEqual(place.provenance, .inferredLocationSamples)
-        XCTAssertEqual(place.autoLabel, "Possible stay")
+        XCTAssertNil(place.autoLabel, "Moves has no name for this place")
         XCTAssertGreaterThanOrEqual(place.horizontalAccuracy, 400, "A possible stay must cover the observed area instead of claiming a precise venue")
         XCTAssertEqual(place.arrivalDate, fixture.window.startDate)
         XCTAssertEqual(place.departureDate, fixture.window.endDate)
@@ -4658,7 +4698,7 @@ final class TimelineAssemblerTests: XCTestCase {
             departureDate: try XCTUnwrap(original.departureDate)))
         XCTAssertEqual(confirmed.id, original.id)
         XCTAssertEqual(confirmed.regularPlaceID, home.id)
-        XCTAssertNil(confirmed.autoLabel, "A real visit must drop the Possible stay placeholder")
+        XCTAssertNil(confirmed.autoLabel)
         XCTAssertEqual(try fixture.context.fetchCount(FetchDescriptor<VisitPlace>()), 1)
         XCTAssertEqual(fixture.samples.map(TimelineSampleSnapshot.init), snapshots)
     }
@@ -4760,7 +4800,7 @@ final class TimelineAssemblerTests: XCTestCase {
         _ = try fixture.repository.reconcileJourney(windows: [window], onDayWithKey: fixture.day.dayKey, replacingExisting: true)
         let stay = try XCTUnwrap(fixture.context.fetch(FetchDescriptor<VisitPlace>()).first)
         XCTAssertNil(stay.regularPlaceID)
-        XCTAssertEqual(stay.autoLabel, "Possible stay")
+        XCTAssertNil(stay.autoLabel)
     }
 
     func testLateCLVisitUpgradesInferredStationaryStopWithoutDuplication() throws {
@@ -5405,6 +5445,12 @@ private final class RecordingInferredMoveRouteMatchingScheduler: InferredMoveRou
     }
 
     func schedulePendingRouteMatches(limit: Int) {}
+}
+
+private struct LatitudePlaceNameResolver: PlaceNameResolver {
+    func resolveName(for coordinate: CLLocationCoordinate2D) async -> String? {
+        String(format: "Street %.2f", coordinate.latitude)
+    }
 }
 
 private struct StubPlaceNameResolver: PlaceNameResolver {

@@ -206,15 +206,16 @@ extension StaticAirportDatabase {
 /// The title of a stay that neither the user nor a saved place has named: an
 /// automatic name, else the airport it is on, else the coordinates.
 enum UnnamedStayTitle {
+    /// Older versions stored these as the name of a stay they had worked out.
+    static let legacyPlaceholders: Set<String> = ["Inferred stop", "Possible stay"]
+
     static func text(
         autoLabel: String?,
         latitude: Double,
         longitude: Double,
         database: @autoclosure () -> StaticAirportDatabase = BundledAirportDatabase.make()
     ) -> String {
-        let label = autoLabel.flatMap { $0.isEmpty ? nil : $0 }
-        // The reconstruction's placeholders are not names.
-        if let label, label != "Inferred stop", label != "Possible stay" { return label }
+        if let autoLabel, !autoLabel.isEmpty, !legacyPlaceholders.contains(autoLabel) { return autoLabel }
         let here = FlightCoordinate(latitude: latitude, longitude: longitude)
         // The latitude check keeps this cheap enough for every row and export line.
         let airport = database().records.lazy
@@ -222,7 +223,7 @@ enum UnnamedStayTitle {
             .map { (name: $0.name, distance: $0.coordinate.distance(to: here)) }
             .filter { $0.distance <= StayPointOfInterestQuery.airportRadius }
             .min { $0.distance < $1.distance }
-        return airport?.name ?? label ?? String(format: "%.5f, %.5f", latitude, longitude)
+        return airport?.name ?? String(format: "%.5f, %.5f", latitude, longitude)
     }
 }
 

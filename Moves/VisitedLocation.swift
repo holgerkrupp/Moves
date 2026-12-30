@@ -140,8 +140,9 @@ struct StayPointOfInterestQuery: Hashable, Sendable {
 
     /// Nil for short stays, named visits and anything at a Regular Place, so
     /// those coordinates are never sent to Apple Maps.
-    init?(place: TimelinePlaceSnapshot, regularPlaces: [RegularPlaceDefinitionDTO], now: Date = .now) {
-        guard (place.departureDate ?? now).timeIntervalSince(place.arrivalDate) >= Self.minimumStay,
+    init?(place: TimelinePlaceSnapshot, regularPlaces: [RegularPlaceDefinitionDTO],
+          minimumStay: TimeInterval = Self.minimumStay, now: Date = .now) {
+        guard (place.departureDate ?? now).timeIntervalSince(place.arrivalDate) >= minimumStay,
               (place.userLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               place.regularPlaceID == nil,
               (place.regularPlaceName ?? "").isEmpty,
@@ -2990,6 +2991,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             ?? inferredVisit(containing: arrival, coordinate: visit.coordinate)
         if let existing {
             if existing.provenance == .inferredLocationSamples {
+                Self.dropAutomaticName(of: existing, movingTo: visit.coordinate)
                 existing.arrivalDate = arrival
                 existing.latitude = visit.coordinate.latitude
                 existing.longitude = visit.coordinate.longitude
@@ -2997,7 +2999,6 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 existing.departureDate = departure
                 existing.departureIsInferred = nil
                 existing.provenance = .moves
-                if existing.autoLabel == "Inferred stop" || existing.autoLabel == "Possible stay" { existing.autoLabel = nil }
             }
             // An arrival-only redelivery keeps whatever departure is already known.
             if let departure {
@@ -3099,10 +3100,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
             guard isEstimate || (stop.departureDate == nil && sameArrival),
                   Self.observedStay(visit, covers: stop.arrivalDate, to: end, at: stop.coordinate),
                   isRebuildableStop(stop) else { continue }
-            if visit.autoLabel?.isEmpty ?? true, stop.autoLabel != "Inferred stop",
-               stop.autoLabel != "Possible stay" {
-                visit.autoLabel = stop.autoLabel
-            }
+            if visit.autoLabel?.isEmpty ?? true { visit.autoLabel = stop.autoLabel }
             RegularPlaceMatcher.mergeAssociation(from: stop, into: visit, definitions: definitions)
             detachInferredJourneyVisit(stop, replacingWith: visit)
             modelContext.delete(stop)
@@ -3652,7 +3650,6 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 }.max() ?? 0
                 let inferredAccuracy = max(20, anchor.horizontalAccuracy,
                     window.confidence == .weak ? extent : 0)
-                let inferredLabel = window.confidence == .weak ? "Possible stay" : "Inferred stop"
                 let recognitionAnchor = supportedRegularPlaceAnchor(in: window, definitions: definitions)
                 let near = places.filter { place in
                     place.deviceIdentifier == anchor.deviceIdentifier
@@ -3687,17 +3684,13 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                           (inferred.incomingMoves + inferred.outgoingMoves).allSatisfy(isEligibleForJourneyReconstruction) else { continue }
                     if inferred.arrivalDate != window.startDate || inferred.departureDate != window.endDate
                         || inferred.latitude != coordinate.latitude || inferred.longitude != coordinate.longitude
-                        || inferred.horizontalAccuracy != inferredAccuracy
-                        || ((inferred.autoLabel == "Inferred stop" || inferred.autoLabel == "Possible stay")
-                            && inferred.autoLabel != inferredLabel) {
+                        || inferred.horizontalAccuracy != inferredAccuracy {
+                        Self.dropAutomaticName(of: inferred, movingTo: coordinate)
                         inferred.arrivalDate = window.startDate
                         inferred.departureDate = window.endDate
                         inferred.latitude = coordinate.latitude
                         inferred.longitude = coordinate.longitude
                         inferred.horizontalAccuracy = inferredAccuracy
-                        if inferred.autoLabel == "Inferred stop" || inferred.autoLabel == "Possible stay" {
-                            inferred.autoLabel = inferredLabel
-                        }
                         inferred.dayTimeline = try timeline(for: window.startDate)
                         hasChanges = true
                     }
@@ -3713,7 +3706,7 @@ final class SwiftDataTimelineRepository: TimelineRepository {
                 let place = VisitPlace(
                     arrivalDate: window.startDate, departureDate: window.endDate,
                     latitude: coordinate.latitude, longitude: coordinate.longitude,
-                    horizontalAccuracy: inferredAccuracy, autoLabel: inferredLabel
+                    horizontalAccuracy: inferredAccuracy
                 )
                 place.provenance = .inferredLocationSamples
                 place.deviceIdentifier = anchor.deviceIdentifier
@@ -4351,6 +4344,64 @@ final class SwiftDataTimelineRepository: TimelineRepository {
 
         place.autoLabel = trimmed
         try saveIfNeeded()
+    }
+
+    /// An address looked up for one position is wrong for another.
+    private static func dropAutomaticName(of place: VisitPlace, movingTo coordinate: CLLocationCoordinate2D) {
+        if distanceMeters(from: place.coordinate, to: coordinate) > 50
+            || UnnamedStayTitle.legacyPlaceholders.contains(place.autoLabel ?? "") { place.autoLabel = nil }
+    }
+
+    /// Older versions stored "Inferred stop" as if it were the name of a place.
+    func removePlaceholderNames() throws {
+        var changed: [VisitPlace] = []
+        for placeholder in UnnamedStayTitle.legacyPlaceholders {
+            for place in try modelContext.fetch(FetchDescriptor<VisitPlace>(
+                predicate: #Predicate { $0.autoLabel == placeholder }
+            )) {
+                place.autoLabel = nil
+                changed.append(place)
+            }
+        }
+        try saveNames(of: changed)
+    }
+
+    private func saveNames(of places: [VisitPlace]) throws {
+        guard !places.isEmpty else { return }
+        try modelContext.save()
+        NotificationCenter.default.post(name: .movesVisitedPlaceDidChange, object: nil, userInfo: [
+            "dayKeys": Set(places.map { DayTimeline.makeDayKey(for: $0.arrivalDate) }).sorted(),
+            "objectIDs": places.map(\.id.uuidString)
+        ])
+    }
+
+    /// The inferred stays of a day that an address lookup may name. Like the search
+    /// for points of interest, this leaves out broad areas and Regular Places.
+    func unnamedInferredStays(onDayWithKey dayKey: String) throws -> [(id: UUID, query: StayPointOfInterestQuery)] {
+        let inferred = VisitPlaceProvenance.inferredLocationSamples.rawValue
+        let places = try modelContext.fetch(FetchDescriptor<VisitPlace>(
+            predicate: #Predicate { $0.dayTimeline?.dayKey == dayKey && $0.provenanceRawValue == inferred }
+        )).filter { $0.autoLabel?.isEmpty ?? true }
+        guard !places.isEmpty else { return [] }
+        let definitions = try regularPlaceDefinitions()
+        return places.compactMap { place in
+            StayPointOfInterestQuery(place: TimelinePlaceSnapshot(place), regularPlaces: definitions, minimumStay: 0)
+                .map { (place.id, $0) }
+        }
+    }
+
+    /// Stores looked-up names, except where the stay got one or moved meanwhile.
+    func setAutomaticNames(_ names: [UUID: (name: String, query: StayPointOfInterestQuery)]) throws {
+        var changed: [VisitPlace] = []
+        for (id, found) in names {
+            guard let place = modelContext.existingPlace(id: id),
+                  place.autoLabel?.isEmpty ?? true, place.userLabel?.isEmpty ?? true,
+                  place.regularPlaceName?.isEmpty ?? true,
+                  Self.distanceMeters(from: place.coordinate, to: found.query.coordinate) <= 50 else { continue }
+            place.autoLabel = found.name
+            changed.append(place)
+        }
+        try saveNames(of: changed)
     }
 
     func saveIfNeeded() throws {

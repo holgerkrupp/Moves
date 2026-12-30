@@ -238,6 +238,8 @@ final class ExplorationTests: XCTestCase {
                                              longitude: 11.79845, database: database), "Munich Airport")
         XCTAssertEqual(UnnamedStayTitle.text(autoLabel: "Terminal 2 Cafe", latitude: 48.35408,
                                              longitude: 11.79845, database: database), "Terminal 2 Cafe")
+        XCTAssertEqual(UnnamedStayTitle.text(autoLabel: "Inferred stop", latitude: 48.4,
+                                             longitude: 11.8, database: database), "48.40000, 11.80000")
         XCTAssertEqual(UnnamedStayTitle.text(autoLabel: nil, latitude: 48.4,
                                              longitude: 11.8, database: database), "48.40000, 11.80000")
         XCTAssertEqual(ExplorationFlightEndpoint.cityName(from: "Paris (Roissy-en-France)"), "Paris")

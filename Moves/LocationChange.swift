@@ -398,6 +398,8 @@ final class DefaultTimelineAssembler: TimelineAssembler {
     private var isReconstructing = false
     private var reconstructionWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastMotionArchiveAt: Date?
+    private var didRemovePlaceholderNames = false
+    private(set) var stayNamingTask: Task<Void, Never>?
 
     init(
         repository: TimelineRepository,
@@ -551,6 +553,8 @@ final class DefaultTimelineAssembler: TimelineAssembler {
                 reconstructionWaiters.removeFirst().resume()
             }
         }
+        // Looking up names needs the network, so nothing waits for it.
+        defer { nameInferredStays(onDayWithKey: dayKey) }
         do {
             return try await replayDay(dayKey, replacingExisting: replacingExisting, minimumFixes: minimumFixes)
         } catch JourneyReconstructionError.staleEvidence {
@@ -920,6 +924,29 @@ final class DefaultTimelineAssembler: TimelineAssembler {
 
         return zip(locations, locations.dropFirst()).reduce(0) { partialResult, pair in
             partialResult + pair.0.distance(from: pair.1)
+        }
+    }
+
+    /// Gives inferred stays the address a visit reported by iOS gets. Without one they stay unnamed.
+    private func nameInferredStays(onDayWithKey dayKey: String) {
+        stayNamingTask = Task { [previous = stayNamingTask, repository, placeNameResolver] in
+            await previous?.value
+            do {
+                if !didRemovePlaceholderNames {
+                    try await repository.inBackground { try $0.removePlaceholderNames() }
+                    didRemovePlaceholderNames = true
+                }
+                var names: [UUID: (name: String, query: StayPointOfInterestQuery)] = [:]
+                for stay in try await repository.inBackground({ try $0.unnamedInferredStays(onDayWithKey: dayKey) }) {
+                    if let name = await placeNameResolver.resolveName(for: stay.query.coordinate) {
+                        names[stay.id] = (name, stay.query)
+                    }
+                }
+                let found = names
+                if !found.isEmpty { try await repository.inBackground { try $0.setAutomaticNames(found) } }
+            } catch {
+                print("Inferred stays not named: \(error.localizedDescription)")
+            }
         }
     }
 

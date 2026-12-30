@@ -53,7 +53,9 @@ uncertainty, ambiguous overlapping areas, and protection of manual labels and
 deliberate assignments. On iPhone and iPad, selected-day reconstruction rechecks
 supported inferred stays. Endpoint and latest-observation labels describe
 observations without manufacturing visits. Saved-area matching precedes address
-lookup; it works offline. macOS retains its browsing and Regular Places workflows.
+lookup; it works offline. Inferred stays away from Regular Places then get the
+address Apple Maps returns for their coordinates, as visits do. Without an
+address, or when only a broad area is known, they show coordinates. macOS retains its browsing and Regular Places workflows.
 
 ## Points of interest at stays
 
