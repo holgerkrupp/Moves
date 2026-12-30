@@ -1,14 +1,11 @@
 #if DEBUG
 import CoreLocation
 import CoreGraphics
-import ImageIO
 import MapKit
+import SwiftData
 import SwiftUI
-import UniformTypeIdentifiers
+import Synchronization
 
-/// Actor-owned, bounded provider shared by one persistent MapKit overlay.
-/// MapKit requests georeferenced XYZ tiles directly from the same Web Mercator
-/// world used by FogRasterV1; camera movement never changes the overlay frame.
 struct ExplorationFogPresentationStyle: Sendable, Equatable {
     var fogOpacity: UInt8
     /// Width of the antialiased transition around a mask edge, as a fraction
@@ -18,247 +15,260 @@ struct ExplorationFogPresentationStyle: Sendable, Equatable {
     static let `default` = ExplorationFogPresentationStyle(fogOpacity: 160, edgeTransition: 0.2)
 }
 
-actor ExplorationFogTileProvider {
-    private struct Key: Hashable { let z: Int; let x: Int; let y: Int; let flight: Bool }
-    private struct Entry { let data: Data; var access: UInt64 }
-    private let cache: ExplorationRenderTileCache
-    private let mergedCache: ExplorationMergedCache
+/// Fog images for Web Mercator XYZ tiles, made synchronously on MapKit's drawing
+/// threads. MapKit keeps the previous zoom level on screen until a synchronous
+/// renderer has drawn the next one; an asynchronous tile overlay leaves a gap.
+final class ExplorationFogTileSource: Sendable {
+    private struct Key: Hashable { let z: Int; let x: Int; let y: Int }
+    /// A nil image is a tile without any coverage, which is plain fog.
+    private struct Entry { let image: CGImage?; var access: UInt64 }
+    private struct State {
+        var entries: [Key: Entry] = [:]
+        var access: UInt64 = 0
+        var generation: UInt64 = 0
+        var includeFlights = false
+    }
+
+    static let maximumZoom = 22
+    static let imageSide = 256
+    private static let maskSide = 64
+    /// One render level per zoom; level zero is a single canonical block.
+    private static let blockZoom = 16
+
+    let style: ExplorationFogPresentationStyle
     private let hierarchy: ExplorationRenderHierarchy
     private let capacity: Int
-    private var images: [Key: Entry] = [:]
-    private var access: UInt64 = 0
-    private var checkedRecovery = false
-    private var includeFlights = false
-    private var requestGeneration: UInt64 = 0
-    private let style: ExplorationFogPresentationStyle
+    private let state = Mutex(State())
 
     init(
         rootURL: URL = ExplorationStorageLocations.rootURL,
-        capacity: Int = 96,
+        capacity: Int = 256,
         style: ExplorationFogPresentationStyle = .default
     ) {
-        let hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
-        self.hierarchy = hierarchy
-        cache = ExplorationRenderTileCache(hierarchy: hierarchy, capacity: capacity)
-        mergedCache = ExplorationMergedCache(rootURL: rootURL, shardStore: ExplorationShardFileStore(rootURL: rootURL))
+        hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
         self.capacity = max(1, capacity)
         self.style = style
     }
 
-    func setIncludeFlights(_ value: Bool) {
-        guard includeFlights != value else { return }
-        includeFlights = value
-        images.removeAll(keepingCapacity: true)
-        Task { await cache.removeAll() }
-    }
+    var cachedTileCount: Int { state.withLock { $0.entries.count } }
 
-    func currentRequestGeneration() -> UInt64 { requestGeneration }
-
-    func cancelObsoleteRequests() { requestGeneration &+= 1 }
-
-    func tileData(x rawX: Int, y rawY: Int, z: Int, generation: UInt64) async throws -> Data {
-        try check(generation)
-        if !checkedRecovery {
-            checkedRecovery = true
-            do {
-                try await mergedCache.retryDirtyRenderTiles()
-            } catch {
-                checkedRecovery = false
-                throw error
-            }
-        }
-        try check(generation)
-        let zoom = min(max(z, 0), 22)
+    /// Returns nil where nothing is explored.
+    func image(x rawX: Int, y rawY: Int, z: Int) -> CGImage? {
+        let zoom = min(max(z, 0), Self.maximumZoom)
         let dimension = 1 << zoom
-        let x = ((rawX % dimension) + dimension) % dimension
-        let y = min(max(rawY, 0), dimension - 1)
-        if zoom >= 13 {
-            try await backfillVisibleRenderTileIfNeeded(x: x, y: y, z: zoom, generation: generation)
+        let key = Key(z: zoom, x: ((rawX % dimension) + dimension) % dimension, y: min(max(rawY, 0), dimension - 1))
+        let (cached, includeFlights, generation) = state.withLock { state in
+            state.access &+= 1
+            state.entries[key]?.access = state.access
+            return (state.entries[key], state.includeFlights, state.generation)
         }
-        let key = Key(z: zoom, x: x, y: y, flight: includeFlights)
-        access &+= 1
-        if var entry = images[key] {
-            entry.access = access
-            images[key] = entry
-            return entry.data
-        }
+        if let cached { return cached.image }
 
-        let selection = try await coverageFor(x: x, y: y, z: zoom, includeFlights: includeFlights, generation: generation)
-        try check(generation)
-        let data = Self.png(mask: selection.mask, crop: selection.crop, style: style)
-        images[key] = Entry(data: data, access: access)
-        if images.count > capacity {
-            let removeCount = images.count - capacity
-            for victim in images.sorted(by: { $0.value.access < $1.value.access }).prefix(removeCount).map(\.key) {
-                images.removeValue(forKey: victim)
+        // Draw outside the lock so neighbouring tiles can be drawn in parallel.
+        let image = makeImage(key, includeFlights: includeFlights)
+        state.withLock { state in
+            // An update during drawing must not keep the older image.
+            guard state.generation == generation else { return }
+            state.entries[key] = Entry(image: image, access: state.access)
+            guard state.entries.count > capacity else { return }
+            let excess = state.entries.count - capacity * 3 / 4
+            for victim in state.entries.sorted(by: { $0.value.access < $1.value.access }).prefix(excess) {
+                state.entries.removeValue(forKey: victim.key)
             }
         }
-        return data
+        return image
     }
 
-    func invalidate() {
-        images.removeAll(keepingCapacity: true)
-        Task { await cache.removeAll() }
-    }
-
-    private struct Selection { let mask: Data?; let crop: CGRect }
-
-    /// Older prepared installs may have canonical merged blocks but no render
-    /// pyramid yet. Materialize only the requested neighborhood tile from
-    /// those blocks; never enumerate the source history when opening the map.
-    private func backfillVisibleRenderTileIfNeeded(x: Int, y: Int, z: Int, generation: UInt64) async throws {
-        let renderID: ExplorationRenderTileID
-        let blockOriginX: Int
-        let blockOriginY: Int
-        let blockSide: Int
-        if z <= 16 {
-            let level = 16 - z
-            renderID = ExplorationRenderTileID(level: UInt8(level), x: UInt32(x), y: UInt32(y))
-            blockSide = 1 << level
-            blockOriginX = x * blockSide
-            blockOriginY = y * blockSide
-        } else {
-            let extra = z - 16
-            blockOriginX = x >> extra
-            blockOriginY = y >> extra
-            blockSide = 1
-            renderID = ExplorationRenderTileID(level: 0, x: UInt32(blockOriginX), y: UInt32(blockOriginY))
+    /// Returns whether the setting changed.
+    func setIncludeFlights(_ value: Bool) -> Bool {
+        state.withLock { state in
+            guard state.includeFlights != value else { return false }
+            state.includeFlights = value
+            state.generation &+= 1
+            state.entries.removeAll()
+            return true
         }
-        if try await cache.read(renderID) != nil { return }
-        try check(generation)
+    }
 
-        var blockIDs = [FogBlockID]()
-        blockIDs.reserveCapacity(blockSide * blockSide)
-        for offsetY in 0..<blockSide {
-            for offsetX in 0..<blockSide {
-                blockIDs.append(FogBlockID(x: UInt32(blockOriginX + offsetX), y: UInt32(blockOriginY + offsetY)))
+    /// Forgets the tiles showing `blocks`, or everything for nil.
+    func invalidate(_ blocks: [FogBlockID]?) {
+        let affected = blocks.map { blocks in
+            Set(blocks.flatMap { block in
+                (0...Self.blockZoom).map { zoom in
+                    Key(z: zoom, x: Int(block.x) >> (Self.blockZoom - zoom), y: Int(block.y) >> (Self.blockZoom - zoom))
+                }
+            })
+        }
+        state.withLock { state in
+            state.generation &+= 1
+            guard let affected else { return state.entries.removeAll() }
+            state.entries = state.entries.filter { key, _ in
+                let extra = max(0, key.z - Self.blockZoom)
+                return !affected.contains(Key(z: key.z - extra, x: key.x >> extra, y: key.y >> extra))
             }
         }
-        let existing = try await mergedCache.renderBlocks(blockIDs)
-        try check(generation)
-        guard !existing.isEmpty else { return }
-        try await hierarchy.rebuild(affectedBlocks: existing.keys, cache: mergedCache)
-        try check(generation)
-        await cache.removeAll()
     }
 
-    private func coverageFor(x: Int, y: Int, z: Int, includeFlights: Bool, generation: UInt64) async throws -> Selection {
-        if z > 16 {
-            let extra = z - 16
-            let blockX = UInt32(x >> extra), blockY = UInt32(y >> extra)
-            let subX = x % (1 << extra), subY = y % (1 << extra)
-            let crop = CGRect(x: Double(subX) / Double(1 << extra), y: Double(subY) / Double(1 << extra),
-                              width: 1 / Double(1 << extra), height: 1 / Double(1 << extra))
-            let tile = try await cache.read(ExplorationRenderTileID(level: 0, x: blockX, y: blockY))
-            try check(generation)
-            return Selection(mask: tile.map { includeFlights ? Self.combined($0.standardMask, $0.flightMask) : $0.standardMask }, crop: crop)
-        }
-
-        var level = 16 - z
-        var tileX = UInt32(x), tileY = UInt32(y)
-        var divisions = 1
-        while level <= 16 {
-            let id = ExplorationRenderTileID(level: UInt8(level), x: tileX, y: tileY)
-            if let tile = try await cache.read(id) {
-                try check(generation)
-                let offsetX = x % divisions
-                let offsetY = y % divisions
-                let crop = CGRect(x: Double(offsetX) / Double(divisions), y: Double(offsetY) / Double(divisions),
-                                  width: 1 / Double(divisions), height: 1 / Double(divisions))
-                return Selection(mask: includeFlights ? Self.combined(tile.standardMask, tile.flightMask) : tile.standardMask, crop: crop)
-            }
-            try check(generation)
-            level += 1
-            tileX /= 2
-            tileY /= 2
-            divisions *= 2
-        }
-        return Selection(mask: nil, crop: CGRect(x: 0, y: 0, width: 1, height: 1))
-    }
-
-    private func check(_ generation: UInt64) throws {
-        try Task.checkCancellation()
-        guard generation == requestGeneration else { throw CancellationError() }
-    }
-
-    private static func combined(_ standard: Data, _ flight: Data) -> Data {
-        guard standard.count == 4096, flight.count == 4096 else { return Data(repeating: 0, count: 4096) }
-        return Data(zip(standard, flight).map { max($0.0, $0.1) })
-    }
-
-    private static func png(mask: Data?, crop: CGRect, style: ExplorationFogPresentationStyle) -> Data {
-        let side = 256
+    private func makeImage(_ key: Key, includeFlights: Bool) -> CGImage? {
+        let extra = max(0, key.z - Self.blockZoom)
+        let id = ExplorationRenderTileID(level: UInt8(max(0, Self.blockZoom - key.z)),
+                                         x: UInt32(key.x >> extra), y: UInt32(key.y >> extra))
+        guard let tile = hierarchy.readForDrawing(id) else { return nil }
         // Like Fog of World, a travelled path stays visible at every zoom. Parent
         // masks hold area-averaged values that fade a single route to nothing, so
         // presentation treats any coverage in a mask pixel as explored.
-        let coverage = mask.map { $0.map { $0 == 0 ? UInt8(0) : 255 } } ?? [UInt8](repeating: 0, count: 4096)
+        var coverage = tile.standardMask.map { $0 == 0 ? 0 : 255 }
+        if includeFlights {
+            for (index, value) in tile.flightMask.enumerated() where value != 0 { coverage[index] = 255 }
+        }
+        guard coverage.contains(255) else { return nil }
+        return Self.image(coverage: coverage, divisions: 1 << extra,
+                          column: key.x & ((1 << extra) - 1), row: key.y & ((1 << extra) - 1), style: style)
+    }
+
+    /// Scales one of `divisions`² parts of a mask smoothly to a fog image. Uses
+    /// integers and lookup tables because debug builds draw this unoptimized.
+    private static func image(coverage: [Int], divisions: Int, column: Int, row: Int,
+                              style: ExplorationFogPresentationStyle) -> CGImage? {
+        let side = imageSide
+        func samples(part: Int) -> [(low: Int, high: Int, fraction: Int)] {
+            (0..<side).map { pixel in
+                let unit = (Double(part) + (Double(pixel) + 0.5) / Double(side)) / Double(divisions)
+                let position = min(max(unit * Double(maskSide) - 0.5, 0), Double(maskSide - 1))
+                let low = Int(position)
+                return (low, min(low + 1, maskSide - 1), Int((position - Double(low)) * 256))
+            }
+        }
+        let columns = samples(part: column), rows = samples(part: row)
+        let transition = min(max(style.edgeTransition, 0.001), 1)
+        // Below one half so diagonal neighbours join instead of beading.
+        let lower = 0.35 - transition / 2
+        let alpha = (0...255).map { value in
+            let t = min(max((Double(value) / 255 - lower) / transition, 0), 1)
+            return UInt8((Double(style.fogOpacity) * (1 - t * t * (3 - 2 * t))).rounded())
+        }
+
+        func expanded(_ maskRow: Int) -> [Int] {
+            columns.map { sample in
+                coverage[maskRow * maskSide + sample.low] * (256 - sample.fraction)
+                    + coverage[maskRow * maskSide + sample.high] * sample.fraction
+            }
+        }
+        var expandedRows = [Int: [Int]]()
+        for sample in rows {
+            for maskRow in [sample.low, sample.high] where expandedRows[maskRow] == nil {
+                expandedRows[maskRow] = expanded(maskRow)
+            }
+        }
         var rgba = [UInt8](repeating: 0, count: side * side * 4)
-        func sample(_ u: Double, _ v: Double) -> Double {
-            guard coverage.count == 4096 else { return 0 }
-            let sx = min(max((crop.minX + u * crop.width) * 64 - 0.5, 0), 63)
-            let sy = min(max((crop.minY + v * crop.height) * 64 - 0.5, 0), 63)
-            let x0 = Int(sx), y0 = Int(sy), x1 = min(x0 + 1, 63), y1 = min(y0 + 1, 63)
-            let fx = sx - Double(x0), fy = sy - Double(y0)
-            let a = Double(coverage[y0 * 64 + x0]) * (1 - fx) + Double(coverage[y0 * 64 + x1]) * fx
-            let b = Double(coverage[y1 * 64 + x0]) * (1 - fx) + Double(coverage[y1 * 64 + x1]) * fx
-            return a * (1 - fy) + b * fy
-        }
-        for y in 0..<side {
-            for x in 0..<side {
-                let covered = sample((Double(x) + 0.5) / Double(side), (Double(y) + 0.5) / Double(side))
-                let index = (y * side + x) * 4
-                let normalized = covered / 255
-                let transition = min(max(style.edgeTransition, 0.001), 1)
-                // Below one half so diagonal neighbours join instead of beading.
-                let lower = 0.35 - transition / 2
-                let t = min(max((normalized - lower) / transition, 0), 1)
-                let smoothCoverage = t * t * (3 - 2 * t)
-                rgba[index + 3] = UInt8((Double(style.fogOpacity) * (1 - smoothCoverage)).rounded())
+        rgba.withUnsafeMutableBufferPointer { output in
+            alpha.withUnsafeBufferPointer { alpha in
+                for (y, sample) in rows.enumerated() {
+                    guard let above = expandedRows[sample.low], let below = expandedRows[sample.high] else { continue }
+                    above.withUnsafeBufferPointer { above in
+                        below.withUnsafeBufferPointer { below in
+                            var index = y * side * 4 + 3
+                            for x in 0..<side {
+                                output[index] = alpha[(above[x] * (256 - sample.fraction) + below[x] * sample.fraction) >> 16]
+                                index += 4
+                            }
+                        }
+                    }
+                }
             }
         }
-        guard let provider = CGDataProvider(data: Data(rgba) as CFData),
-              let image = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
-                                  bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
-            return Data()
-        }
-        let output = NSMutableData()
-        guard let pngDestination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else { return Data() }
-        CGImageDestinationAddImage(pngDestination, image, nil)
-        guard CGImageDestinationFinalize(pngDestination) else { return Data() }
-        return output as Data
+        guard let provider = CGDataProvider(data: Data(rgba) as CFData) else { return nil }
+        return CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 }
 
-private final class ExplorationFogMKTileOverlay: MKTileOverlay, @unchecked Sendable {
-    let provider: ExplorationFogTileProvider
-    init(provider: ExplorationFogTileProvider) {
-        self.provider = provider
-        super.init(urlTemplate: nil)
-        tileSize = CGSize(width: 256, height: 256)
-        minimumZ = 0
-        maximumZ = 22
-        canReplaceMapContent = false
+private final class ExplorationFogOverlay: NSObject, MKOverlay {
+    let coordinate = CLLocationCoordinate2D(latitude: 0, longitude: 0)
+    let boundingMapRect = MKMapRect.world
+}
+
+private final class ExplorationFogRenderer: MKOverlayRenderer {
+    private let source: ExplorationFogTileSource
+
+    init(overlay: any MKOverlay, source: ExplorationFogTileSource) {
+        self.source = source
+        super.init(overlay: overlay)
     }
 
-    override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, (any Error)?) -> Void) {
-        Task {
-            do {
-                let generation = await provider.currentRequestGeneration()
-                result(try await provider.tileData(x: path.x, y: path.y, z: path.z, generation: generation), nil)
-            } catch {
-                // Missing/corrupt derived data is fogged safely while the
-                // durable hierarchy retry path repairs the artifact.
-                result(ExplorationFogTileProvider.fogFallbackData, nil)
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        let world = MKMapSize.world.width
+        let exactZoom = log2(world * Double(zoomScale) / Double(ExplorationFogTileSource.imageSide))
+        let zoom = min(max(Int(exactZoom.rounded()), 0), ExplorationFogTileSource.maximumZoom)
+        let dimension = 1 << zoom
+        let side = world / Double(dimension)
+        let columns = Int((mapRect.minX / side).rounded(.down))..<Int((mapRect.maxX / side).rounded(.up))
+        let rows = max(0, Int((mapRect.minY / side).rounded(.down)))..<min(dimension, max(0, Int((mapRect.maxY / side).rounded(.up))))
+        guard rows.lowerBound < rows.upperBound else { return }
+        // Neighbouring tiles share exact edges; smoothing them would draw a seam.
+        context.setShouldAntialias(false)
+        context.setFillColor(red: 0, green: 0, blue: 0, alpha: CGFloat(source.style.fogOpacity) / 255)
+        for y in rows {
+            for x in columns {
+                let frame = rect(for: MKMapRect(x: Double(x) * side, y: Double(y) * side, width: side, height: side))
+                guard let image = source.image(x: x, y: y, z: zoom) else {
+                    context.fill(frame)
+                    continue
+                }
+                context.saveGState()
+                context.translateBy(x: frame.minX, y: frame.maxY)
+                context.scaleBy(x: 1, y: -1)
+                context.draw(image, in: CGRect(origin: .zero, size: frame.size))
+                context.restoreGState()
             }
         }
     }
 }
 
-private extension ExplorationFogTileProvider {
-    static var fogFallbackData: Data {
-        png(mask: nil, crop: CGRect(x: 0, y: 0, width: 1, height: 1), style: .default)
+@MainActor
+final class ExplorationFogMapCoordinator: NSObject, MKMapViewDelegate {
+    private let source = ExplorationFogTileSource()
+    private var renderer: ExplorationFogRenderer?
+    private var updates: Task<Void, Never>?
+
+    deinit { updates?.cancel() }
+
+    func makeMap(region: MKCoordinateRegion) -> MKMapView {
+        let map = MKMapView(frame: .zero)
+        map.isRotateEnabled = true
+        map.isPitchEnabled = true
+        map.setRegion(region, animated: false)
+        map.delegate = self
+        map.addOverlay(ExplorationFogOverlay(), level: .aboveLabels)
+        updates = Task { [weak self] in
+            let changes = NotificationCenter.default.notifications(named: .explorationRenderTilesDidUpdate)
+                .map { $0.userInfo?[ExplorationRenderHierarchy.changedBlocksKey] as? [FogBlockID] }
+            for await blocks in changes { self?.redraw(blocks) }
+        }
+        return map
+    }
+
+    func update(_ map: MKMapView, includeFlights: Bool, satellite: Bool) {
+        map.mapType = satellite ? .satellite : .standard
+        if source.setIncludeFlights(includeFlights) { renderer?.setNeedsDisplay() }
+    }
+
+    private func redraw(_ blocks: [FogBlockID]?) {
+        source.invalidate(blocks)
+        guard let blocks else { renderer?.setNeedsDisplay(); return }
+        let side = MKMapSize.world.width / 65_536
+        let changed = blocks.reduce(MKMapRect.null) {
+            $0.union(MKMapRect(x: Double($1.x) * side, y: Double($1.y) * side, width: side, height: side))
+        }
+        if !changed.isNull { renderer?.setNeedsDisplay(changed) }
+    }
+
+    func mapView(_ mapView: MKMapView, rendererFor overlay: any MKOverlay) -> MKOverlayRenderer {
+        let renderer = ExplorationFogRenderer(overlay: overlay, source: source)
+        self.renderer = renderer
+        return renderer
     }
 }
 
@@ -267,61 +277,10 @@ struct ExplorationFogMapRepresentable: UIViewRepresentable {
     let region: MKCoordinateRegion
     var includeFlights = false
     var satellite = false
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeUIView(context: Context) -> MKMapView {
-        let map = MKMapView(frame: .zero)
-        map.mapType = satellite ? .satellite : .standard
-        map.isRotateEnabled = true
-        map.isPitchEnabled = true
-        map.setRegion(region, animated: false)
-        map.delegate = context.coordinator
-        context.coordinator.install(on: map, includeFlights: includeFlights)
-        return map
-    }
+    func makeCoordinator() -> ExplorationFogMapCoordinator { ExplorationFogMapCoordinator() }
+    func makeUIView(context: Context) -> MKMapView { context.coordinator.makeMap(region: region) }
     func updateUIView(_ map: MKMapView, context: Context) {
-        map.mapType = satellite ? .satellite : .standard
-        context.coordinator.install(on: map, includeFlights: includeFlights)
-    }
-    @MainActor final class Coordinator: NSObject, MKMapViewDelegate {
-        private var overlay: ExplorationFogMKTileOverlay?
-        private var tileRenderer: MKTileOverlayRenderer?
-        private var updateObserver: NSObjectProtocol?
-        private var currentFlights = false
-        deinit { if let updateObserver { NotificationCenter.default.removeObserver(updateObserver) } }
-        func install(on map: MKMapView, includeFlights: Bool) {
-            if overlay == nil {
-                let overlay = ExplorationFogMKTileOverlay(provider: ExplorationFogTileProvider())
-                self.overlay = overlay
-                map.addOverlay(overlay, level: .aboveLabels)
-                updateObserver = NotificationCenter.default.addObserver(forName: .explorationRenderTilesDidUpdate, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        let provider = self?.overlay?.provider
-                        await provider?.invalidate()
-                        self?.tileRenderer?.reloadData()
-                    }
-                }
-            }
-            if currentFlights != includeFlights {
-                currentFlights = includeFlights
-                let provider = overlay?.provider
-                Task { @MainActor [weak self] in
-                    await provider?.setIncludeFlights(includeFlights)
-                    self?.tileRenderer?.reloadData()
-                }
-            }
-        }
-        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            if let tile = overlay as? MKTileOverlay {
-                let renderer = MKTileOverlayRenderer(tileOverlay: tile)
-                tileRenderer = renderer
-                return renderer
-            }
-            return MKOverlayRenderer(overlay: overlay)
-        }
-        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
-            let provider = overlay?.provider
-            Task { await provider?.cancelObsoleteRequests() }
-        }
+        context.coordinator.update(map, includeFlights: includeFlights, satellite: satellite)
     }
 }
 #elseif os(macOS)
@@ -329,66 +288,16 @@ struct ExplorationFogMapRepresentable: NSViewRepresentable {
     let region: MKCoordinateRegion
     var includeFlights = false
     var satellite = false
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> MKMapView {
-        let map = MKMapView(frame: .zero)
-        map.mapType = satellite ? .satellite : .standard
-        map.isRotateEnabled = true
-        map.isPitchEnabled = true
-        map.setRegion(region, animated: false)
-        map.delegate = context.coordinator
-        context.coordinator.install(on: map, includeFlights: includeFlights)
-        return map
-    }
+    func makeCoordinator() -> ExplorationFogMapCoordinator { ExplorationFogMapCoordinator() }
+    func makeNSView(context: Context) -> MKMapView { context.coordinator.makeMap(region: region) }
     func updateNSView(_ map: MKMapView, context: Context) {
-        map.mapType = satellite ? .satellite : .standard
-        context.coordinator.install(on: map, includeFlights: includeFlights)
-    }
-    @MainActor final class Coordinator: NSObject, MKMapViewDelegate {
-        private var overlay: ExplorationFogMKTileOverlay?
-        private var tileRenderer: MKTileOverlayRenderer?
-        private var updateObserver: NSObjectProtocol?
-        private var currentFlights = false
-        deinit { if let updateObserver { NotificationCenter.default.removeObserver(updateObserver) } }
-        func install(on map: MKMapView, includeFlights: Bool) {
-            if overlay == nil {
-                let overlay = ExplorationFogMKTileOverlay(provider: ExplorationFogTileProvider())
-                self.overlay = overlay
-                map.addOverlay(overlay, level: .aboveLabels)
-                updateObserver = NotificationCenter.default.addObserver(forName: .explorationRenderTilesDidUpdate, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        let provider = self?.overlay?.provider
-                        await provider?.invalidate()
-                        self?.tileRenderer?.reloadData()
-                    }
-                }
-            }
-            if currentFlights != includeFlights {
-                currentFlights = includeFlights
-                let provider = overlay?.provider
-                Task { @MainActor [weak self] in
-                    await provider?.setIncludeFlights(includeFlights)
-                    self?.tileRenderer?.reloadData()
-                }
-            }
-        }
-        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            if let tile = overlay as? MKTileOverlay {
-                let renderer = MKTileOverlayRenderer(tileOverlay: tile)
-                tileRenderer = renderer
-                return renderer
-            }
-            return MKOverlayRenderer(overlay: overlay)
-        }
-        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
-            let provider = overlay?.provider
-            Task { await provider?.cancelObsoleteRequests() }
-        }
+        context.coordinator.update(map, includeFlights: includeFlights, satellite: satellite)
     }
 }
 #endif
 
 struct ExplorationPreparedMapDebugView: View {
+    @Environment(\.modelContext) private var modelContext
     @State private var includeFlights = false
     @State private var satellite = false
     @State private var message: String?
@@ -425,7 +334,36 @@ struct ExplorationPreparedMapDebugView: View {
         .navigationBarTitleDisplayMode(.inline)
 #endif
         .task {
-            message = "Fog is anchored to map tiles. Unprepared areas remain fogged."
+            await keepRecentDaysCurrent()
+        }
+    }
+
+    /// Reveals recent days now and what is recorded while the map stays open.
+    private func keepRecentDaysCurrent() async {
+        let container = modelContext.container
+        var dayKeys: [String]?
+        while !Task.isCancelled {
+            do {
+                if dayKeys == nil {
+                    message = "Updating recent days…"
+                    try await ExplorationPreparation.renderMissingTiles()
+                }
+                guard ExplorationPreparation.isEnabled() else {
+                    message = "Preparation is off. Turn it on under Preparation, import, and export to reveal new days."
+                    return
+                }
+                let recent: [String]
+                if let dayKeys { recent = dayKeys }
+                else { recent = try await ExplorationPreparation.queueMissingRecentDays(in: container) }
+                try await ExplorationPreparation.prepareQueuedDays(recent, in: container, executionContext: .visibleMap)
+                dayKeys = recent
+                message = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                message = error.localizedDescription
+            }
+            try? await Task.sleep(for: .seconds(5))
         }
     }
 

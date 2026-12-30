@@ -224,6 +224,8 @@ struct ExplorationPreparationBudget: Sendable {
     var maximumSourceRecords = 64
     /// Set by background windows, which draw the zoom levels for many days at once.
     var defersRendering = false
+    /// Prepares just this queued day and leaves the backlog alone.
+    var onlyDayKey: String?
     /// Optional observation seam for deterministic source-publication races.
     var afterSourcePublication: (@Sendable () async throws -> Void)?
 
@@ -318,6 +320,9 @@ private struct ExplorationSourceManifest: Codable, Sendable {
 }
 
 enum ExplorationPreparationExecutionContext: Sendable, Equatable {
+    /// The map is on screen and waits for a few recent days. That small, visible
+    /// amount of work is also done in Low Power Mode.
+    case visibleMap
     case foreground
     case background
 }
@@ -380,6 +385,13 @@ actor ExplorationPreparationSourceWorker {
         var descriptor = FetchDescriptor<DayTimeline>(sortBy: [SortDescriptor(\DayTimeline.dayKey)])
         descriptor.fetchLimit = max(1, limit)
         if let dayKey { descriptor.predicate = #Predicate { $0.dayKey > dayKey } }
+        return try modelContext.fetch(descriptor).map(\.dayKey)
+    }
+
+    func recentDayKeys(limit: Int) throws -> [String] {
+        var descriptor = FetchDescriptor<DayTimeline>(sortBy: [SortDescriptor(\DayTimeline.dayKey, order: .reverse)])
+        descriptor.fetchLimit = max(1, limit)
+        descriptor.propertiesToFetch = [\.dayKey]
         return try modelContext.fetch(descriptor).map(\.dayKey)
     }
 
@@ -1022,7 +1034,7 @@ enum ExplorationPreparation {
         let workQueue = await ExplorationWorkQueue.forRoot(rootURL)
         let queuedSnapshot = try await workQueue.snapshot()
         let reconciliationPending: Bool
-        if queuedSnapshot.queuedCount + queuedSnapshot.processingCount > 0 {
+        if budget.onlyDayKey != nil || queuedSnapshot.queuedCount + queuedSnapshot.processingCount > 0 {
             // Old completed receipts may need several metadata-history pages.
             // They must not delay a ready live/import/edit work item.
             reconciliationPending = true
@@ -1034,8 +1046,9 @@ enum ExplorationPreparation {
         try await checkpointStore.save(checkpoint)
         await diagnostics.start(stage: "route-input")
         try budget.check(minimumRemaining: 1)
-        let shouldAdvanceHistorical = try await workQueue.shouldAdvanceHistoricalCursor()
-        let claimedWork = shouldAdvanceHistorical ? [] : try await workQueue.claim(maximum: 1)
+        let backlogTurn = try await workQueue.shouldAdvanceHistoricalCursor()
+        let shouldAdvanceHistorical = budget.onlyDayKey == nil && backlogTurn
+        let claimedWork = shouldAdvanceHistorical ? [] : try await workQueue.claim(maximum: 1, onlyDayKey: budget.onlyDayKey)
         var claimedWorkID = claimedWork.first?.id
         if let claimed = claimedWork.first {
             await diagnostics.setWork(itemID: claimed.id, dayKey: claimed.dayKey, lane: claimed.lane.title)
@@ -1054,11 +1067,11 @@ enum ExplorationPreparation {
                     identity: "deleted-v4", dayID: nil, history: try await sourceWorker.beginSourceHistory(dayKey: queued.dayKey),
                     routeCount: 0, sourceRevision: "deleted")
             }
-        } else if let value = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) {
+        } else if budget.onlyDayKey == nil, let value = try await sourceWorker.nextDay(after: checkpoint.nextDayKey) {
             input = value
         } else {
             let outstanding = try await workQueue.snapshot()
-            try await workQueue.recordHistoricalCursorProgress()
+            if budget.onlyDayKey == nil { try await workQueue.recordHistoricalCursorProgress() }
             let hasOutstanding = outstanding.queuedCount + outstanding.delayedCount + outstanding.processingCount > 0
             checkpoint.readiness = hasOutstanding || reconciliationPending ? .partiallyReady :
                 (checkpoint.processedDayCount == 0 ? .notStarted : .ready)
@@ -1108,6 +1121,11 @@ enum ExplorationPreparation {
         }
         var historyResult = try await sourceWorker.advanceSourceHistory(&state.history, dayKey: input.dayKey,
             memberIDs: state.manifest.memberIDs, routeIDs: Set(state.manifest.routes), deadline: budget.deadline)
+        if budget.onlyDayKey != nil, case .pending = historyResult {
+            // Drawing one recent day again is quicker than replaying everything
+            // that was saved since an earlier window started it.
+            historyResult = .changed
+        }
         if case .changed = historyResult {
             // This descriptor's baseline was captured before its fresh source
             // metadata. A second change during the restart is caught at accept.
@@ -1412,6 +1430,68 @@ enum ExplorationPreparation {
             // The dirty list keeps the rest for the next window.
         }
         return results
+    }
+
+    /// Queues recent days that have never been drawn, for example because their
+    /// queue entry was lost. Changed days are queued by the recording itself.
+    /// Returns the recent day keys, newest first.
+    static func queueMissingRecentDays(in modelContainer: ModelContainer,
+                                       rootURL: URL = ExplorationStorageLocations.rootURL,
+                                       limit: Int = 14) async throws -> [String] {
+        let dayKeys = try await ExplorationPreparationSourceWorker(modelContainer: modelContainer).recentDayKeys(limit: limit)
+        let queue = await ExplorationWorkQueue.forRoot(rootURL)
+        for dayKey in dayKeys {
+            guard try await !queue.contains(dayKey: dayKey),
+                  try completedSourceRevision(dayKey: dayKey, rootURL: rootURL) == nil else { continue }
+            try await queue.enqueue(dayKeys: [dayKey], lane: .live)
+        }
+        return dayKeys
+    }
+
+    /// Draws the queued days among `dayKeys` in the given order, each one
+    /// completely and including its zoom levels, before the older backlog.
+    @discardableResult
+    static func prepareQueuedDays(_ dayKeys: [String], in modelContainer: ModelContainer,
+                                  rootURL: URL = ExplorationStorageLocations.rootURL,
+                                  executionContext: ExplorationPreparationExecutionContext = .foreground) async throws -> Int {
+        let queue = await ExplorationWorkQueue.forRoot(rootURL)
+        var prepared = 0
+        for dayKey in dayKeys {
+            var failures = 0
+            // A day that is still recording can restart; the limit keeps it from
+            // holding up the days before it.
+            for _ in 0..<20 {
+                guard try await queue.contains(dayKey: dayKey) else { break }
+                var budget = ExplorationPreparationBudget(maximumCells: 1_048_576, maximumCoordinates: 20_000,
+                    maximumRoutes: 1_000, maximumAssemblyBlocks: 4_096, maximumSourceRecords: 2_048)
+                budget.onlyDayKey = dayKey
+                do {
+                    let result = try await runSlice(in: modelContainer, rootURL: rootURL, budget: budget,
+                                                    executionContext: executionContext)
+                    if result.daysProcessed > 0 { prepared += 1; break }
+                } catch let error where !(error is CancellationError || error is ExplorationPreparationDeferralError
+                                          || error is ProtectedDataUnavailableError) {
+                    // The queue keeps the day; go on with the others.
+                    failures += 1
+                    if failures >= 2 { break }
+                }
+            }
+        }
+        return prepared
+    }
+
+    /// Draws zoom levels that an interrupted window left behind, so the map
+    /// never shows fog over days that are already prepared.
+    static func renderMissingTiles(rootURL: URL = ExplorationStorageLocations.rootURL) async throws {
+        try await coordinator.acquire()
+        do {
+            try await ExplorationMergedCache(rootURL: rootURL, shardStore: ExplorationShardFileStore(rootURL: rootURL))
+                .renderMissingTiles()
+            await coordinator.release()
+        } catch {
+            await coordinator.release()
+            throw error
+        }
     }
 
     static func completedSourceRevision(dayKey: String, rootURL: URL) throws -> String? {
@@ -1774,6 +1854,12 @@ enum ExplorationSchedulingPolicy {
 }
 
 enum ExplorationPreparationResourceGate {
+    /// No import runs yet at launch. A flag left by a terminated import would
+    /// otherwise stop preparation until some later import finishes.
+    static func clearInterruptedImport(userDefaults: UserDefaults = .standard) {
+        userDefaults.set(false, forKey: "Moves.routeImport.isActive")
+    }
+
     static func check(
         context: ExplorationPreparationExecutionContext = .foreground,
         userDefaults: UserDefaults = .standard
@@ -1803,7 +1889,7 @@ enum ExplorationPreparationResourceGate {
             return .protectedDataUnavailable
         }
         #endif
-        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+        if context != .visibleMap, ProcessInfo.processInfo.isLowPowerModeEnabled {
             return .lowPowerMode
         }
         switch ProcessInfo.processInfo.thermalState {
@@ -1859,6 +1945,7 @@ enum ExplorationPreparationBackgroundTask {
     private static let submitErrorKey = "Moves.exploration.bg.lastSubmitError"
 
     static func register() {
+        ExplorationPreparationResourceGate.clearInterruptedImport()
         BGTaskScheduler.shared.register(forTaskWithIdentifier: taskIdentifier, using: nil) { task in
             guard let task = task as? BGProcessingTask else {
                 defaults.set("Unexpected background task type", forKey: scheduleDecisionKey)
@@ -1953,6 +2040,27 @@ enum ExplorationPreparationBackgroundTask {
     static func cancelAfterBackgroundingRun() {
         backgroundingRun?.cancel()
     }
+
+#if DEBUG
+    @MainActor private static var activeRun: Task<Void, Never>?
+
+    /// Brings the last days up to date when Moves opens. Only debug builds show
+    /// the map, so release builds leave this to their background windows.
+    @MainActor
+    static func updateRecentDaysWhileActive(in container: ModelContainer) {
+        guard ExplorationPreparation.isEnabled(), activeRun == nil else { return }
+        activeRun = Task.detached(priority: .utility) {
+            // Failures stay queued for the map or the next window.
+            if let days = try? await ExplorationPreparation.queueMissingRecentDays(in: container) {
+                _ = try? await ExplorationPreparation.prepareQueuedDays(days, in: container)
+            }
+            await MainActor.run { activeRun = nil }
+        }
+    }
+
+    @MainActor
+    static func cancelActiveRun() { activeRun?.cancel() }
+#endif
 
     static func reconcileInterruptedRun(now: Date = .now) {
         guard defaults.bool(forKey: "Moves.exploration.bg.isProcessing"),
@@ -2067,6 +2175,7 @@ enum ExplorationPreparationBackgroundTask {
     @MainActor
     static func startMacActivity(in container: ModelContainer) {
         guard activity == nil else { return }
+        ExplorationPreparationResourceGate.clearInterruptedImport()
         let scheduler = NSBackgroundActivityScheduler(identifier: "de.holgerkrupp.Moves.explorationPreparation")
         scheduler.repeats = true
         scheduler.interval = 15 * 60

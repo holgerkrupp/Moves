@@ -80,15 +80,13 @@ final class MovesAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         return true
     }
 
-    func applicationDidBecomeActive(_ application: UIApplication) {
-        resumeExplorationProtectionMigration(application)
-    }
-
     func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
         resumeExplorationProtectionMigration(application)
     }
 
-    private func resumeExplorationProtectionMigration(_ application: UIApplication) {
+    /// Also called when the scene becomes active: a SwiftUI app never receives
+    /// `applicationDidBecomeActive`, and preparation waits for this migration.
+    func resumeExplorationProtectionMigration(_ application: UIApplication) {
         ExplorationPreparationBackgroundTask.reconcileInterruptedRun()
         guard application.isProtectedDataAvailable else { return }
         Task.detached(priority: .utility) {
@@ -280,16 +278,21 @@ struct MovesApp: App {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 ExplorationPreparationBackgroundTask.cancelAfterBackgroundingRun()
+                appDelegate.resumeExplorationProtectionMigration(.shared)
                 startActiveServices()
                 if MovesStartupMilestone.firstTimelineInteractive,
                    !MovesStartupMilestone.deferredMaintenanceComplete {
                     startDeferredServices()
                 }
+                if MovesStartupMilestone.firstTimelineInteractive { updateExplorationMap() }
             } else {
                 runtime.captureManager?.prepareForBackgroundPersistence()
                 runtime.didStartActiveServices = false
                 runtime.cancelDeferredMaintenance()
                 if newPhase == .background, let container = runtime.container {
+                    #if DEBUG
+                    ExplorationPreparationBackgroundTask.cancelActiveRun()
+                    #endif
                     ExplorationPreparationBackgroundTask.runAfterBackgrounding(in: container)
                 }
             }
@@ -340,6 +343,7 @@ struct MovesApp: App {
                 await MovesStartupMilestone.waitForFirstTimelineInteractive()
                 guard !Task.isCancelled else { return }
                 startDeferredServices()
+                updateExplorationMap()
             }
         } else {
             runtimeDependencyFailureView
@@ -373,6 +377,18 @@ struct MovesApp: App {
                 await multiDevicePresenceManager.refreshPresence()
             }
         }
+    }
+
+    /// Reveals what was recorded since the last visit, once the timeline is usable.
+    private func updateExplorationMap() {
+        #if DEBUG
+        #if targetEnvironment(simulator)
+        guard !TimelineSimulatorFixture.skipsLaunchWork else { return }
+        #endif
+        guard scenePhase == .active, !ProcessInfo.processInfo.isRunningUnitTests,
+              let container = runtime.container else { return }
+        ExplorationPreparationBackgroundTask.updateRecentDaysWhileActive(in: container)
+        #endif
     }
 
     private func startDeferredServices() {

@@ -379,9 +379,22 @@ actor ExplorationMergedCache {
     /// days is far cheaper. Each finished batch leaves the dirty list.
     func renderDirtyTiles(deadline: ContinuousClock.Instant? = nil) async throws {
         let hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
-        let dirty = try await hierarchy.dirtyBlocks()
-        for start in stride(from: 0, to: dirty.count, by: 256) {
-            try await hierarchy.rebuild(affectedBlocks: dirty[start..<min(start + 256, dirty.count)],
+        try await render(hierarchy.dirtyBlocks(), in: hierarchy, deadline: deadline)
+    }
+
+    /// Also draws merged blocks without any render tile, as left by installs
+    /// that predate the render hierarchy.
+    func renderMissingTiles(deadline: ContinuousClock.Instant? = nil) async throws {
+        let hierarchy = ExplorationRenderHierarchy(rootURL: rootURL)
+        let rendered = Set(try await hierarchy.tileIDs(level: 0).map { FogBlockID(x: $0.x, y: $0.y) })
+        let missing = Set(try blockIDs()).subtracting(rendered)
+        try await render(missing.union(hierarchy.dirtyBlocks()).sorted(), in: hierarchy, deadline: deadline)
+    }
+
+    private func render(_ blocks: [FogBlockID], in hierarchy: ExplorationRenderHierarchy,
+                        deadline: ContinuousClock.Instant?) async throws {
+        for start in stride(from: 0, to: blocks.count, by: 256) {
+            try await hierarchy.rebuild(affectedBlocks: blocks[start..<min(start + 256, blocks.count)],
                                         cache: self, deadline: deadline)
         }
     }

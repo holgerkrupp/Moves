@@ -373,6 +373,53 @@ final class ExplorationContinuationTests: XCTestCase {
     }
 
     @MainActor
+    func testRecentDayIsRevealedBeforeTheBacklogAndAgainAfterNewRecording() async throws {
+        let fixture = try makeFixture(routeCount: 1)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let context = fixture.container.mainContext
+        let today = DayTimeline(dayStart: fixture.day.dayStart.addingTimeInterval(40 * 86_400))
+        context.insert(today)
+        func record(_ key: String, latitude: Double) throws {
+            let move = MoveSegment(dedupeKey: key, startDate: today.dayStart, endDate: today.dayStart.addingTimeInterval(60),
+                                   transportMode: .walking, distanceMeters: 100, stepCount: nil)
+            move.importedRouteData = ImportedRoutePayloadCodec.encode([
+                CLLocation(latitude: latitude, longitude: -117.16), CLLocation(latitude: latitude, longitude: -117.17)
+            ])
+            context.insert(move); move.dayTimeline = today
+            try context.save()
+        }
+        func isRevealed(latitude: Double) throws -> Bool {
+            let block = try FogRasterV1.address(for: .init(latitude: latitude, longitude: -117.165)).block
+            return ExplorationFogTileSource(rootURL: fixture.root).image(x: Int(block.x), y: Int(block.y), z: 16) != nil
+        }
+        // An older edited day and a history turn are both waiting.
+        let queue = await ExplorationWorkQueue.forRoot(fixture.root)
+        try await queue.enqueue(dayKeys: [fixture.day.dayKey], lane: .live)
+        try record("first", latitude: 32.72)
+
+        let days = try await ExplorationPreparation.queueMissingRecentDays(in: fixture.container, rootURL: fixture.root, limit: 1)
+        XCTAssertEqual(days, [today.dayKey])
+        var prepared = try await ExplorationPreparation.prepareQueuedDays(days, in: fixture.container, rootURL: fixture.root)
+        XCTAssertEqual(prepared, 1)
+        XCTAssertTrue(try isRevealed(latitude: 32.72))
+        XCTAssertFalse(try isRevealed(latitude: 32.80))
+        let olderStillQueued = try await queue.contains(dayKey: fixture.day.dayKey)
+        XCTAssertTrue(olderStillQueued)
+
+        // Nothing changed, so opening the app again does no work.
+        _ = try await ExplorationPreparation.queueMissingRecentDays(in: fixture.container, rootURL: fixture.root, limit: 1)
+        prepared = try await ExplorationPreparation.prepareQueuedDays(days, in: fixture.container, rootURL: fixture.root)
+        XCTAssertEqual(prepared, 0)
+
+        try record("second", latitude: 32.80)
+        try await queue.enqueue(dayKeys: [today.dayKey], lane: .live)
+        prepared = try await ExplorationPreparation.prepareQueuedDays(days, in: fixture.container, rootURL: fixture.root)
+        XCTAssertEqual(prepared, 1)
+        XCTAssertTrue(try isRevealed(latitude: 32.72))
+        XCTAssertTrue(try isRevealed(latitude: 32.80))
+    }
+
+    @MainActor
     func testPreparedMapFollowsMatchedThenEditedRoute() async throws {
         let fixture = try makeFixture(routeCount: 1)
         defer { try? FileManager.default.removeItem(at: fixture.root) }

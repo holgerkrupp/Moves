@@ -36,6 +36,8 @@ struct ExplorationRenderTile: Codable, Equatable, Sendable {
 /// It never changes cell identity and is rebuilt from source shards.
 actor ExplorationRenderHierarchy {
     static let schemaVersion = 2
+    /// The `[FogBlockID]` an update notification covers; absent when everything changed.
+    static let changedBlocksKey = "changedBlocks"
     private static let maskSide = 64
     private static let maskByteCount = maskSide * maskSide
     private let rootURL: URL
@@ -44,6 +46,17 @@ actor ExplorationRenderHierarchy {
     init(rootURL: URL = ExplorationStorageLocations.rootURL) {
         self.rootURL = rootURL
         shardStore = ExplorationShardFileStore(rootURL: rootURL)
+    }
+
+    /// Reads a tile outside the actor for map drawing, which cannot wait. Tiles
+    /// are replaced atomically, so this sees either the old or the new one.
+    nonisolated func readForDrawing(_ id: ExplorationRenderTileID) -> ExplorationRenderTile? {
+        guard let data = try? Data(contentsOf: url(for: id)),
+              let tile = try? JSONDecoder().decode(ExplorationRenderTile.self, from: data),
+              tile.schemaVersion == Self.schemaVersion, tile.rasterVersion == .fogRasterV1, tile.id == id,
+              tile.standardMask.count == Self.maskByteCount,
+              tile.flightMask.count == Self.maskByteCount else { return nil }
+        return tile
     }
 
     func read(_ id: ExplorationRenderTileID) throws -> ExplorationRenderTile? {
@@ -152,7 +165,8 @@ actor ExplorationRenderHierarchy {
             childIDs = parentIDs
         }
         try clearDirty(ids)
-        NotificationCenter.default.post(name: .explorationRenderTilesDidUpdate, object: nil)
+        NotificationCenter.default.post(name: .explorationRenderTilesDidUpdate, object: nil,
+                                        userInfo: [Self.changedBlocksKey: ids])
     }
 
     /// Durable retry inventory. Canonical shards remain authoritative if a
@@ -334,73 +348,12 @@ actor ExplorationRenderHierarchy {
         }
     }
 
-    private func url(for id: ExplorationRenderTileID) -> URL {
+    private nonisolated func url(for id: ExplorationRenderTileID) -> URL {
         rootURL.appendingPathComponent("v1/render/level-\(id.level)/\(id.x)-\(id.y).json")
     }
 
     private func check(_ deadline: ContinuousClock.Instant?) throws {
         try Task.checkCancellation()
         if let deadline, ContinuousClock.now >= deadline { throw CancellationError() }
-    }
-}
-
-/// Bounded decoded render-tile cache. The on-disk hierarchy remains the
-/// disposable source; this actor prevents map presentation from retaining a
-/// world-sized decoded tile set while still avoiding repeated file decoding
-/// during pan/zoom inspection.
-actor ExplorationRenderTileCache {
-    private struct Entry {
-        let tile: ExplorationRenderTile
-        var lastAccess: UInt64
-    }
-
-    private let hierarchy: ExplorationRenderHierarchy
-    private let capacity: Int
-    private var entries: [ExplorationRenderTileID: Entry] = [:]
-    private var accessCounter: UInt64 = 0
-    private var updateObserver: NSObjectProtocol?
-
-    init(hierarchy: ExplorationRenderHierarchy = ExplorationRenderHierarchy(), capacity: Int = 128) {
-        self.hierarchy = hierarchy
-        self.capacity = max(1, capacity)
-    }
-
-    deinit { if let updateObserver { NotificationCenter.default.removeObserver(updateObserver) } }
-
-    func read(_ id: ExplorationRenderTileID) async throws -> ExplorationRenderTile? {
-        observeUpdatesIfNeeded()
-        accessCounter &+= 1
-        if var entry = entries[id] {
-            entry.lastAccess = accessCounter
-            entries[id] = entry
-            return entry.tile
-        }
-        guard let tile = try await hierarchy.read(id) else { return nil }
-        entries[id] = Entry(tile: tile, lastAccess: accessCounter)
-        evictIfNeeded()
-        return tile
-    }
-
-    func removeAll() {
-        entries.removeAll(keepingCapacity: true)
-    }
-
-    var count: Int { entries.count }
-
-    private func evictIfNeeded() {
-        guard entries.count > capacity else { return }
-        let numberToRemove = entries.count - capacity
-        let victims = entries
-            .sorted { $0.value.lastAccess < $1.value.lastAccess }
-            .prefix(numberToRemove)
-            .map(\.key)
-        for victim in victims { entries.removeValue(forKey: victim) }
-    }
-
-    private func observeUpdatesIfNeeded() {
-        guard updateObserver == nil else { return }
-        updateObserver = NotificationCenter.default.addObserver(forName: .explorationRenderTilesDidUpdate, object: nil, queue: nil) { [weak self] _ in
-            Task { await self?.removeAll() }
-        }
     }
 }

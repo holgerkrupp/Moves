@@ -590,6 +590,11 @@ final class ExplorationTests: XCTestCase {
         // The simulator cannot verify protection classes, but migration must
         // still resume at its cursor and leave every source payload intact.
         for path in paths { XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), Data([1])) }
+
+        // A derived file deleted since the inventory must not block the rest.
+        let withDeleted = ["v1/render/deleted.json"] + paths
+        let skipped = try ExplorationFileProtectionMigration.migrateBatch(inventory: withDeleted, cursor: 0, root: root)
+        XCTAssertEqual(skipped.cursor, withDeleted.count)
     }
 #endif
 
@@ -659,6 +664,29 @@ final class ExplorationTests: XCTestCase {
         XCTAssertEqual(snapshot.queuedCount, 0)
         XCTAssertEqual(snapshot.delayedCount, 1)
         XCTAssertEqual(snapshot.recentFailures.first?.attempts, 1)
+    }
+
+    func testNewestLiveDayComesFirstAndProgressDoesNotGrowItsBackoff() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = ExplorationWorkQueue(rootURL: root)
+        let now = Date(timeIntervalSince1970: 38_000)
+        try await queue.enqueue(dayKeys: ["2026-12-22"], lane: .live)
+        try await queue.enqueue(dayKeys: ["2026-12-29"], lane: .live)
+        for _ in 0..<12 {
+            let claimed = try await queue.claim(maximum: 1, now: now)
+            XCTAssertEqual(claimed.first?.dayKey, "2026-12-29")
+            try await queue.continueLater("day:2026-12-29")
+        }
+        _ = try await queue.claim(maximum: 1, now: now)
+        try await queue.retry("day:2026-12-29", error: "transient", now: now)
+        let other = try await queue.claim(maximum: 1, now: now.addingTimeInterval(1))
+        XCTAssertEqual(other.first?.dayKey, "2026-12-22")
+        let requested = try await queue.claim(maximum: 1, onlyDayKey: "2026-12-29", now: now.addingTimeInterval(1))
+        XCTAssertEqual(requested.first?.dayKey, "2026-12-29", "the open map does not wait for the backoff")
+        try await queue.retry("day:2026-12-29", error: "transient", now: now)
+        let later = try await queue.claim(maximum: 1, now: now.addingTimeInterval(61))
+        XCTAssertEqual(later.first?.dayKey, "2026-12-29", "twelve partial slices are not twelve failures")
     }
 
     func testRepeatedLiveWorkCannotStarveHistoricalCursor() async throws {
@@ -828,18 +856,16 @@ final class ExplorationTests: XCTestCase {
         ]))
         try await ExplorationRenderHierarchy(rootURL: root).rebuildAll()
 
-        let provider = ExplorationFogTileProvider(
+        let source = ExplorationFogTileSource(
             rootURL: root,
             style: ExplorationFogPresentationStyle(fogOpacity: 120, edgeTransition: 0.2)
         )
-        let generation = await provider.currentRequestGeneration()
-        let png = try await provider.tileData(x: Int(blockID.x), y: Int(blockID.y), z: 16, generation: generation)
+        let image = try XCTUnwrap(source.image(x: Int(blockID.x), y: Int(blockID.y), z: 16))
+        XCTAssertNil(source.image(x: Int(blockID.x) + 1, y: Int(blockID.y), z: 16), "unexplored tiles are plain fog")
         let worldTile = try await ExplorationRenderHierarchy(rootURL: root).read(ExplorationRenderTileID(level: 16, x: 0, y: 0))
         let worldMaskPixels = try XCTUnwrap(worldTile).standardMask.filter { $0 > 0 }.count
         XCTAssertGreaterThan(worldMaskPixels, 0)
         XCTAssertLessThan(worldMaskPixels, 4)
-        let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
-        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         let pixels = try XCTUnwrap(image.dataProvider?.data as Data?)
         func alpha(_ x: Int, _ y: Int) -> UInt8 { pixels[y * image.bytesPerRow + x * 4 + 3] }
 
@@ -864,15 +890,11 @@ final class ExplorationTests: XCTestCase {
             ExplorationShardBlock(id: blockID, layers: [ExplorationLayerBitmap(layer: .ground, bitmap: bitmap)])
         ]))
         try await ExplorationRenderHierarchy(rootURL: root).rebuildAll()
-        let provider = ExplorationFogTileProvider(rootURL: root)
-        let generation = await provider.currentRequestGeneration()
+        let source = ExplorationFogTileSource(rootURL: root)
 
         for zoom in [14, 10, 6] {
             let shift = 16 - zoom
-            let png = try await provider.tileData(x: Int(blockID.x) >> shift, y: Int(blockID.y) >> shift,
-                                                  z: zoom, generation: generation)
-            let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
-            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            let image = try XCTUnwrap(source.image(x: Int(blockID.x) >> shift, y: Int(blockID.y) >> shift, z: zoom))
             let pixels = try XCTUnwrap(image.dataProvider?.data as Data?)
             let revealed = stride(from: 3, to: pixels.count, by: 4).filter { pixels[$0] < 8 }.count
             XCTAssertGreaterThan(revealed, 0, "route disappeared at zoom \(zoom)")
@@ -893,23 +915,20 @@ final class ExplorationTests: XCTestCase {
         ]))
 
         // Simulate an installation that already has merged canonical data but
-        // predates versioned render tiles. The map should backfill just this
-        // requested neighborhood tile instead of showing permanent full fog.
+        // predates versioned render tiles. Opening the map should draw them
+        // instead of showing permanent full fog.
         let mergedCache = ExplorationMergedCache(rootURL: root, shardStore: shardStore)
         try await mergedCache.rebuildBlocks([blockID])
         let hierarchy = ExplorationRenderHierarchy(rootURL: root)
         let missingTile = try await hierarchy.read(ExplorationRenderTileID(level: 0, x: blockID.x, y: blockID.y))
         XCTAssertNil(missingTile)
 
-        let provider = ExplorationFogTileProvider(rootURL: root)
-        let generation = await provider.currentRequestGeneration()
-        let png = try await provider.tileData(x: Int(blockID.x), y: Int(blockID.y), z: 16, generation: generation)
+        try await ExplorationPreparation.renderMissingTiles(rootURL: root)
+        let image = try XCTUnwrap(ExplorationFogTileSource(rootURL: root).image(x: Int(blockID.x), y: Int(blockID.y), z: 16))
         let generatedValue = try await hierarchy.read(ExplorationRenderTileID(level: 0, x: blockID.x, y: blockID.y))
         let tile = try XCTUnwrap(generatedValue)
         XCTAssertEqual(tile.standardCellCount, 1)
 
-        let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
-        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         let pixels = try XCTUnwrap(image.dataProvider?.data as Data?)
         func alpha(_ x: Int, _ y: Int) -> UInt8 { pixels[y * image.bytesPerRow + x * 4 + 3] }
         let hometownPixelX = Int(hometown.localCellX) * 4 + 2
@@ -950,31 +969,38 @@ final class ExplorationTests: XCTestCase {
             ExplorationShardBlock(id: blockID, layers: [ExplorationLayerBitmap(layer: .ground, bitmap: bitmap)])
         ]))
         try await ExplorationRenderHierarchy(rootURL: root).rebuildAll()
-        let provider = ExplorationFogTileProvider(rootURL: root)
-        let generation = await provider.currentRequestGeneration()
-        let wrapped = try await provider.tileData(x: -1, y: Int(blockID.y), z: 16, generation: generation)
-        let canonical = try await provider.tileData(x: 65_535, y: Int(blockID.y), z: 16, generation: generation)
-        XCTAssertEqual(wrapped, canonical)
+        let source = ExplorationFogTileSource(rootURL: root)
+        let wrapped = try XCTUnwrap(source.image(x: -1, y: Int(blockID.y), z: 16))
+        let canonical = try XCTUnwrap(source.image(x: 65_535, y: Int(blockID.y), z: 16))
+        XCTAssertEqual(wrapped.dataProvider?.data as Data?, canonical.dataProvider?.data as Data?)
     }
 
-    func testRenderTileCacheIsBounded() async throws {
+    func testFogTilesAreBoundedAndForgetOnlyChangedBlocks() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
+        let shards = ExplorationShardFileStore(rootURL: root)
+        let cache = ExplorationMergedCache(rootURL: root, shardStore: shards)
+        let source = ExplorationFogTileSource(rootURL: root, capacity: 8)
+        for x in 0..<40 { XCTAssertNil(source.image(x: x, y: 1, z: 16)) }
+        XCTAssertLessThanOrEqual(source.cachedTileCount, 8)
+
+        // Fog seen before a day is prepared must not outlive its update, at any
+        // zoom, including those that enlarge a single block.
+        let blockID = FogBlockID(x: 100, y: 100)
+        XCTAssertNil(source.image(x: 100, y: 100, z: 16))
+        XCTAssertNil(source.image(x: 200, y: 200, z: 17))
+        XCTAssertNil(source.image(x: 25, y: 25, z: 14))
+        XCTAssertNil(source.image(x: 5_000, y: 5_000, z: 16))
         var bitmap = try FogBitmapBlock(); bitmap.set(x: 0, y: 0)
-        let blocks = [
-            ExplorationShardBlock(id: FogBlockID(x: 1, y: 1), layers: [ExplorationLayerBitmap(layer: .ground, bitmap: bitmap)]),
-            ExplorationShardBlock(id: FogBlockID(x: 100, y: 100), layers: [ExplorationLayerBitmap(layer: .ground, bitmap: bitmap)])
-        ]
-        try await ExplorationShardFileStore(rootURL: root).write(ExplorationShard(sourceID: "cache", revision: 1, blocks: blocks))
-        let hierarchy = ExplorationRenderHierarchy(rootURL: root)
-        try await hierarchy.rebuildAll()
-        let ids = try await hierarchy.tileIDs(level: 0)
-        XCTAssertGreaterThanOrEqual(ids.count, 2)
-        let cache = ExplorationRenderTileCache(hierarchy: hierarchy, capacity: 1)
-        _ = try await cache.read(ids[0])
-        _ = try await cache.read(ids[1])
-        let count = await cache.count
-        XCTAssertEqual(count, 1)
+        try await cache.replaceShard(ExplorationShard(sourceID: "day:2026-12-29", revision: 1, blocks: [
+            ExplorationShardBlock(id: blockID, layers: [ExplorationLayerBitmap(layer: .ground, bitmap: bitmap)])
+        ]))
+        let before = source.cachedTileCount
+        source.invalidate([blockID])
+        XCTAssertEqual(source.cachedTileCount, before - 3)
+        XCTAssertNotNil(source.image(x: 100, y: 100, z: 16))
+        XCTAssertNotNil(source.image(x: 200, y: 200, z: 17))
+        XCTAssertNotNil(source.image(x: 25, y: 25, z: 14))
     }
 
     func testSourceShardStorageBenchmarkForLargeCellCounts() throws {

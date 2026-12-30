@@ -121,22 +121,37 @@ actor ExplorationWorkQueue {
         return recovered
     }
 
+    /// Whether a day still waits for preparation, including a day in backoff.
+    func contains(dayKey: String) throws -> Bool {
+        try loadIfNeeded()
+        return items["day:\(dayKey)"] != nil
+    }
+
+    /// `onlyDayKey` claims just that day and skips its backoff: somebody is
+    /// waiting to see it, and the caller bounds the attempts itself.
     func claim(
         maximum: Int = 1,
         leaseDuration: TimeInterval = 15 * 60,
+        onlyDayKey: String? = nil,
         now: Date = .now
     ) throws -> [ExplorationWorkItem] {
         try loadIfNeeded()
         _ = try recoverExpired(now: now)
         let sortedCandidates = items.values
-            .filter { $0.state == .queued && ($0.nextEligibleAt.map { $0 <= now } ?? true) }
+            .filter {
+                guard $0.state == .queued else { return false }
+                if let onlyDayKey { return $0.dayKey == onlyDayKey }
+                return $0.nextEligibleAt.map { $0 <= now } ?? true
+            }
             .sorted {
                 if $0.lane != $1.lane { return $0.lane < $1.lane }
+                // The newest day is the one people look for on the map.
+                if $0.lane == .live, $0.dayKey != $1.dayKey { return $0.dayKey > $1.dayKey }
                 if $0.enqueuedAt != $1.enqueuedAt { return $0.enqueuedAt < $1.enqueuedAt }
                 return $0.id < $1.id
             }
         var candidates = Array(sortedCandidates.prefix(max(0, maximum)))
-        if maximum > 0, consecutivePriorityCompletions >= 4,
+        if maximum > 0, onlyDayKey == nil, consecutivePriorityCompletions >= 4,
            let historical = sortedCandidates.first(where: { $0.lane == .historical }) {
             let remaining = sortedCandidates.filter { $0.id != historical.id }
             candidates = [historical] + Array(remaining.prefix(maximum - 1))
@@ -164,6 +179,7 @@ actor ExplorationWorkQueue {
             item.leaseUntil = nil
             item.ownerSession = nil
             item.nextEligibleAt = nil
+            item.attempts = 0
             items[itemID] = item
             try save()
             return
@@ -232,6 +248,9 @@ actor ExplorationWorkQueue {
         item.ownerSession = nil
         item.nextEligibleAt = nil
         item.lastError = nil
+        // This slice made progress. Counting it as a failed attempt would turn
+        // the first real error of a long day into a backoff of hours or days.
+        item.attempts = 0
         items[itemID] = item
         try save()
     }

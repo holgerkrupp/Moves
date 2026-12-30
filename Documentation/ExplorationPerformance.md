@@ -38,9 +38,11 @@ Current bounds:
 - render updates consume affected canonical blocks, and country presence is
   stored as per-day files so normal day processing does not rewrite all history;
 - render hierarchy updates rebuild only changed leaf tiles and their 16
-  affected ancestor levels from persisted four-child inputs; MapKit mask tiles
-  are generated on demand and decoded files are held in a bounded 96-entry
-  actor cache;
+  affected ancestor levels from persisted four-child inputs; fog images are
+  drawn on MapKit's drawing threads and held in a bounded 256-entry cache, where
+  unexplored tiles take no image;
+- the pass over recent days (debug builds only) covers at most 14 days with up
+  to 20 slices each, and nothing when they are unchanged;
 - interrupted render updates remain in a durable dirty-block journal and retry
   from the merged canonical cache rather than scanning source history on map
   open;

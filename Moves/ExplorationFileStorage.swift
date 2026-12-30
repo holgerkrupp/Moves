@@ -193,6 +193,10 @@ enum ExplorationFileProtectionMigration {
         var effectiveClass: String?
         for path in inventory[max(cursor, 0)..<end] {
             let url = root.appendingPathComponent(path)
+            // Derived files come and go. One deleted since the inventory needs no
+            // protection and must not stop the migration, and with it all
+            // preparation, at the same entry forever.
+            guard fileManager.fileExists(atPath: url.path) else { continue }
             let priorAttributes = try? fileManager.attributesOfItem(atPath: url.path)
             let oldProtection = priorAttributes?[.protectionKey] as? FileProtectionType
             try ExplorationFileStorage.applyProtection(to: url, fileManager: fileManager)
@@ -266,6 +270,8 @@ enum ExplorationFileProtectionMigration {
             // Catch files created after inventory capture before setting the
             // durable completion marker.
             var legacyPaths: [String] = []
+#if !targetEnvironment(simulator)
+            // The simulator has no protection classes, so nothing would ever pass.
             if let enumerator = fm.enumerator(at: standardized, includingPropertiesForKeys: nil) {
                 while let url = enumerator.nextObject() as? URL {
                     if url == inventoryURL(root: standardized) { continue }
@@ -275,6 +281,7 @@ enum ExplorationFileProtectionMigration {
                     }
                 }
             }
+#endif
             if !legacyPaths.isEmpty {
                 state.inventory = legacyPaths
                 state.cursor = 0

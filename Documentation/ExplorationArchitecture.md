@@ -16,7 +16,8 @@ Moves / Visits
 ## Work scheduling
 
 `ExplorationWorkQueue` is a file-backed actor queue. It coalesces work by day,
-orders live work before synchronized/imported work and historical backlog, and
+orders live work before synchronized/imported work and historical backlog, puts
+the newest day first among live work, and
 uses leases that automatically become retryable after cancellation, expiration,
 process termination, or device restart. Import and recording paths enqueue only
 compact day keys; they do not rasterize routes or write Exploration files on
@@ -44,7 +45,15 @@ seconds after Moves leaves the screen (at most every ten minutes, cancelled on
 return), and on macOS an `NSBackgroundActivityScheduler` window every quarter
 hour or so. A window runs slices until its deadline or until the backlog is
 empty. A day that fails is handed to the queue with exponential backoff and the
-historical cursor moves past it.
+historical cursor moves past it. Slices that only pause a day do not count as
+failures.
+
+Debug builds, which show the map, also draw the queued days among the 14 most
+recent when Moves becomes active, and every few seconds while the prepared map is
+open. This pass takes only those days, newest first, ignores their backoff, and
+draws their zoom levels at once. The open map also does this in Low Power Mode;
+the other resource gates still apply and the map names the one that stops it.
+Release builds do not run this pass.
 
 Production preparation persists each day's source revision, route and coordinate
 offset, unfinished line, visit-disk position, and compact country facts alongside
@@ -116,18 +125,18 @@ siblings. A durable dirty-block journal survives cancellation and retries
 derived writes from the canonical merged blocks. Old, malformed, or missing
 render files are treated as unavailable derived data.
 
-The DEBUG map uses one persistent MapKit tile overlay. Its XYZ requests share
-MapKit's Web Mercator camera and world wrapping, so the overlay remains
-georeferenced through continuous pan and zoom. Missing tiles render as fogged
-unknown coverage, and available parent masks provide fallback detail while a
-more specific tile is absent. Mask tiles are encoded on demand and retained in
-a bounded actor-owned LRU cache. The canonical leaf blocks remain the source
-for exact Fog import/export.
+The DEBUG map uses one world-sized MapKit overlay whose renderer draws the fog
+synchronously from the render tiles. It shares MapKit's Web Mercator camera, so
+the fog remains georeferenced through continuous pan and zoom. MapKit keeps the
+previous zoom level on screen until a synchronous renderer has drawn the next
+one; an `MKTileOverlay` answers asynchronously and leaves the map without fog in
+between, so do not return to it. A missing render tile means unexplored. Fog
+images are kept in a bounded LRU cache, and an update redraws only the changed
+blocks. The canonical leaf blocks remain the source for exact Fog import/export.
 
-When an older installation has merged canonical blocks but no versioned render
-tiles, neighborhood and street-scale tile requests backfill only the requested
-block region from those existing merged blocks. This upgrades visible coverage
-without enumerating source history when the map opens.
+Opening the map first draws dirty blocks an interrupted window left behind and
+merged blocks that have no render tile, as in older installations. This compares
+file names only and does not read source history.
 
 Statistics use latitude-aware spherical cell area over the Web Mercator cell
 footprints. Country and first-level region attribution is derived from bundled
@@ -136,8 +145,7 @@ is kept in a separate atomic JSON store with explicit status/provenance; it
 can add a passport entry without pretending that a route was recorded.
 Achievement state is also derived and persisted separately so unlock dates are
 stable across rebuilds. All current presentation surfaces are DEBUG-only and
-read prepared files/snapshots. Render hierarchy reads pass through a bounded
-actor-owned decoded-tile cache; map presentation does not retain the entire
+read prepared files/snapshots; map presentation does not retain the entire
 hierarchy in memory.
 
 The derived country-presence index stores compact dated source facts. The source
