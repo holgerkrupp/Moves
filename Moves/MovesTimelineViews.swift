@@ -3637,6 +3637,15 @@ struct DayMapStrip: View {
             applyPendingCameraSelection()
             fitInitialDataIfNeeded()
         }
+        .onChange(of: isShowingFullScreenMap) { _, isFullScreen in
+            // Each presentation creates its own map. A camera the user moved holds no
+            // region, so the new map would start with MapKit's view of a whole country.
+            if isFullScreen {
+                camera = .region(mapRegion)
+            } else {
+                recenterMap()
+            }
+        }
         .onChange(of: dayTimeline.dayKey) { _, _ in
             collapsedSnapshotImage = nil
             collapsedSnapshotDayKey = nil
